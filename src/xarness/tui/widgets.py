@@ -408,6 +408,7 @@ class StatusBar(Static):
         context_used: int,
         max_context: int,
         workspace: str | None = None,
+        interface: str = "tools",
     ) -> None:
         palette = theme.PALETTE
         percent_left = max(0, round(100 * (1 - context_used / max_context))) if max_context else 100
@@ -416,6 +417,10 @@ class StatusBar(Static):
         line.append(display_name, style=f"bold {palette['status']}")
         line.append(f" · effort {effort}", style=palette["muted"])
         line.append(f" · {mode}", style=palette["accent2"] if mode == "write" else palette["text"])
+        if interface == "repl":
+            # The paradigm, when it is not the default one: same line, so a
+            # narrow terminal loses it before the token counters.
+            line.append(" · repl", style=palette["accent"])
         line.append("  │  ", style=palette["border"])
         line.append("in ", style=palette["muted"])
         line.append(_fmt_tokens(total_in), style=palette["text"])

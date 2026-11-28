@@ -296,6 +296,16 @@ class McpManager:
             if tool.name not in server.settings.disabled_tools
         ]
 
+    def server_tool_names(self, name: str) -> list[str]:
+        """Every tool the server advertised (enabled or not).
+
+        The kernel's unknown-tool error lists these, so a tool the user
+        disabled is still named rather than reported as nonexistent."""
+        server = self._servers.get(name)
+        if server is None or not self._enabled(name):
+            return []
+        return [tool.name for tool in server.tools]
+
     def _enabled(self, name: str) -> bool:
         """On here: globally on, or kept on only for this workspace."""
         return (
@@ -479,6 +489,14 @@ class McpManager:
                 content=f"MCP server {server_name!r} is disabled",
             )
         client = server.client
+        if client is not None and not client.alive:
+            # The process is gone (a crash, an OOM kill, someone's `kill`).
+            # That is the one failure a later call can repair by itself, and
+            # the alternative is a session that stays broken until /tools.
+            # A server that never connected is not retried here — a failed
+            # restart leaves ``client`` None, so this cannot spawn in a loop.
+            await self._set_running(server_name, True)
+            client = server.client
         if client is None or server.status != "connected":
             detail = f": {server.error}" if server.error else ""
             return ToolResult(
@@ -499,7 +517,26 @@ class McpManager:
                     f"{server.settings.timeout:g}s"
                 ),
             )
-        except (McpError, OSError) as exc:
+        except McpError as exc:
+            if exc.rpc_code is not None:
+                # The server answered: it is alive, and it refused this call
+                # (an unknown tool name is the usual way to get here).
+                # Recording an unavailability would outlive the mistake —
+                # every later call, under any kernel, would report a server
+                # that is in fact fine.
+                return ToolResult(
+                    status="error",
+                    content=(
+                        f"MCP tool {server_name}/{tool_name} failed: {exc}"
+                    ),
+                )
+            server.status = "unavailable"
+            server.error = _one_line(str(exc))
+            return ToolResult(
+                status="error",
+                content=f"MCP tool {server_name}/{tool_name} failed: {exc}",
+            )
+        except OSError as exc:
             server.status = "unavailable"
             server.error = _one_line(str(exc))
             return ToolResult(
@@ -696,9 +733,17 @@ class _StdioClient(_Client):
                     continue
                 if "error" in message:
                     error = message.get("error") or {}
-                    future.set_exception(McpError(
-                        f"{error.get('message') or error or 'RPC error'}"
-                    ))
+                    if isinstance(error, dict):
+                        # Keep the code: whether the *server* is broken or
+                        # merely refused one call is the difference between
+                        # marking it unavailable and telling the caller.
+                        future.set_exception(McpError(
+                            f"{error.get('message') or error or 'RPC error'}",
+                            rpc_code=error.get("code"),
+                            rpc_data=error.get("data"),
+                        ))
+                    else:
+                        future.set_exception(McpError(f"{error}"))
                 else:
                     future.set_result(message.get("result"))
         except asyncio.CancelledError:

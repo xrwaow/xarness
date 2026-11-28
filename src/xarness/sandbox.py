@@ -922,6 +922,13 @@ class SandboxResult:
     stdout: str
     stderr: str
     timed_out: bool = False
+    # The command took the shell itself down (`exit 42`, `kill -TERM $$`, a
+    # syntax error): ``exit_code`` is the shell's status, not a `$?`, and
+    # everything the shell held is gone.
+    shell_exited: bool = False
+    # This call ran in a shell that is not the one the previous call left
+    # behind, so cwd, exported variables and background jobs started over.
+    restarted: bool = False
 
 
 # How much of a command's output SandboxSession keeps: the first MiB and the
@@ -976,6 +983,24 @@ async def run_in_sandbox(
     )
 
 
+def session_env(config: "SandboxConfig | None") -> dict[str, str]:
+    """The environment a persistent process (shell, Python kernel) runs with.
+
+    Container mode sets PYTHONUNBUFFERED via --setenv (--clearenv drops an
+    inherited value); unsandboxed mode has no bwrap, so hand it to the
+    process's own environment. Shared by :class:`SandboxSession` and the repl
+    kernel so both enforce the same git policy at execution time."""
+    env = {**os.environ, "PYTHONUNBUFFERED": "1"}
+    if config is not None and not config.use_sandbox and config.git_shim:
+        # Unsandboxed mode has no container PATH to rewrite from the inside,
+        # so prepend the same read-only git shim here: both modes then
+        # enforce one policy.
+        shim_dir = sandbox_cache_root() / GIT_SHIM_DIR
+        _write_git_shim(shim_dir)
+        env["PATH"] = f"{shim_dir}:{env.get('PATH', '')}"
+    return env
+
+
 class SandboxSession:
     """One persistent shell running inside one bwrap sandbox for a whole chat.
 
@@ -998,6 +1023,11 @@ class SandboxSession:
         self._argv: tuple[list[str], bool] | None = None
         self._proc: asyncio.subprocess.Process | None = None
         self._lock = asyncio.Lock()
+        # Whether a shell has run before, and (read once per ``run``) whether
+        # the shell that call got replaced an earlier one — the caller says
+        # so, because cwd and exports do not survive that.
+        self._started = False
+        self._restarted = False
 
     @property
     def config(self) -> SandboxConfig:
@@ -1028,20 +1058,9 @@ class SandboxSession:
             argv = self._config.build_argv(["/bin/sh"])
             key = (argv, self._config.use_sandbox and self._config.git_shim)
         self._argv = key
-        # Container mode sets PYTHONUNBUFFERED via --setenv (--clearenv drops
-        # an inherited value); unsandboxed mode has no bwrap, so hand it to
-        # the shell's own environment.
-        env = {**os.environ, "PYTHONUNBUFFERED": "1"}
-        if not self._config.use_sandbox and self._config.git_shim:
-            # Unsandboxed mode has no container PATH to rewrite from the
-            # inside, so prepend the same read-only git shim here: both modes
-            # then enforce one policy, at execution time.
-            shim_dir = sandbox_cache_root() / GIT_SHIM_DIR
-            _write_git_shim(shim_dir)
-            env["PATH"] = f"{shim_dir}:{env.get('PATH', '')}"
         self._proc = await asyncio.create_subprocess_exec(
             *argv,
-            env=env,
+            env=session_env(self._config),
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
@@ -1055,6 +1074,8 @@ class SandboxSession:
             # every child it spawned, not just the shell.
             start_new_session=True,
         )
+        self._restarted = self._restarted or self._started
+        self._started = True
 
     async def run(
         self,
@@ -1070,6 +1091,8 @@ class SandboxSession:
         command (None = default)."""
         async with self._lock:
             await self._ensure_started()
+            restarted = self._restarted
+            self._restarted = False
             assert self._proc is not None and self._proc.stdin and self._proc.stdout
             marker = f"__xarness_done_{uuid.uuid4().hex}__"
             # The command runs in a group with stdin from /dev/null: a command
@@ -1085,9 +1108,11 @@ class SandboxSession:
                 # _ensure_started and this write (e.g. the previous command
                 # ran `exit`) — asyncio may not have reaped it yet, so the
                 # check passed. Restart once and resend; a fresh shell has
-                # no pending state to lose.
+                # no pending state to lose, and this call runs in it.
                 await self.close()
                 await self._ensure_started()
+                restarted = True
+                self._restarted = False
                 assert self._proc is not None and self._proc.stdin is not None
                 self._proc.stdin.write(payload)
                 await self._proc.stdin.drain()
@@ -1119,11 +1144,13 @@ class SandboxSession:
                 parts.extend(tail)
                 return "".join(parts)
 
-            async def _read_until_marker() -> int:
+            async def _read_until_marker() -> int | None:
+                """The command's `$?`, or None when the shell went away before
+                it could echo the marker (the command ended the shell)."""
                 while True:
                     line = await self._proc.stdout.readline()
                     if not line:
-                        return -1
+                        return None
                     text = line.decode(errors="replace")
                     # The marker can be glued to a final output line that
                     # has no trailing newline (echo -n, cat of a file that
@@ -1154,8 +1181,41 @@ class SandboxSession:
                 # that output is the most useful thing the caller can see.
                 partial = captured()
                 await self.close(force=True)
-                return SandboxResult(exit_code=-1, stdout=partial, stderr="", timed_out=True)
-            return SandboxResult(exit_code=exit_code, stdout=captured(), stderr="")
+                return SandboxResult(
+                    exit_code=-1, stdout=partial, stderr="", timed_out=True,
+                    restarted=restarted)
+            if exit_code is None:
+                # The command took the shell down with it (`exit 42`,
+                # `kill -TERM $$`, or a syntax error that makes a
+                # non-interactive sh give up): the marker never comes. The
+                # shell's own status is the most honest number available,
+                # and everything it held — cwd, exports, jobs — is gone.
+                return SandboxResult(
+                    exit_code=await self._reap_dead_shell(),
+                    stdout=captured(), stderr="", shell_exited=True,
+                    restarted=restarted)
+            return SandboxResult(
+                exit_code=exit_code, stdout=captured(), stderr="",
+                restarted=restarted)
+
+    async def _reap_dead_shell(self) -> int:
+        """Forget a shell whose process is gone; return its exit status.
+
+        Called once EOF has shown the shell is closing, so the next ``run``
+        starts a fresh one instead of writing into a dead pipe."""
+        proc, self._proc = self._proc, None
+        self._argv = None
+        if proc is None:
+            return -1
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=5)
+        except asyncio.TimeoutError:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+            await proc.wait()
+        return proc.returncode if proc.returncode is not None else -1
 
     async def close(self, *, force: bool = False) -> None:
         """Close the persistent shell (idempotent). ``force`` kills any

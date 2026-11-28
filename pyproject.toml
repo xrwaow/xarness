@@ -17,6 +17,12 @@ dependencies = [
     "pillow>=10.0",
     "fastapi>=0.115",
     "uvicorn>=0.30",
+    # The repl kernel's suspend/restore frame is ``dill``, not ``pickle``:
+    # a cell's namespace holds lambdas, closures, classes defined in the
+    # cell and module-level functions, none of which stdlib pickle can
+    # carry. Imported lazily by the kernel, so a missing dill degrades to
+    # "no snapshot" instead of breaking the interface.
+    "dill>=0.3.8",
     "textual-flowview @ git+https://github.com/tya5/textual-flowview.git",
 ]
 

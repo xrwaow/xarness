@@ -348,6 +348,40 @@ class SandboxSessionProtocolTest(unittest.TestCase):
         assert second.exit_code == 0
         assert second.stdout == "back\n"
 
+    def test_a_command_that_ends_the_shell_reports_its_status(self):
+        """`exit N` and `kill $$` are not a mystery `[exit -1]`: the shell's
+        own status is the honest number, and the flags say state is gone."""
+        (first, second, third, fourth) = self._run_all(
+            "export LARK=1; cd /", "exit 42", "pwd; echo ${LARK:-unset}",
+            "kill -TERM $$",
+        )
+        assert (first.exit_code, first.shell_exited) == (0, False)
+        assert (first.restarted, second.exit_code, second.shell_exited) == (
+            False, 42, True)
+        # No notice on a healthy shell, then the restart is announced: cwd
+        # and exports really did start over.
+        assert second.restarted is False
+        assert third.restarted is True
+        assert third.exit_code == 0
+        assert "unset" in third.stdout  # the export did not survive
+        assert (fourth.exit_code, fourth.shell_exited) == (-15, True)
+
+    def test_shell_exiting_zero_is_a_success_not_a_failure(self):
+        """`exit 0` used to be reported as `-1`, i.e. as a failure."""
+        (result, then) = self._run_all("true; exit 0", "echo ok")
+        assert result.exit_code == 0
+        assert result.shell_exited is True
+        assert then.restarted is True
+        assert (then.exit_code, then.stdout) == (0, "ok\n")
+
+    def test_a_syntax_error_kills_the_shell_and_says_so(self):
+        (broken, then) = self._run_all("if true; then", "echo recovered")
+        assert broken.shell_exited is True
+        assert broken.exit_code == 2  # what a non-interactive sh exits with
+        assert "syntax error" in broken.stdout
+        assert then.exit_code == 0 and then.stdout == "recovered\n"
+        assert then.restarted is True
+
     def test_long_single_line_completes(self):
         (result,) = self._run_all("head -c 200000 /dev/zero | tr '\\0' 'x'")
         assert result.exit_code == 0

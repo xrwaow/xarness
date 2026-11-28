@@ -11,6 +11,7 @@ export const COMMANDS = [
   cmd('model', 'choose what model and reasoning effort to use', (a) => a.pickModel()),
   cmd('sessions', 'resume a previous session', (a) => a.openSessions()),
   cmd('mode', 'switch between plan (read-only) and write mode', (a) => a.toggleMode()),
+  cmd('repl', 'use a persistent Python kernel for the next session', (a) => a.toggleInterface()),
   cmd('sandbox', "choose this session's sandbox profile (idle only)", (a) => a.pickSandbox()),
   cmd(
     'filter',

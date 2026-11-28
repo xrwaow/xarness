@@ -22,6 +22,11 @@ from ..images import ImageRef
 
 State = Literal["idle", "running", "compacting"]
 Mode = Literal["plan", "write"]
+# How the model acts, independent of the permission axis above: ``tools``
+# gives it the per-action tool set, ``repl`` gives it one ``repl`` tool whose
+# argument is Python running in a persistent kernel (see repl.py). ``plan``
+# and ``repl`` compose: the kernel runs under the read-only mounts.
+Interface = Literal["tools", "repl"]
 # Who a pending diff row came from (see the README's attribution table).
 # ``mine`` displays as ``agent`` with the accent color; it is kept separate
 # so the client can tell its own writes from another agent's.
@@ -99,6 +104,7 @@ class Status(BaseModel):
     session_name: str | None = None
     workspace: str | None = None
     mode: Mode = "write"
+    interface: Interface = "tools"
     model_name: str = ""
     model_display_name: str = ""
     model_id: str = ""

@@ -264,6 +264,7 @@ class App {
       wide: window.matchMedia('(min-width: 768px)'),
       workspace: localStorage.getItem(STORAGE.workspace) || null,
       draftMode: 'write',
+      draftInterface: 'tools',
       draftModel: localStorage.getItem(STORAGE.model) || null,
       attachments: [],
       diff: null,
@@ -1882,6 +1883,7 @@ class App {
     return {
       state: pending?.state === 'compacting' ? 'compacting' : pending && !['idle', 'saved'].includes(pending.state) ? 'running' : 'idle',
       mode: this.draftMode,
+      interface: this.draftInterface,
       model_name: target || '',
       model_display_name: entry?.display_name || config?.default_model_display_name || '—',
       model_id: '',
@@ -1939,6 +1941,17 @@ class App {
             : 'plan (read-only) mode — click to switch to write',
         on: { click: () => this.toggleMode() },
       }),
+      el('button', {
+        class: 'mode',
+        type: 'button',
+        dataset: { mode: status.interface === 'repl' ? 'repl' : 'tools' },
+        text: status.interface === 'repl' ? 'repl' : 'tools',
+        title:
+          status.interface === 'repl'
+            ? 'repl — the model acts by running Python in a persistent kernel; click for tool calls'
+            : 'tool calls — click for a persistent Python kernel',
+        on: { click: () => this.toggleInterface() },
+      }),
       el(
         'span',
         { class: 'ctx', title: `context ${formatTokens(used)} of ${formatTokens(max)} · ${percentLeft}% left` },
@@ -1955,6 +1968,7 @@ class App {
       status.model_display_name,
       status.model_name,
       status.mode,
+      `interface ${status.interface || 'tools'}`,
       `effort ${status.cot_strength || 'medium'}`,
       `ctx ${formatTokens(used)}/${formatTokens(max)} (${percentLeft}% left)`,
       `in ${formatTokens(totalIn)} · out ${formatTokens(totalOut)}`,
@@ -2656,6 +2670,7 @@ class App {
     const request = {
       workspace: this.startWorkspace() || undefined,
       model: this.draftModel || undefined,
+      interface: this.draftInterface || 'tools',
       view: { diff_scope: this.diffScope },
     };
     try {
@@ -2665,6 +2680,7 @@ class App {
       this.attach(summary.name);
       if (this.draftMode !== 'write') this.postCommand({ type: 'set_mode', mode: this.draftMode });
       this.draftMode = 'write';
+      this.draftInterface = 'tools';
       await this.pollSessions();
       return true;
     } catch (error) {
@@ -2810,6 +2826,18 @@ class App {
       return;
     }
     this.postCommand({ type: 'set_mode', mode: this.viewStatus.mode === 'write' ? 'plan' : 'write' });
+  }
+
+  toggleInterface() {
+    // The interface is fixed at creation: switching it under a live agent
+    // confused the model and raced the create path. Draft only.
+    if (this.session) {
+      toast('the interface is fixed when the session is created; start a new chat to use the repl');
+      return;
+    }
+    this.draftInterface = this.draftInterface === 'repl' ? 'tools' : 'repl';
+    this.renderStatus();
+    this.renderBars();
   }
 
   async undo() {

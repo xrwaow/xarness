@@ -2,6 +2,22 @@
 
 Deliberately left out of the backend/client split; hooks are in place.
 
+- **REPL interface, v2**: the interrupt path has landed (a cell past its
+  deadline gets SIGINT and keeps its namespace; only a cell that will not
+  yield is killed and restarted) and so has durability: the namespace is
+  pickled with `dill` under a per-variable and an aggregate cap, restored on
+  resume, and copied before a prune (`TODO.md` §1.5). What is left is
+  narrower: snapshots are taken at cell granularity only, so a *mount
+  change* still starts an empty kernel — replaying one would need a cell
+  log, which is deliberately not planned. A skills directory
+  (importable Python helpers the model can add to and reuse across sessions)
+  is deliberately not planned either: capability documentation lives in the
+  system prompt and the tool schemas (`TODO.md` §1.2).
+- **Nested `subagent()` in the context accounting**: `asyncio.gather()` of
+  several `subagent()` calls inside one cell spawns children correctly, but
+  their token spend is not folded onto the parent's `repl` row, because the
+  nested path skips `Session._execute_call` (where `_report_usage` lives).
+
 - **Web UI**: another pure client of the same API (`clientlib` is the
   reference). It needs a TCP listener on the host (the unix socket only is
   served today) plus Host/Origin checks and an auth token before that.

@@ -260,6 +260,9 @@ class UserMessage(BaseMessage):
     # True for the handoff message compaction appends (re-shared: the base
     # declaration excludes it, this one persists it).
     is_summary: bool = False
+    # True for a harness-authored disclosure (the ``[python-state]`` notice):
+    # rendered dimmed/collapsed, never typed by the user.
+    is_notice: bool = False
 
     @property
     def content(self) -> str:

@@ -91,6 +91,7 @@ from .views import (  # noqa: F401
     DiffInfo,
     DiffKind,
     DiffScope,
+    Interface,
     McpScope,
     McpServerInfo,
     McpServerState,

@@ -66,6 +66,13 @@ for line in sys.stdin:
         if p.get("name") == "boom":
             res = {"isError": True,
                    "content": [{"type": "text", "text": "kaboom"}]}
+        elif p.get("name") not in ("echo", "boom", "read.me"):
+            # An unknown tool is a JSON-RPC error, as most servers answer it.
+            print(json.dumps({"jsonrpc": "2.0", "id": mid, "error": {
+                "code": -32602,
+                "message": "Unknown tool: %s" % p.get("name"),
+            }}), flush=True)
+            continue
         else:
             res = {"content": [
                 {"type": "text", "text": "echo: " + str((p.get("arguments") or {}).get("text"))},
@@ -202,6 +209,53 @@ def test_manager_starts_lists_calls_and_toggles(fake_server: Path) -> None:
         assert manager.statuses()[0].status == "connected"
         await manager.close()
         assert manager.statuses()[0].status == "disabled"
+
+    asyncio.run(go())
+
+
+def test_an_unknown_tool_does_not_poison_its_server(fake_server: Path) -> None:
+    """One bad tool name is a bad argument, not a broken server.
+
+    It used to set the server unavailable, and every later call — under any
+    kernel, since the manager outlives one — reported the server as gone."""
+
+    async def go() -> None:
+        manager = _manager(fake_server)
+        await manager.start()
+        try:
+            for _ in range(3):
+                bad = await manager.call("fake", "_list_tools_", {})
+                assert not bad.ok
+                assert "Unknown tool: _list_tools_" in bad.content
+                assert manager.statuses()[0].status == "connected"
+            good = await manager.call("fake", "echo", {"text": "still here"})
+            assert good.ok and "echo: still here" in good.content
+        finally:
+            await manager.close()
+
+    asyncio.run(go())
+
+
+def test_a_server_that_died_is_restarted_on_the_next_call(
+    fake_server: Path,
+) -> None:
+    """A crashed process is the one failure a later call can repair; without
+    it a session stays broken until someone reopens /tools."""
+
+    async def go() -> None:
+        manager = _manager(fake_server)
+        await manager.start()
+        try:
+            client = manager._servers["fake"].client
+            assert client is not None
+            client._process.kill()
+            await client._process.wait()
+            assert not client.alive
+            result = await manager.call("fake", "echo", {"text": "back"})
+            assert result.ok and "echo: back" in result.content
+            assert manager.statuses()[0].status == "connected"
+        finally:
+            await manager.close()
 
     asyncio.run(go())
 

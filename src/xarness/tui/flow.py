@@ -267,11 +267,15 @@ class Presenter:
 
     def _user(self, entry, width: int) -> list[Strip]:
         item: UserItem = entry.item
-        key = (self.epoch, width, item.text, item.undo_armed, len(item.images))
+        key = (self.epoch, width, item.text, item.undo_armed, len(item.images),
+               item.is_notice)
 
         def build():
             p = theme.PALETTE
-            body = Text(item.text, style=p["text"])
+            body = Text(
+                item.text,
+                style=p["muted"] if item.is_notice else p["text"],
+            )
             token_style = Style(bgcolor=p["border"], color=p["muted"])
             for match in images.IMAGE_TOKEN_RE.finditer(item.text):
                 body.stylize(token_style, match.start(), match.end())
@@ -290,8 +294,9 @@ class Presenter:
             for i, r in enumerate(rows):
                 block = _prefix_strips(render_strips(r, width - 2), width)
                 if i == 0:
+                    marker = "· " if item.is_notice else "› "
                     block[0] = Strip.join([
-                        Strip([_seg("› ", p["muted"])], 2),
+                        Strip([_seg(marker, p["muted"])], 2),
                         block[0].crop(2, width),
                     ])
                 strips.extend(s.apply_style(bg) for s in block)

@@ -181,6 +181,8 @@ button { cursor: pointer; touch-action: manipulation; }
 .foot-status .mode { flex: 0 0 auto; font-weight: 600; letter-spacing: 0.02em; }
 .foot-status .mode[data-mode="write"] { color: var(--accent2); }
 .foot-status .mode[data-mode="plan"] { color: var(--status); }
+.foot-status .mode[data-mode="repl"] { color: var(--accent); }
+.foot-status .mode[data-mode="tools"] { color: var(--muted); }
 .foot-status .model:hover, .foot-status .model:focus-visible, .foot-status .mode:hover, .foot-status .mode:focus-visible { color: var(--highlight); outline: none; }
 .foot-status .ctx { margin-left: auto; flex: 0 0 auto; color: var(--muted); font-variant-numeric: tabular-nums; }
 .foot-status .io { flex: 0 0 auto; color: var(--muted); font-variant-numeric: tabular-nums; }
@@ -352,6 +354,8 @@ button { cursor: pointer; touch-action: manipulation; }
 .item-user .bubble:hover, .item-user .bubble:focus-visible { outline: none; }
 .item-user.armed .bubble { background: color-mix(in srgb, var(--accent) 12%, var(--surface)); }
 .item-user .bubble .text { white-space: pre-wrap; overflow-wrap: anywhere; color: var(--highlight); }
+.item-user.item-notice .bubble { background: transparent; border-left: 2px solid var(--border); border-radius: 4px; cursor: default; }
+.item-user.item-notice .bubble .text { color: var(--muted); font-size: 13px; }
 .user-images { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
 .user-image { display: block; width: auto; height: auto; max-width: min(100%, 260px); max-height: 220px; object-fit: cover; border-radius: 10px; background: var(--surface); }
 .user-image[hidden] { display: none; }

@@ -7,11 +7,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from xarness.sandbox import SandboxConfig, bind_ref
+from xarness.sandbox import SandboxConfig, SandboxSession, bind_ref
 from xarness.tools import (
     Tool,
     ToolRegistry,
     ToolResult,
+    _run_shell,
     _truncate_output,
     build_registry,
 )
@@ -270,6 +271,38 @@ def test_run_bash_description_states_the_starting_cwd(tmp_path) -> None:
     on_host = _descriptions(build_registry(
         host, _fake_session(host), mode="write"))["run_bash"]
     assert f"starts in {tmp_path} and keeps its cwd between calls" in on_host
+
+
+def test_run_bash_says_when_a_command_ended_the_shell(tmp_path) -> None:
+    """`exit N` used to read as a bare `[exit -1]`, and the shell it took
+    down came back silently — so a model mid-`cd` believed it was still in
+    the old directory. Both halves now say what happened."""
+    sandbox = SandboxConfig(workspace=tmp_path, use_sandbox=False)
+    shell = SandboxSession(sandbox, default_timeout=10)
+
+    async def go():
+        try:
+            return (
+                await _run_shell(shell, "cd /; export LARK=1; exit 7"),
+                await _run_shell(shell, "pwd"),
+            )
+        finally:
+            await shell.close(force=True)
+
+    ended, after = asyncio.run(go())
+    assert ended.status == "error"  # 7 is a failure, and now it is 7
+    assert ended.content.startswith("[exit 7]")
+    assert "[exit -1]" not in ended.content
+    assert "the shell exited here" in ended.content
+    assert "the shell exited here: the command ended it" in ended.content
+    # The next command runs in a fresh shell, and says the state is gone.
+    assert after.status == "ok"
+    assert after.content.startswith(
+        "[the shell was restarted for this command")
+    assert "cwd, exported variables and background jobs from before are gone" \
+        in after.content
+    assert after.content.endswith("[exit 0]")
+    assert str(tmp_path) in after.content  # back at the workspace root
 
 
 # ---------------------------------------------------------------------------

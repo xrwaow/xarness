@@ -2,11 +2,11 @@
 
 The prompt carries only facts about the session that is actually running —
 facts the model cannot get from the tool descriptions or by looking around:
-the mode, what the sandbox is, where the workspace lives, what git does,
-whether there is a network, and which toolchains are first-class here.
-Behavioral policy (how to edit, when to verify, how to report) is
-deliberately absent: the tool descriptions state what a tool does, and
-anything beyond that is the model's judgement, not the harness's.
+the mode, the interface, what the sandbox is, where the workspace lives,
+what git does, whether there is a network, and which toolchains are
+first-class here. Behavioral policy (how to edit, when to verify, how to
+report) is deliberately absent: the tool descriptions state what a tool
+does, and anything beyond that is the model's judgement, not the harness's.
 
 :func:`system_prompt` is the single place that turns a session's sandbox into
 text, so the prompt always matches the tool set it was given.
@@ -16,10 +16,81 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from .repl import KERNEL_API
 from .sandbox import REFS_ANCHOR, has_ref_mounts
 
 if TYPE_CHECKING:  # annotation-only; avoids an import cycle at runtime
     from .sandbox import SandboxConfig
+
+
+def _repl_lines(
+    mode: str,
+    kernel_names: set[str] | None = None,
+    mcp_servers: list[str] | None = None,
+    native_names: set[str] | None = None,
+) -> list[str]:
+    """The interface block: what acting through a kernel changes.
+
+    The kernel-API table comes from :data:`repl.KERNEL_API`, the same tuple
+    the kernel source is generated from and the pairing test checks, so the
+    documented API cannot drift from the one that exists. ``kernel_names``
+    limits it to the functions this session actually registered, and
+    ``native_names`` does the same for the sentence about the capabilities
+    that are native *and* in the namespace — a child has neither, so it must
+    not be told it can call them."""
+    lines = [
+        "Interface: REPL",
+        "- You act by writing Python in one persistent kernel for this "
+        "session: variables, imports and objects persist between calls, and "
+        "top-level `await` works.",
+        "- Only what the code prints — plus the repr of a final expression "
+        "when it is not None — reaches this context. Keep large results in "
+        "variables and print a slice (`print(x[:2000])`); a value you never "
+        "print never costs tokens.",
+        "- Background asyncio tasks keep running between cells; their output "
+        "is reported with the next cell under a [background output] label.",
+        "- A cell that runs past its deadline is interrupted, and its "
+        "variables and imports survive; only a cell that will not yield to "
+        "the interrupt is restarted, and the result then says the namespace "
+        "is gone. bash() runs in the session's own shell, so its cwd, "
+        "exported variables and background jobs survive a kernel restart; a "
+        "command that ends that shell (`exit`, `kill $$`) loses them, and "
+        "its result says so.",
+        "- These functions are already in the kernel's namespace:",
+    ]
+    for function in KERNEL_API:
+        if kernel_names is not None and function.name not in kernel_names:
+            continue
+        lines.append(f"    {function.signature}")
+        lines.append(f"      {function.purpose}")
+    native_also = [
+        name for name in ("subagent", "ask_user")
+        if native_names is None or name in native_names
+    ]
+    if native_also:
+        names = " and ".join(f"`{name}`" for name in native_also)
+        plural = len(native_also) > 1
+        lines.append(
+            f"- {names} {'are' if plural else 'is'} also "
+            f"{'native tools' if plural else 'a native tool'}; calling "
+            f"{'either' if plural else 'it'} from a cell runs the same host "
+            "request and does not consume the cell's deadline.")
+    if mode == "plan":
+        lines.append(
+            "- This is a read-only session: the workspace is mounted "
+            "read-only and the writing helpers are not registered."
+        )
+    if mcp_servers and (kernel_names is None or "mcp" in kernel_names):
+        # Only when the session actually registered the ``mcp`` capability: a
+        # connected server with no enabled tools has nothing to call, and
+        # naming the namespace would document a function that does not exist.
+        lines.append(
+            "- MCP servers (" + ", ".join(mcp_servers) + ") are "
+            "`mcp.<server>.<tool>(...)`; `dir(mcp.<server>)` lists a "
+            "server's tools, `mcp.<server>` alone prints a table with each "
+            "tool's summary, and `mcp(server, tool, **kwargs)` reaches any "
+            "tool without a modelled signature.")
+    return lines
 
 
 def system_prompt(
@@ -30,6 +101,9 @@ def system_prompt(
     git_write: bool = False,
     default_timeout: float | None = None,
     mcp_servers: list[str] | None = None,
+    kernel_names: set[str] | None = None,
+    native_names: set[str] | None = None,
+    interface: str = "tools",
 ) -> str:
     """Render the whole system prompt for one session.
 
@@ -60,8 +134,10 @@ def system_prompt(
         ),
         f"Mode: {modename}" + (" (read-only)" if mode == "plan" else " (read/write)"),
         "",
-        "Environment",
     ]
+    if interface == "repl":
+        lines += _repl_lines(mode, kernel_names, mcp_servers, native_names)
+    lines += ["Environment"]
     if container:
         lines.append(
             "- /tmp is a tmpfs wiped when the shell restarts; the host home "

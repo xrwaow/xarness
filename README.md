@@ -18,6 +18,7 @@ When a filesystem sandbox is available, the model gets:
 | `write_file` | write | Create or overwrite a file |
 | `edit_file` | write | Replace exact, unique strings in a file — pass a list of edits to change several places in one call; the result includes a diff of what changed |
 | `run_bash` | plan + write | Run a shell command in a persistent sandboxed shell (cwd and env vars survive across calls). In plan mode the workspace is mounted read-only |
+| `repl` | write, or plan with a container | Run Python in one persistent kernel for the whole session — the one tool the REPL interface adds (see below) |
 | `ask_user` | plan + write | Ask you a clarifying question in the TUI — with the choices to pick from (press a number) or your own written answer |
 | `subagent` | plan + write | Run a fresh agent on one self-contained task in the same workspace and return its final answer (see below) |
 
@@ -25,6 +26,15 @@ Each tool's description names only the environment it runs in — the
 container for a sandboxed session, your machine for `--sandbox false` — and
 is fixed when the session's tool set is built, so the schema stays stable
 for the provider's prompt cache.
+
+`run_bash` and every `repl` cell's `bash()` share one persistent shell per
+session, so `cd` and `export` carry over between calls. A command that ends
+the shell itself (`exit 42`, `kill $$`, a syntax error) reports the shell's
+own status and says the shell exited; the next command then announces the
+restart, because its cwd, exported variables and background jobs are gone.
+A timeout or a mount change (`/mode`, `/refs`) restarts the shell the same
+way and says so — a silent restart is how an agent ends up believing it is
+still in the directory of an earlier command.
 
 `subagent` starts a child session with no memory of the current
 conversation, no `ask_user` and no `subagent` tool of its own, and returns
@@ -57,6 +67,13 @@ host-side subprocess speaking the Model Context Protocol over stdio, or a
 remote Streamable HTTP endpoint; in both cases its tools appear as
 `mcp__<server>__<tool>` to the model and as `<server> · <tool>` in the
 transcript.
+
+A failed call does not condemn a server. A JSON-RPC error — an unknown tool
+name, bad parameters — is reported as that call's failure and the server
+stays connected (otherwise one mistyped name would poison every later call,
+for the life of the session and in any kernel). A server process that died
+is restarted on the next call; a transport failure that leaves the HTTP
+client unusable marks the server unavailable until `/tools` retries it.
 
 Configure servers in the `mcp` section of the config (or add one from
 `/tools`). A server is exactly one of `command` (stdio) or `url` (HTTP):
@@ -139,6 +156,119 @@ Switch between modes with `/mode`:
   read-only `glob`/`grep` tools are provided instead.
 - **write** — the model can read, edit, and run shell commands.
 
+### REPL interface
+
+The tool set above is the *tools* interface. A session can instead be
+created in the **repl** interface: `xarness --repl`, the `/repl` toggle in
+the TUI/web UI before the first message, or `interface` on
+`create_session`. The interface is fixed when the session is created — it is
+saved with the session and restored on resume, and there is no `/repl`
+after attach. Switching mid-session made the surface a moving target for
+the model, and the create → `set_interface` → `send_message` sequence raced
+the first turn (`✗ HTTP 400: wait for the current turn or compaction to
+finish first`). If you are already attached, start a new chat (`/new`).
+
+In this interface the model gets exactly three native tools — `repl`,
+`subagent` and `ask_user` — and everything else is a plain Python function
+already in the kernel's namespace. `repl`'s argument is Python source; it
+runs in a single kernel that lives as long as the session, so variables,
+imports and background tasks persist between calls and a large value can
+stay in the kernel until the model decides to print part of it.
+
+| Kernel function | What it does |
+| --- | --- |
+| `await bash(command, timeout_seconds=None)` | run a shell command in the session's persistent shell |
+| `await read_file(path, start_line=None, end_line=None)` | read a file |
+| `await write_file(path, content)` | create or overwrite a file |
+| `await edit_file(path, edits)` | replace unique strings — each edit is `{old_string, new_string, replace_all?}` |
+| `await glob(pattern, path='.')` | find files by glob pattern |
+| `await grep(pattern, path='.', glob=None, case_sensitive=True, max_results=100)` | search file contents with a regular expression |
+| `await ask_user(questions)` | ask you a clarifying question |
+| `await subagent(prompt, mode=None)` | run a fresh agent on one self-contained task; `asyncio.gather()` runs several at once |
+| `await mcp(server, tool, **kwargs)` | call one tool of a connected MCP server |
+
+`ask_user` and `subagent` are native *and* in the namespace: their kernel
+form is not equivalent to the tool (a human's thinking time, a durable
+child with a turn boundary), so the model sees them as tools, and calling
+either from a cell runs the same host request without consuming the cell's
+deadline. Every function in the table is the same capability record the
+tools interface renders as a tool — one handler, one args model, one error
+text — and the prompt's copy of the table above is generated from the
+same `KERNEL_API` record, so the prompt cannot document a function the
+kernel does not have.
+
+Only the functions the session may use are registered, so the permission
+model is unchanged: a read-only session has no `write_file`/`edit_file` and
+its workspace mount is read-only, and calling one anyway raises an ordinary
+Python exception with the harness's wording. MCP tools are not tools at
+all: servers arrive as data in a manifest and are reached as
+`mcp.<server>.<tool>(...)` (or `mcp(server, tool, **kwargs)`), and
+`dir(mcp.<server>)` / `mcp.<server>` list a server's tools — no per-tool
+install step, so a kernel restart needs no replay and the prompt lists
+servers instead of every tool name. Top-level `await` works in a cell,
+output streams live as it is printed, and a cell's final expression is
+echoed the way a REPL does it.
+
+The kernel is started through the same sandbox argv as the shell, so
+`--sandbox false` runs it on your own machine. That is why a container-free
+repl session is always **write**: nothing can make arbitrary Python
+read-only without a mount, so `--repl --sandbox false` forces `write` at
+creation and refuses `/mode plan` (a resumed session is clamped with a
+notice). Plan mode *with* a container gets a read-only kernel: arbitrary
+Python, but the workspace is mounted read-only. The tools interface's own
+plan rule is untouched.
+
+The namespace survives an interrupt and a *session end*, up to two caps. A
+cell that runs past its deadline is interrupted, and its variables and
+imports survive; only a cell that will not yield to the interrupt is
+killed and the kernel restarted, and that cell's result says the namespace
+is gone. `/mode`, `/sandbox` or `/refs` changing the mounts restarts the
+kernel too (the next cell's result says the variables are gone), because a
+restart with new mounts is a different machine.
+
+Ending a session does not lose the namespace: it is pickled (with `dill`)
+into the session directory next to the image blobs, ~1.5 s after a settled
+cell and unconditionally when the session stops, and resuming a saved
+session restores it before the first turn. The next user message then
+carries a `[python-state]` notice naming what came back (or saying the
+namespace is empty, and why, when the snapshot is missing or unusable) —
+rendered dimmed in the TUI.
+
+Two caps bound the file, both applied *while pickling inside the kernel*,
+so a variable too big to keep never crosses the pipe: 16 MiB per variable
+(it is skipped and named in the manifest) and 256 MiB in total (the rest
+are pruned). Restoring is all-or-nothing: every value is loaded before the
+namespace is touched, so a corrupt snapshot is a reported restore failure
+and an empty kernel, never half a namespace; a loader that will not answer
+within 30 s is killed rather than left half-built. A Python without `dill`
+is simply "no snapshots" — the kernel still starts and cells still run.
+
+At compaction the kernel is pruned rather than restarted: variables above
+the per-variable cap are deleted, the survivors are named in a
+`[python-state]` notice, and only the newest notice is kept. What the prune
+deletes is copied first, into `kernel.pre-prune-<stamp>.snapshot` in the
+same directory (the per-variable cap lifted, the aggregate one unchanged),
+keeping the newest two generations — a recovery copy for you, never
+restored automatically and never shown to the model.
+
+The `bash()` shell is a separate process: it keeps its cwd and exports
+across a kernel restart, and loses them only when a command ends it (its
+result says so). Output a background task prints between cells is shown
+labelled on the next cell.
+
+A repl cell is tracked like a `run_bash` call rather than as an explicit
+write: the workspace is snapshotted before and after the cell, so its
+changes are recorded at cell granularity. Unlike a command's, though, the
+session that ran the cell is known, so `/diff` attributes those rows to it
+(`mine` for the agent that ran the cell, the session's colour for another)
+instead of calling them anonymous agent work. `/accept` and `/reject` work
+as usual; `/undo` and `/retry` are refused while you are *in* a repl
+session — kernel state is a second history with no version history, and
+rolling back messages cannot un-mutate an object. `/reject` also resets
+the kernel and queues a notice for the next turn: the files those variables
+were derived from were reverted, so keeping the namespace would be silent
+staleness.
+
 ### Sandbox
 
 Filesystem and shell tools run inside [bubblewrap](https://github.com/containers/bubblewrap)
@@ -189,7 +319,8 @@ commands cannot change files either.
 
 **Live adjustments.** Everything mount-affecting (plan/write mode, refs) is
 fingerprinted; when a setting changes at runtime (`/mode`),
-the persistent shell restarts with the new mounts on its next command.
+the persistent shell restarts with the new mounts on its next command, and
+that command's result says the cwd and exports started over.
 Network and GPU access are fixed at launch: `xarness --network false
 --gpu false` runs the sandbox fully offline and without device access (each
 flag takes an explicit `true`/`false`; leave it out to keep the sandbox
@@ -278,7 +409,9 @@ file just before the call and just after it (either one absent when the path
 did not exist). Every `run_bash` snapshots the workspace before the command
 and again after it, and records the paths that differ plus the ignored
 directories the command created (the two snapshots are the only part
-serialized: two agents' commands can run at once). A command's changes are
+serialized: two agents' commands can run at once). A `repl` cell is a
+command window too, bracketed by snapshots the same way. A command's
+changes are
 recorded whatever its exit status — a failing command (or one that times
 out) still leaves its writes on disk, so they are the agent's work, not
 drift. Nothing else is recorded, and a command that changes nothing records
@@ -290,7 +423,7 @@ it:
 
 | Label | Meaning |
 | --- | --- |
-| `mine` | the path was written by one of *this* agent's `write_file`/`edit_file` calls |
+| `mine` | the path was written by one of *this* agent's `write_file`/`edit_file` calls, or changed by one of its `repl` cells |
 | `agent` | another agent's explicit write, or any `run_bash` change |
 | `auto` | an ignored path an agent's command created: a build-output/cache directory, or a content-detected binary (compiled artifacts, media, archives, …) |
 | `drift` | anything no recorded call covers: your own edits, or changes that happened while no agent ran |
@@ -341,9 +474,11 @@ session re-reads it before computing a diff — one agent's write is never
 invisible to another host. The table assigns the sequence numbers, so two
 hosts cannot claim the same one and lose a write.
 
-**A bash window.** The before/after snapshots bracket the whole `run_bash`
-call, so an edit *you* make while a command is running lands in that event
-and is labelled `agent`. That is the one attribution hole, and it is
+**A command window.** The before/after snapshots bracket the whole `run_bash`
+call (and, in the repl interface, the whole `repl` cell), so an edit *you*
+make while a command is running lands in that event — and is therefore
+labelled `agent` (or credited to the session, for a cell). That is the one
+attribution hole, and it is
 deliberate: no markers, no timestamps, no heuristics.
 
 **Ignored paths never enter a snapshot.** Benchmarks showed that tracking
@@ -641,6 +776,7 @@ xarness --preset work                # named preset
 xarness --workspace ./some-project   # sandbox root (default: cwd)
 xarness --network false --gpu false  # fully offline, no device access
 xarness --enable_tracking false      # no checkpoints/diff bar/undo
+xarness --repl                        # the REPL interface: one persistent Python kernel (fixed for the session)
 xarness --session my-session         # attach/load a saved session
 xarness --sessions                   # list active sessions
 xarness --kill                       # close all active sessions and stop the host (sessions stay saved)
@@ -751,7 +887,9 @@ host first and keeps the cache only for when the host is away.
 It covers what the TUI does: streaming answers and reasoning, expandable
 tool rows, the ask/approve prompt, session list and switching, interrupt
 (`Esc` twice, or the **Stop** button), every slash command, the
-diff/accept/reject bar, plan/write mode, model and sandbox pickers, `@` file
+diff/accept/reject bar, plan/write mode, the tools/repl chip for the next
+session (the interface is fixed at creation, so after attach it only
+says so), model and sandbox pickers, `@` file
 mentions, image attachments and the status line. Opening the bare address
 lands on a **home screen**: what is running, the recent sessions, and the
 folders a new one can start in; the topbar names the folder the first
@@ -844,6 +982,7 @@ time:
 | `/filter add <path>` / `/filter remove <path>` / `/filter list` | Add or remove a workspace path excluded from the sandbox mounts |
 | `/sessions` | Resume a previous session of this workspace; a subagent (`agent-N`) is listed only when you open the picker from its parent's family, and a group stays together and moves to the live section when any member is live |
 | `/mode` | Switch between plan (read-only) and write mode |
+| `/repl` | Use the REPL interface (a persistent Python kernel; see “REPL interface” above) for the next session — the interface is fixed when a session is created |
 | `/theme` | Choose a color theme |
 | `/refs` | Add or remove this workspace's external reference paths. Ref paths are bound read-only inside the container at `/tmp/refs/<alias>` — the same path tool calls and the shell use (nothing is created in your worktree); they persist per workspace and are shared by every session opened there |
 | `/new` | Start a new chat |
@@ -926,8 +1065,10 @@ src/xarness/
   api.py          HTTP/SSE endpoints used by the TUI and other clients
   clientlib.py    async client used by the TUI (host spawn + API calls)
   conversation.py plain message history, wire-format faithful
-  prompts.py      the one system-prompt renderer (mode + environment facts)
-  tools.py        tool registry: read/write/edit, run_bash, ask_user, subagent
+  prompts.py      the one system-prompt renderer (mode + interface + environment facts)
+  tools.py        tool registry: read/write/edit, run_bash, repl, ask_user, subagent
+  repl.py         the persistent Python kernel, generated from its KERNEL_API table
+  surface.py      the surface policy as data: which capabilities are native where
   sandbox.py      bubblewrap sandbox: one-shot file tools + persistent shell
   workspace.py    per-repo tracked state: baseline, event log, labels, accept/reject/undo
   session_store.py  SQLite persistence: state row, message rows, image blobs

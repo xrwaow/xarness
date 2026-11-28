@@ -155,6 +155,8 @@ _command("sessions", "resume a previous session",
          lambda s, a: s.call_later(s._open_sessions_async))
 _command("mode", "switch between plan (read-only) and write mode",
          lambda s, a: s._switch_mode())
+_command("repl", "use a persistent Python kernel for the next session",
+         lambda s, a: s._switch_interface())
 _command("sandbox", "choose this session's sandbox profile (idle only)",
          lambda s, a: s._pick_sandbox())
 _command("filter", "add/remove/list paths excluded from the sandbox mounts",
@@ -368,6 +370,7 @@ class AgentApp(App[None]):
         enable_tracking: bool | None = None,
         no_init_repo: bool = False,
         no_session: bool = False,
+        interface: str = "tools",
         startup_notices: list[str] | None = None,
     ) -> None:
         super().__init__()
@@ -431,8 +434,10 @@ class AgentApp(App[None]):
         self._phase = "idle"
         self._pending_entry = None
         # Draft-chat state (before any session exists): the mode Tab toggles
-        # locally and is applied to the session once it is created.
+        # locally and is applied to the session once it is created; /repl does
+        # the same for the interface (fixed at creation, no switching after).
         self._draft_mode = "write"
+        self._draft_interface = interface
 
     # -- live phase (the pending strip's only owner) ---------------------
 
@@ -805,6 +810,7 @@ class AgentApp(App[None]):
             display_name=status.model_display_name,
             effort=status.cot_strength,
             mode=status.mode,
+            interface=status.interface,
             total_in=status.usage_total.input_tokens,
             total_out=status.usage_total.output_tokens,
             context_used=status.last_usage.context_tokens(),
@@ -838,6 +844,7 @@ class AgentApp(App[None]):
             max_context = 128_000
         return Status(
             mode=self._draft_mode,
+            interface=self._draft_interface,
             model_name=target or "",
             model_display_name=display_name,
             cot_strength=effort,
@@ -990,6 +997,10 @@ class AgentApp(App[None]):
                 enable_tracking=self.enable_tracking,
                 no_init_repo=self.no_init_repo,
                 no_session=self.no_session,
+                # Carried on creation, not promoted after: the first turn
+                # already runs in the requested surface (the create →
+                # SetInterface → SendMessage race).
+                interface=self._draft_interface,
                 # The view picked in the draft becomes the new session's.
                 view=ViewState(diff_scope=self._selected_diff_scope()),
             ))
@@ -1005,10 +1016,11 @@ class AgentApp(App[None]):
         self.enable_tracking = None
         await self._attach(summary.name)
         # Carry the draft-mode toggle (Tab before any message) into the
-        # freshly created session.
+        # freshly created session. The interface travelled on creation.
         if self._draft_mode != "write":
             self._post_command(SetMode(mode=self._draft_mode))
         self._draft_mode = "write"
+        self._draft_interface = "tools"
         return True
 
     async def _submit_async(
@@ -1201,6 +1213,21 @@ class AgentApp(App[None]):
         current = self.view_status.mode
         new_mode = "plan" if current == "write" else "write"
         self._post_command(SetMode(mode=new_mode))
+
+    def _switch_interface(self) -> None:
+        """Toggle tools ↔ repl before a session exists (the draft only).
+
+        The interface is fixed at creation: switching it under a live agent
+        confused the model and raced the create path, so /repl after attach
+        is a notice, not a command."""
+        if self.session_name is not None:
+            self._notice(
+                "the interface is fixed when the session is created; "
+                "start a new chat (/new) to use the repl")
+            return
+        self._draft_interface = (
+            "repl" if self._draft_interface == "tools" else "tools")
+        self._refresh_status()
 
     async def _run_undo_to(self, message_id: str) -> None:
         """Click-to-undo: drop the clicked user message and everything after

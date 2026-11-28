@@ -14,7 +14,7 @@ export const MAX_LIVE_TOOL_OUTPUT = 65536;
 let nextId = 1;
 const item = (kind, props) => ({ id: nextId++, kind, ...props });
 const userItem = (m) =>
-  item('user', { text: messageText(m), images: imageRefs(m), messageId: m.id || null, armed: false });
+  item('user', { text: messageText(m), images: imageRefs(m), messageId: m.id || null, armed: false, notice: !!m.is_notice });
 const thinkingItem = (text, props = {}) =>
   item('thinking', { text, done: false, duration: null, expanded: false, tokens: null, started: null, ...props });
 const answerItem = (props = {}) => item('answer', { chunks: [], live: '', finalized: false, ...props });
@@ -64,7 +64,7 @@ export function messageText(message) {
 function turnSummaries(messages) {
   const starts = [];
   messages.forEach((m, i) => {
-    if (m.role === 'user' && !m.is_summary) starts.push(i);
+    if (m.role === 'user' && !m.is_summary && !m.is_notice) starts.push(i);
   });
   const summaries = new Map();
   starts.forEach((start, n) => {

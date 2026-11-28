@@ -262,6 +262,52 @@ def _bash_body(call: ToolCallView) -> RenderableType:
     return _with_output(_command(call.args, unescape=False), call.output)
 
 
+# -- repl: a cell of Python -------------------------------------------------
+
+def _python_code(args_text: str) -> str:
+    """The cell's source, from complete or still-streaming arguments."""
+    code = json_tool_args(args_text).get("code")
+    if isinstance(code, str):
+        return code
+    return _partial_string(args_text, "code", unescape=True) or ""
+
+
+def _repl_line(args_text: str) -> str:
+    """The first non-empty line of the cell: a cell whose first line is a
+    blank or a comment should not read as a bare "Running repl"."""
+    first = next(
+        (line.strip() for line in _python_code(args_text).splitlines()
+         if line.strip()),
+        "",
+    )
+    return _shorten(first, 80)
+
+
+def _repl_live(args_text: str) -> tuple[str, str]:
+    return "repl", _repl_line(args_text)
+
+
+def _repl_settled(args_text: str) -> Text | None:
+    code = _python_code(args_text)
+    lines = [line for line in code.splitlines() if line.strip()]
+    if not lines:
+        return None
+    detail = Text(" ")
+    detail.append(
+        f"· {len(lines)} line{'s' if len(lines) != 1 else ''}",
+        style=theme.PALETTE["muted"],
+    )
+    return detail
+
+
+def _repl_body(call: ToolCallView) -> RenderableType:
+    code = _python_code(call.args)
+    body = highlight_code(code, language="python") if code else Text(call.args)
+    if call.output:
+        body.append("\n" + call.output)
+    return body
+
+
 def _plain_body(call: ToolCallView) -> RenderableType:
     body = _command(call.args) if call.name == "run_bash" else call.args
     return _with_output(body, call.output)
@@ -372,6 +418,7 @@ TOOL_VIEWS: dict[str, ToolView] = {
     "edit_file": (_edit_live, _edit_settled, _edit_body),
     "read_file": (_read_live, _read_settled, _read_body),
     "run_bash": (_bash_live, _bash_settled, _bash_body),
+    "repl": (_repl_live, _repl_settled, _repl_body),
 }
 
 

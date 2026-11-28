@@ -218,6 +218,9 @@ class StoredSession(BaseModel):
     usage_total: Usage = Field(default_factory=Usage)
     last_usage: Usage = Field(default_factory=Usage)
     mode: str | None = None
+    # How the model acts (see protocol.Interface): "tools" or "repl". Absent
+    # on rows written before the interface existed, which means "tools".
+    interface: str | None = None
     # The clients' view choices (see protocol.ViewState). View state, but
     # per-session, so it rides along with the rest of the session info.
     view: ViewState = Field(default_factory=ViewState)

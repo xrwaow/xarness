@@ -140,6 +140,39 @@ def test_server_flags_against_a_live_host_add_the_listener(monkeypatch) -> None:
     assert seen["foreground"] is None
 
 
+def test_repl_flag_reaches_the_app_and_tools_is_the_default(
+    tmp_path, monkeypatch,
+) -> None:
+    """``--repl`` is a creation-time flag, so it must arrive as the app's
+    draft interface (the app sends it on ``CreateSessionRequest``)."""
+    from xarness.tui import app as tui_app
+
+    seen: dict = {}
+
+    class FakeApp:
+        def __init__(self, *args, **kwargs) -> None:
+            seen.clear()
+            seen.update(kwargs)
+
+        def run(self) -> None:
+            pass
+
+    monkeypatch.setattr(cli, "DEFAULT_CONFIG_PATH", tmp_path / "config.json")
+    monkeypatch.setattr(tui_app, "AgentApp", FakeApp)
+
+    args = build_parser().parse_args(["--workspace", str(tmp_path / "ws")])
+    assert args.repl is False
+    cli._run_chat(args)
+    # The tools interface is the default, explicit rather than absent.
+    assert seen["interface"] == "tools"
+
+    args = build_parser().parse_args(
+        ["--workspace", str(tmp_path / "ws"), "--repl"])
+    assert args.repl is True
+    cli._run_chat(args)
+    assert seen["interface"] == "repl"
+
+
 def test_chat_startup_creates_a_starter_config(tmp_path, monkeypatch) -> None:
     from xarness.tui import app as tui_app
 

@@ -46,13 +46,14 @@ Slash commands (`COMMANDS` in `src/xarness/tui/app.py`): `tools`, `model`,
 | load earlier messages | `GET …/messages?range=[<start-40>:<start>]&slim=true` (a `MessagePage`; autoloaded near the top) |
 | expand a block / row | `GET …/messages/{index}?content=false` (headers) / `content=true` (the round's output) |
 | send message (no local echo) | `POST …/commands` `{type:"send_message"}` |
-| draft chat → first session | `POST /v1/sessions` `{workspace?, model?, view}` (then attach) |
+| draft chat → first session | `POST /v1/sessions` `{workspace?, model?, interface?, view}` (then attach) |
 | home: live / recent / folders | `GET /v1/events` (SSE: `snapshot`, then `session_changed` / `sessions_removed`), `GET /v1/workspaces` |
 | interrupt (double Esc / Stop button) | `{type:"cancel"}` |
 | steer queue: discard / send now | `{type:"discard_queued"}` / `{type:"flush_queued"}` |
 | ask tool answer / skip | `{type:"answer_ask", ask_id, answers}`; `AskResolved` closes it |
-| undo, click-to-undo, retry | `{type:"rollback"}` / `{type:"rollback", message_id}` / `{type:"rollback", resend:true}`; result's `user_text` goes back in the input |
+| undo, click-to-undo, retry | `{type:"rollback"}` / `{type:"rollback", message_id}` / `{type:"rollback", resend:true}`; result's `user_text` goes back in the input. Refused (an error toast) while the session is in the repl interface: kernel state has no version history. |
 | `/mode` (and Tab) | `{type:"set_mode", mode}` |
+| `/repl` (and the toolbar chip) | draft only: `interface` rides on `POST /v1/sessions` (there is no `set_interface` — the interface is fixed at creation, so after attach the chip only toasts; see TODO.md §1.1). A repl row renders as Python source + output. |
 | `/model` | `GET /v1/config`, `{type:"switch_model"}`, `PUT /v1/config/defaults` |
 | `/sandbox` | `GET /v1/config` → `{type:"set_sandbox"}` |
 | `/filter add|remove|list` | `{type:"filter"}` / `status.filter_list` |

@@ -13,7 +13,7 @@ from typing import Annotated, Literal, Union
 from pydantic import BaseModel, ConfigDict, Field
 
 from ..images import ImageRef
-from .views import McpScope, Mode, ViewState
+from .views import McpScope, Mode, Interface, ViewState
 
 
 class CommandBase(BaseModel):
@@ -200,6 +200,11 @@ class CreateSessionRequest(BaseModel):
     enable_tracking: bool | None = None
     no_session: bool = False
     first_message: str | None = None
+    # How the model acts (see ``Interface``). Sent on creation, so the first
+    # turn already runs in the requested surface: a create-then-promote
+    # command could overtake the first SendMessage and the message would run
+    # in the wrong one (the "wait for the current turn" 400 race).
+    interface: Interface = "tools"
     # The view state the creating client had selected, so a session started
     # from a narrowed view keeps that view.
     view: ViewState = Field(default_factory=ViewState)

@@ -97,6 +97,7 @@ class UserItem(TranscriptItem):
     images: list = field(default_factory=list)
     undo_armed: bool = False
     message_id: str | None = None
+    is_notice: bool = False
 
     @classmethod
     def from_message(cls, message: ConversationMessage) -> "UserItem":
@@ -104,14 +105,18 @@ class UserItem(TranscriptItem):
             text=message.content,
             images=image_refs(message),
             message_id=message.id or None,
+            is_notice=bool(getattr(message, "is_notice", False)),
         )
 
     def handle_click(self, app, target: str | None = None) -> bool:
         """Click-to-undo, hit-tested by the presenter: a click on the
         message's own text toggles the ``↩ undo to here`` line under it, and
         only that line fires the undo — a click anywhere else on the row just
-        closes it."""
-        if not self.message_id:
+        closes it.
+
+        A harness-authored notice (``[python-state]``) is not a turn opener,
+        so it offers no undo — the web UI hides the same button."""
+        if not self.message_id or self.is_notice:
             return False
         if target == "undo":
             self.undo_armed = False

@@ -58,6 +58,9 @@ class FakeClient:
         self.commands: list[tuple[str, Event]] = []
         self.command_results: dict[str, CommandResult] = {}
         self.unloaded: list[str] = []
+        # Every create request the TUI sent, in order: the interface travels
+        # here (there is no set_interface command to inspect).
+        self.created: list = []
         self.session_calls: list[dict] = []
         # The host-wide list stream the /sessions picker follows.
         self.session_streams = 0
@@ -155,6 +158,7 @@ class FakeClient:
         return list(self.refs)
 
     async def create_session(self, request) -> SessionSummary:
+        self.created.append(request)
         return getattr(self, "create_result", None) or SessionSummary(
             name="new-session", active=True)
 
@@ -2259,6 +2263,57 @@ class DraftStatusTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([c.mode for c in set_modes], ["plan"])
             # Draft state is spent.
             self.assertEqual(app._draft_mode, "write")
+
+    async def test_repl_is_carried_on_creation_not_promoted(self) -> None:
+        """TODO §4 item 2, TUI path: /repl in a draft rides on the create
+        request, so the first turn already runs in the requested surface.
+
+        The old flow created the session, then posted SetInterface and sent
+        the message: the command could overtake the send and the first turn
+        ran in the wrong surface (the ``wait for the current turn`` 400)."""
+
+        snap = make_snapshot()
+        client = FakeClient(snap)
+        app = make_app(client, session_name=None)
+        async with run_app(app) as pilot:
+            await pilot.pause()
+            app._switch_interface()
+            await pilot.pause()
+            self.assertEqual(app._draft_interface, "repl")
+            self.assertIn("repl", str(app.query_one("#status-bar").render()))
+
+            client.create_result = SessionSummary(
+                name="s-repl", state="idle", active=True)
+            app._submit("hello", None)
+            await pilot.pause()
+            await pilot.pause()
+            self.assertTrue(client.created, "no create request was sent")
+            self.assertEqual(client.created[0].interface, "repl")
+            # No promote-after command exists at all any more.
+            self.assertEqual(
+                [c for _, c in client.commands
+                 if type(c).__name__ == "SetInterface"], [])
+            # Draft state is spent: the next chat starts on the tool set.
+            self.assertEqual(app._draft_interface, "tools")
+
+    async def test_repl_after_attach_is_a_notice_not_a_command(self) -> None:
+        """The interface is fixed at creation: in a live session /repl
+        explains, and sends nothing to the host."""
+
+        snap = make_snapshot()
+        client = FakeClient(snap)
+        app = make_app(client)  # attached to s1
+        notices: list[str] = []
+        async with run_app(app) as pilot:
+            await pilot.pause()
+            app._notice = notices.append
+            app._switch_interface()
+            await pilot.pause()
+            self.assertEqual(app.session_name, "s1")
+            self.assertEqual(app._draft_interface, "tools")
+            self.assertTrue(notices)
+            self.assertIn("fixed when the session is created", notices[0])
+            self.assertEqual(client.commands, [])
 
     async def test_draft_model_switch_updates_status_before_message(self) -> None:
         """Picking a model in a draft chat repaints the status bar right

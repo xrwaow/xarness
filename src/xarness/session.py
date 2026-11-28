@@ -64,6 +64,8 @@ from .conversation import (
     ToolMessage,
     TurnStats,
     Usage,
+    UserMessage,
+    TextPart,
     user_message,
 )
 from .gitwork import (
@@ -82,6 +84,7 @@ from .protocol import (
     ContentDelta,
     Event,
     HistoryReason,
+    Interface,
     MessageBody,
     MessagePage,
     Mode,
@@ -103,8 +106,19 @@ from .sandbox import (
     SandboxUnavailable,
     ref_infos,
 )
+from .repl import (
+    SNAPSHOT_PRE_PRUNE_KEEP,
+    SNAPSHOT_PRE_PRUNE_VAR_LIMIT,
+    ReplSession,
+)
 from .session_store import StoredSession
-from .tools import DEFAULT_TIMEOUT, build_registry
+from .surface import REPL, clamp_interface, clamp_mode
+from .tools import (
+    DEFAULT_TIMEOUT,
+    build_capabilities,
+    build_registry,
+    build_repl_skills,
+)
 from .util import parse_range, utcnow_iso as _utcnow
 from .workspace import (
     _EXPLICIT_WRITES,
@@ -116,11 +130,79 @@ from .workspace import (
 )
 
 # Tools that can change the workspace; only these trigger a DiffChanged
-# event (read_file/search tools cannot).
-MUTATING_TOOLS = frozenset({"write_file", "edit_file", "run_bash"})
+# event (read_file/search tools cannot). ``repl`` is a whole cell: tracked
+# like a command, from a snapshot before and after it.
+MUTATING_TOOLS = frozenset({"write_file", "edit_file", "run_bash", "repl"})
+
+# The subset whose change is measured from before/after snapshots rather than
+# from an explicit write's own provenance. Their events carry no per-path
+# author of the writable kind, so they are recorded whatever the call's
+# status: a cell that wrote a file and then raised (or timed out) still left
+# that file on disk. ``workspace._AUTHORED_SNAPSHOTS`` decides which of them
+# still credit the session that ran them.
+SNAPSHOT_TOOLS = MUTATING_TOOLS - {"write_file", "edit_file"}
 
 # Trailing debounce for DiffChanged after a mutating tool (one in flight).
 DIFF_DEBOUNCE_SECONDS = 0.25
+
+# Kernel snapshots live in the session directory next to the image blobs
+# (see repl.SNAPSHOT_*). ``KERNEL_SNAPSHOT_NAME`` is the resume frame a load
+# restores; the pre-prune generations are a human's recovery copy of what
+# compaction deleted, never restored automatically and never sent to a model.
+KERNEL_SNAPSHOT_NAME = "kernel.snapshot"
+KERNEL_PRE_PRUNE_PREFIX = "kernel.pre-prune-"
+KERNEL_PRE_PRUNE_SUFFIX = ".snapshot"
+
+
+def _empty_kernel_notice(problem: str | None = None) -> str:
+    """The disclosure for a repl session whose kernel starts out empty.
+
+    ``problem`` names a snapshot that existed and could not be used, so the
+    model is not told "this is a fresh session" when the variables are in
+    fact a corrupt file away."""
+    if problem:
+        opening = (
+            "This session's Python kernel is empty: the saved namespace "
+            f"could not be restored ({problem}). Variables and imports from "
+            "earlier are gone, and the persistent shell's cwd and exported "
+            "variables may be gone too."
+        )
+    else:
+        opening = (
+            "This session's Python kernel is empty (it was just created or "
+            "restored after the previous host stopped). Variables and "
+            "imports from earlier are gone, and the persistent shell's cwd "
+            "and exported variables may be gone too."
+        )
+    return f"[python-state]\n\n{opening}"
+
+
+def _restored_kernel_notice(names: list[str]) -> str:
+    """The disclosure for a resume that did restore the namespace.
+
+    Naming the survivors is the point: the model must not spend a cell
+    re-deriving what is already defined, and the user must see what came
+    back."""
+    listed = ", ".join(names)
+    return (
+        "[python-state]\n\n"
+        "Your Python kernel was restored from the previous host: these names "
+        f"are defined again: {listed}. The persistent shell was restarted, "
+        "so its cwd and exported variables may be gone."
+    )
+
+
+def _pruned_kernel_notice(kept: list[str], removed: list[str]) -> str:
+    """The compaction-time disclosure: survivors named, pruned names named."""
+    removed_text = ", ".join(removed) if removed else "(none)"
+    kept_text = ", ".join(kept) if kept else "(none)"
+    return (
+        "[python-state]\n\n"
+        "Your Python kernel persisted through compaction; its remaining "
+        "variables, imports, and helpers are still available. Variables "
+        "above the per-variable snapshot limit were removed: "
+        f"{removed_text}. These names are still defined: {kept_text}."
+    )
 
 # Commands that rewrite conversation/workspace state are rejected while a
 # turn or compaction is running.
@@ -273,6 +355,7 @@ class Session:
         sandbox: SandboxRuntime | None = None,
         workspace_state: WorkspaceState | None = None,
         mode: Mode = "write",
+        interface: Interface = "tools",
         tool_output_limit: int | None = None,
         client: StreamClient | None = None,
         config_path: Path | None = None,
@@ -300,6 +383,38 @@ class Session:
         self.sandbox.set_mode(mode)
         self.workspace_state = workspace_state
         self.mode: Mode = mode
+        # How the model acts (see protocol.Interface). ``mode`` is the
+        # permission axis; this one is orthogonal, so plan+repl is a
+        # read-only kernel. The effective value is derived per build
+        # (surface.clamp_interface) because the container is what decides it.
+        self.interface: Interface = interface
+        # How the model acts is fixed at creation; only ``mode`` may move.
+        # A non-sandboxed repl has no plan mode (nothing can make arbitrary
+        # Python read-only without a mount), so force write before the tool
+        # set and prompt are built, and tell the user if a resume asked for
+        # plan.
+        forced_mode = clamp_mode(interface, self.sandbox.config, mode)
+        self._interface_notice: str | None = None
+        if forced_mode != mode:
+            mode = forced_mode
+            self.sandbox.set_mode(mode)
+            self._interface_notice = (
+                "the repl interface on the host is always read/write: "
+                "switched this session to write mode"
+            )
+        self.mode = mode
+        # The session's Python kernel (repl interface only): created on first
+        # use and kept across tool rebuilds, so the namespace survives a
+        # capability change (a mount change restarts the process itself —
+        # the argv comparison in ReplSession._ensure_started decides that).
+        self._repl: ReplSession | None = None
+        # A loaded repl session restores its snapshot before its first turn
+        # (see _restore_kernel_snapshot). A fresh session has nothing to
+        # restore, and a kernel that starts empty is the honest default.
+        self._snapshot_restore_pending = False
+        # One pending ``[python-state]`` notice, injected immediately before
+        # the next user message; newest-only. Never authored by the user.
+        self._pending_python_notice: str | None = None
         # The clients' saved view choices for this session (the /diff panel's
         # scope chip); a saved session restores them on load.
         self.view = view or protocol.ViewState()
@@ -325,13 +440,12 @@ class Session:
             mcp or McpSettings(), workspace,
             workspace_servers=load_workspace_mcp_servers(workspace),
         )
-        self.tool_registry = build_registry(
-            self.sandbox.config, self.sandbox.shell, mode=self.mode,
-            ask_callback=self._ask_callback,
-            default_timeout=self._tool_timeout(),
-            spawn_subagent=self._spawn_subagent,
-            mcp=self.mcp,
-        )
+        # no_session: the client asked for an unsaved conversation — _persist
+        # becomes a no-op and nothing is ever written to the session store.
+        # Set before the first tool-registry build: that build gives the
+        # kernel its snapshot path, and an unsaved session has none.
+        self.no_save = no_save
+        self.tool_registry = self._make_registry()
         if tool_output_limit is not None:
             self.tool_registry.max_output_chars = tool_output_limit
 
@@ -375,9 +489,6 @@ class Session:
         # own auto_include_refs; the effective list is computed when the
         # sandbox is built).
         self.workspace_refs: list[str] = list(workspace_refs or [])
-        # no_session: the client asked for an unsaved conversation — _persist
-        # becomes a no-op and nothing is ever written to the session store.
-        self.no_save = no_save
         self._notify_workspace_cb = notify_workspace
         # Told whenever the listing row could have changed (state, pending
         # ask, attached clients). The host fans it out to GET /v1/events
@@ -438,6 +549,7 @@ class Session:
             **parts.session_kwargs(name),
             conversation=state.conversation,
             mode=state.mode or "write",
+            interface="repl" if state.interface == "repl" else "tools",
             parent_id=state.parent_id,
             view=state.view,
         )
@@ -457,6 +569,12 @@ class Session:
         # A session saved mid-turn can carry tool calls with no result; give
         # them synthetic answers so the next request is valid.
         session._repair_tool_calls()
+        # A resumed repl session keeps its namespace: the snapshot on disk is
+        # restored into the fresh kernel at the start of the first turn
+        # (lazily, so an attach never waits on a kernel start), and the
+        # [python-state] notice says whether it worked.
+        if session._registry_interface() == REPL:
+            session._snapshot_restore_pending = True
         return session
 
     # ------------------------------------------------------------------
@@ -640,6 +758,14 @@ class Session:
         # Close the sandbox shell here (not only on host eviction) so every
         # path — explicit unload, delete, eviction, shutdown — releases it.
         await self.sandbox.close()
+        # The kernel is the second long-lived process of a repl session; it
+        # must die with the session too (no bwrap --die-with-parent to do it
+        # for us after the host is gone). The namespace is flushed first: a
+        # stop inside the snapshot debounce window must still persist it.
+        if self._repl is not None:
+            await self._repl.flush_snapshot()
+            await self._repl.close(force=True)
+            self._repl = None
         # Only the owner closes MCP processes; a subagent shares its
         # parent's manager and must leave it running.
         if self._owns_mcp:
@@ -775,6 +901,7 @@ class Session:
             session_name=self.name,
             workspace=str(self.workspace),
             mode=self.mode,
+            interface=self._registry_interface(),
             model_name=self.profile_name or "",
             model_display_name=self.profile.display_name or self.profile.model_id,
             model_id=self.profile.model_id,
@@ -1152,6 +1279,15 @@ class Session:
         input), /retry (drop it and resend it), or click-to-undo to an
         earlier message."""
         label = "retry" if command.resend else "undo"
+        if self._registry_interface() == REPL:
+            # Kernel state is a second history with no versioning: name-level
+            # rollback cannot undo in-place mutations, and per-cell snapshots
+            # are not worth the machinery for "undo the last turn".
+            raise SessionError(
+                f"/{label} is not available in the repl interface: kernel "
+                "state has no version history. Use /reject to discard the "
+                "pending files and reset the kernel, or edit the code "
+                "itself.")
         if command.message_id is not None:
             message = self.conversation.message_by_id(command.message_id)
             if message is None:
@@ -1242,6 +1378,7 @@ class Session:
                 before_tokens=result.before_tokens,
                 after_tokens=result.after_tokens,
             )
+            await self._prune_kernel()
         await self._start_queued()
 
     async def _start_queued(self) -> bool:
@@ -1339,9 +1476,20 @@ class Session:
                 f"{len(unrestorable)} ignored file(s) edited by agents were "
                 "not restored: " + ", ".join(unrestorable[:5]), "warn",
             )
+        await self._reset_kernel_state("reject")
         return CommandResult()
 
     def _cmd_set_mode(self, command: protocol.SetMode) -> CommandResult:
+        if (command.mode == "plan" and self._registry_interface() == REPL
+                and self.sandbox.config is not None
+                and not self.sandbox.config.use_sandbox):
+            # Nothing can make arbitrary Python read-only without a mount, so
+            # the host repl has no plan mode at all (the toggle is disabled).
+            raise SessionError(
+                "the repl interface on the host is always read/write: "
+                "plan mode needs a container (bwrap) to mount the workspace "
+                "read-only"
+            )
         self.mode = command.mode
         self._rebuild_tools()
         self._emit_status()
@@ -1560,6 +1708,14 @@ class Session:
         self.sandbox = SandboxRuntime(
             config=config, shell=shell, name=name, settings=settings,
         )
+        forced = clamp_mode(self.interface, config, self.mode)
+        if forced != self.mode:
+            self.mode = forced
+            self.sandbox.set_mode(forced)
+            self._emit_notice(
+                "the repl interface on the host is always read/write: "
+                "switched this session to write mode", "info",
+            )
         self._rebuild_tools()
         if save:
             self._persist()
@@ -1590,6 +1746,10 @@ class Session:
         The checkpoint is ALWAYS attached — with ``before_tree=None`` when
         there is no tracking or the snapshot failed — so every turn has an
         entry and a rollback never guesses its scope."""
+        # Both disclosures belong to the turn the client is about to run; the
+        # constructor has no subscribers yet, so they wait here.
+        self._flush_interface_notice()
+        self._inject_python_notice()
         message = user_message(text, images, self.images)
         self.conversation.add(message)
         self.conversation.begin_turn(
@@ -1760,6 +1920,10 @@ class Session:
         # when there is nothing to start, so a turn begins in this first step.
         if (mcp := self.ensure_mcp()) is not None:
             await mcp
+        # A resumed repl session gets its namespace back before the first
+        # cell can run, and the outcome becomes this turn's [python-state]
+        # notice (see _restore_kernel_snapshot).
+        await self._restore_kernel_snapshot()
         # Time the model spent producing its rounds, measured as it happens
         # (see _close_out_turn). Everything else — tools, compaction,
         # queueing, teardown — is waiting, i.e. idle.
@@ -1976,7 +2140,7 @@ class Session:
         # leaves its writes on disk. Explicit writes keep the success gate.
         if record is not None and (
             result.status == "ok"
-            or (call.name == "run_bash" and result.status != "parse_error")
+            or (call.name in SNAPSHOT_TOOLS and result.status != "parse_error")
         ):
             await record()
         self._emit(protocol.ToolFinished(
@@ -2035,7 +2199,7 @@ class Session:
             if target is None:
                 return None
             return partial(self._record_write, ws, call, *target)
-        if call.name != "run_bash":
+        if call.name not in SNAPSHOT_TOOLS:
             return None
         # A fresh snapshot before the command (not the cached head).
         before = await ws.observe()
@@ -2096,6 +2260,142 @@ class Session:
                 auto=tuple(sorted(set(ignored_after) - set(ignored_before))),
             )
 
+    def _flush_interface_notice(self) -> None:
+        """Tell the user when the repl clamp overrode the requested mode.
+
+        An unsandboxed repl session has no plan mode, so a create or resume
+        that asked for one is switched to write. The status payload shows the
+        result; this says why, once, in the transcript flow."""
+        text = self._interface_notice
+        if text is None:
+            return
+        self._interface_notice = None
+        self._emit_notice(text, "info")
+
+    def _inject_python_notice(self) -> None:
+        """Place the pending ``[python-state]`` notice before the user text.
+
+        A persisted, non-user-authored message (``is_notice``), so a resume
+        or a reattach renders it as part of the history and the model sees
+        the state disclosure in the same place the user sees it. Only the
+        newest notice is kept."""
+        text = self._pending_python_notice
+        self._pending_python_notice = None
+        if not text or self._registry_interface() != REPL:
+            return
+        message = UserMessage(parts=[TextPart(text=text)], is_notice=True)
+        self.conversation.add(message)
+        self._emit_user_message(message)
+
+    def _queue_python_notice(self, text: str) -> None:
+        """Queue a ``[python-state]`` disclosure for the next user message.
+
+        Newest-only: an older notice describes a namespace that is already
+        gone, so keeping it would be a lie."""
+        self._pending_python_notice = text
+
+    async def _prune_kernel(self) -> None:
+        """Delete over-cap variables at compaction and disclose the result.
+
+        The kernel persists through compaction; this is the GC bound behind
+        that promise. A session without a live kernel has nothing to prune.
+        """
+        if self._registry_interface() != REPL or self._repl is None:
+            return
+        # The object the prune deletes is the one a human may still want
+        # back, and the model losing it is silent: keep a copy first (never
+        # restored automatically, never shown to the model).
+        await self._save_pre_prune_snapshot()
+        report = await self._repl.prune()
+        if not report.get("kept") and not report.get("removed"):
+            return
+        self._queue_python_notice(
+            _pruned_kernel_notice(report["kept"], report["removed"]))
+
+    async def _save_pre_prune_snapshot(self) -> None:
+        """Keep the namespace compaction's prune is about to trim.
+
+        A recovery copy for a human, in the session directory: the resume
+        snapshot is about to describe the pruned namespace, so without this
+        the deleted object would exist nowhere. The per-variable cap is
+        lifted (within the same aggregate budget) — the variable the prune
+        targets is exactly the one a default snapshot would skip. The newest
+        ``SNAPSHOT_PRE_PRUNE_KEEP`` generations are kept, so a session that
+        compacts repeatedly does not grow without bound."""
+        if self.no_save or self._repl is None:
+            return
+        directory = session_store.session_dir(self.name)
+        stamp = time.strftime("%Y%m%dT%H%M%S", time.gmtime())
+        path = None
+        for attempt in range(100):
+            suffix = f"-{attempt}" if attempt else ""
+            candidate = directory / (
+                f"{KERNEL_PRE_PRUNE_PREFIX}{stamp}{suffix}"
+                f"{KERNEL_PRE_PRUNE_SUFFIX}")
+            if not candidate.exists():
+                path = candidate
+                break
+        if path is None:
+            return
+        await self._repl.save_snapshot(
+            path=path, max_var=SNAPSHOT_PRE_PRUNE_VAR_LIMIT)
+        self._rotate_pre_prune_snapshots(directory)
+
+    @staticmethod
+    def _rotate_pre_prune_snapshots(directory: Path) -> None:
+        """Keep only the newest ``SNAPSHOT_PRE_PRUNE_KEEP`` generations.
+
+        The names carry a sortable UTC stamp, so the sort is chronological
+        without reading a single file (and a prune inside the same second
+        only adds a ``-N`` suffix, which sorts after it)."""
+        try:
+            generations = sorted(directory.glob(
+                f"{KERNEL_PRE_PRUNE_PREFIX}*{KERNEL_PRE_PRUNE_SUFFIX}"))
+        except OSError:
+            return
+        for stale in generations[:max(0, len(generations) - SNAPSHOT_PRE_PRUNE_KEEP)]:
+            try:
+                stale.unlink()
+            except OSError:
+                pass
+
+    async def _reset_kernel_state(self, reason: str) -> None:
+        """Drop the Python namespace and the persistent shell after a revert.
+
+        ``reject`` reverts the files those variables were derived from and
+        moves the workspace under the shell's cwd, so keeping either is
+        silent staleness. Accept (and ordinary turns) are unchanged.
+        """
+        if self._registry_interface() != REPL:
+            return
+        if self._repl is not None:
+            await self._repl.close(force=True)
+            self._repl = None
+        # The snapshot describes variables derived from the files the revert
+        # just moved: restoring it later would resurrect exactly the staleness
+        # this reset exists to prevent.
+        path = self._kernel_snapshot_path()
+        if path is not None:
+            try:
+                path.unlink()
+            except OSError:
+                pass
+        config = self.sandbox.config
+        if config is not None and self.sandbox.shell is not None:
+            await self.sandbox.shell.close(force=True)
+            self.sandbox.shell = SandboxSession(
+                config, default_timeout=self._tool_timeout())
+        self._rebuild_tools()
+        self._queue_python_notice(
+            "[python-state]\n\n"
+            f"The Python kernel was reset after {reason}: its variables and "
+            "imports are gone, and the persistent shell was restarted, so "
+            "its cwd and exported variables may be gone too."
+        )
+        self._emit_notice(
+            f"{reason}: the Python kernel and shell were reset for this "
+            "session", "info")
+
     def _inject_queued(self) -> None:
         """Inject the steering queue at a round boundary: the messages land in
         the history as ONE user message (with the oldest send_time) so the next
@@ -2105,6 +2405,7 @@ class Session:
             return
         items = self._queued
         self._queued = []
+        self._inject_python_notice()
         text, images, send_time = _merge_steer(items)
         message = user_message(
             text, images, self.images,
@@ -2224,12 +2525,27 @@ class Session:
     def _refresh_system_prompt(self) -> None:
         """Derive the mode-aware system prompt for the next request. It is
         never persisted in the conversation."""
+        interface = self._registry_interface()
         self.system_prompt = system_prompt(
             self.sandbox.config, self.mode,
             tracked=self.workspace_state is not None,
             git_write=self.sandbox.allow_git_write,
             default_timeout=self._tool_timeout(),
             mcp_servers=self.mcp.connected_server_names(),
+            # In the repl the tools interface carries MCP names in schemas;
+            # here the prompt owns the namespace line, and the kernel-API
+            # block names only what this session actually registered.
+            kernel_names=(
+                set(self._repl.skills) if self._repl is not None
+                and interface == REPL else None
+            ),
+            # The capabilities that are native *and* in the namespace: a
+            # child has neither, so the prompt must not offer them.
+            native_names=(
+                {tool.name for tool in self.tool_registry.tools()}
+                if interface == REPL else None
+            ),
+            interface=interface,
         )
 
     def _tool_timeout(self) -> float:
@@ -2238,18 +2554,123 @@ class Session:
         settings = self.sandbox.settings
         return settings.default_timeout if settings is not None else DEFAULT_TIMEOUT
 
-    def _rebuild_tools(self, output_limit: int | None = None) -> None:
-        """Rebuild tools for the current mode/sandbox, preserving the output cap."""
-        self.sandbox.set_mode(self.mode)
-        limit = output_limit if output_limit is not None else self.tool_registry.max_output_chars
-        self.tool_registry = build_registry(
+    def _registry_interface(self) -> str:
+        """The interface the tool set and the prompt are built for.
+
+        Not always ``self.interface``: a plan kernel with no container to
+        mount the workspace read-only falls back to the tool set (see
+        surface.clamp_interface)."""
+        return clamp_interface(self.interface, self.sandbox.config)
+
+    def _ensure_repl(self) -> ReplSession:
+        """The session's kernel, created on first use and kept afterwards.
+
+        The sandbox config is adopted on every rebuild: the kernel reads it
+        when it starts, so a mount change (plan/write, refs, a new sandbox
+        profile) restarts it on the next cell, exactly like the shell. The
+        skill table is assigned by :meth:`_make_registry` from the same
+        capability records the provider sees."""
+        if self._repl is None:
+            self._repl = ReplSession(
+                self.sandbox.config, default_timeout=self._tool_timeout())
+        else:
+            self._repl.config = self.sandbox.config
+            self._repl.default_timeout = self._tool_timeout()
+        self._repl.snapshot_path = self._kernel_snapshot_path()
+        return self._repl
+
+    def _kernel_snapshot_path(self) -> Path | None:
+        """Where this session's resumable namespace lives.
+
+        ``None`` for an unsaved conversation (``no_session``): nothing about
+        it may survive the host, and a snapshot is the largest thing it
+        would write."""
+        if self.no_save:
+            return None
+        return session_store.session_dir(self.name) / KERNEL_SNAPSHOT_NAME
+
+    async def _restore_kernel_snapshot(self) -> None:
+        """Put a resumed session's namespace back, before its first turn.
+
+        Lazy on purpose: :meth:`load` is synchronous and an attach must not
+        wait on a kernel start, so the work happens here, where the first
+        turn has already accepted the wait. The outcome becomes the pending
+        ``[python-state]`` notice — restored names, or the disclosure that
+        the namespace is empty (naming a snapshot that existed but could not
+        be used, so a lost namespace never looks like a fresh session)."""
+        if not self._snapshot_restore_pending:
+            return
+        self._snapshot_restore_pending = False
+        if self._registry_interface() != REPL:
+            return
+        repl = self._ensure_repl()
+        report = await repl.restore_snapshot()
+        if report.get("ok"):
+            names = list(report.get("names") or [])
+            self._queue_python_notice(
+                _restored_kernel_notice(names) if names
+                else _empty_kernel_notice(None))
+            return
+        reason = report.get("reason")
+        problem = None
+        if reason == "corrupt":
+            problem = f"the saved snapshot is unusable: {report.get('error')}"
+        elif reason == "failed":
+            problem = f"restoring it failed: {report.get('error')}"
+        self._queue_python_notice(_empty_kernel_notice(problem))
+
+    def _mcp_kernel_manifest(self) -> dict:
+        """Server/tool metadata for the kernel's static ``mcp`` object.
+
+        Data, never installed code: a restart only needs this resent, and a
+        reconnect only replaces it."""
+        from . import mcp_schema as mcp_schema_module
+
+        servers: dict[str, dict] = {}
+        for tool in self.mcp.tool_specs():
+            derived = mcp_schema_module.build(tool.input_schema, tool.name)
+            servers.setdefault(tool.server, {"tools": {}})
+            servers[tool.server]["tools"][tool.name] = {
+                "description": tool.description,
+                "summary": mcp_schema_module.summary(
+                    tool.name, tool.description, derived),
+                "params": [
+                    [name, required, label, default]
+                    for name, required, label, default in derived.params
+                ],
+            }
+        return servers
+
+    def _make_registry(self, limit: int | None = None):
+        """Build the tool set for the current mode, interface and sandbox."""
+        interface = self._registry_interface()
+        repl = self._ensure_repl() if interface == REPL else None
+        capabilities = build_capabilities(
             self.sandbox.config, self.sandbox.shell, mode=self.mode,
             ask_callback=self._ask_callback,
             default_timeout=self._tool_timeout(),
             spawn_subagent=self._spawn_subagent,
             mcp=self.mcp,
+            interface=interface,
+            repl=repl,
         )
-        self.tool_registry.max_output_chars = limit
+        if repl is not None:
+            repl.skills = build_repl_skills(capabilities)
+            repl.set_mcp_manifest(self._mcp_kernel_manifest())
+        registry = build_registry(
+            self.sandbox.config, self.sandbox.shell,
+            capabilities=capabilities, interface=interface, repl=repl,
+        )
+        if limit is not None:
+            registry.max_output_chars = limit
+        return registry
+
+    def _rebuild_tools(self, output_limit: int | None = None) -> None:
+        """Rebuild tools for the current mode/interface/sandbox, preserving
+        the output cap."""
+        self.sandbox.set_mode(self.mode)
+        limit = output_limit if output_limit is not None else self.tool_registry.max_output_chars
+        self.tool_registry = self._make_registry(limit)
         self._refresh_system_prompt()
 
     def _persist(self) -> None:
@@ -2285,6 +2706,7 @@ class Session:
             conversation=self.conversation,
             turns=self.conversation.turns,
             mode=self.mode,
+            interface=self.interface,
             profile=self.profile_name,
             workspace=str(self.workspace),
             parent_id=self.parent_id,
@@ -2366,6 +2788,7 @@ class Session:
             before_tokens=result.before_tokens,
             after_tokens=result.after_tokens,
         )
+        await self._prune_kernel()
         await self._flush_persist()
 
     # ------------------------------------------------------------------

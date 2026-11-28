@@ -83,6 +83,20 @@ class TranscriptTest(unittest.TestCase):
         self.assertIn("the handoff", items[2].text)
         self.assertEqual(items[3].chunks, ["after"])
 
+    def test_a_notice_offers_no_undo(self):
+        """The `[python-state]` notice is harness-authored, not a turn the
+        user can roll back to: it renders dimmed and ignores the click that
+        arms undo (the web UI hides the same button)."""
+        notice = user_message("[python-state]\n\nkernel reset", id="n1",
+                              is_notice=True)
+        items = tr.Transcript().load(_snap([_user("hi"), notice]))
+        self.assertTrue(items[1].is_notice)
+        self.assertFalse(items[1].handle_click(None, "text"))
+        self.assertFalse(items[1].undo_armed)
+        # An ordinary user message still arms it.
+        self.assertTrue(items[0].handle_click(None, "text"))
+        self.assertTrue(items[0].undo_armed)
+
     def test_history_tool_results_resolve_across_the_epoch_boundary(self):
         call = ToolCall(call_id="c1", name="read_file", arguments_json="{}")
         assistant = AssistantMessage(content="", tool_calls=[call], id="a1")

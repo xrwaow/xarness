@@ -46,6 +46,10 @@ from .util import utcnow_iso
 
 # Tools whose successful call is recorded as a workspace event.
 _EXPLICIT_WRITES = frozenset({"edit_file", "write_file"})
+# A repl cell is a snapshot event (its args are code, not a path) but the
+# session that ran it is known, so /diff attributes its edits instead of
+# calling them drift. Same for a future snapshotting surface.
+_AUTHORED_SNAPSHOTS = frozenset({"repl"})
 
 
 @dataclass(slots=True)
@@ -279,7 +283,7 @@ class WorkspaceState:
         event_auto: set[str] = set()
         for event in self.events:
             event_auto.update(event.auto)
-            if event.tool in _EXPLICIT_WRITES:
+            if event.tool in _EXPLICIT_WRITES or event.tool in _AUTHORED_SNAPSHOTS:
                 for written in event.paths:
                     explicit.setdefault(written, set()).add(event.session)
             else:

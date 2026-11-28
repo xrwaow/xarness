@@ -45,12 +45,19 @@ from .file_search import (
 )
 from .gitwork import TEXT_PROBE_BYTES, UTF16_BOMS, looks_binary
 from .mcp import McpManager, McpToolMeta
+from .mcp_schema import (
+    McpSchema,
+    build as build_mcp_schema,
+    render_validation,
+)
+from .repl import ReplSession, SkillError, SkillHandler
 from .sandbox import (
     DEFAULT_TIMEOUT,
     SandboxConfig,
     SandboxSession,
     run_in_sandbox,
 )
+from .surface import REPL, clamp_interface, is_native
 
 
 @dataclass(slots=True)
@@ -65,6 +72,15 @@ class Tool:
     # Where the tool came from: "builtin" for the harness's own tools, or
     # the MCP server's name. The UI groups by it; the model never sees it.
     source: str = "builtin"
+    # The kernel function name when it differs from the provider tool name
+    # (``run_bash`` is ``bash()`` in a cell). Defaults to ``name``.
+    kernel_name: str = ""
+    # A non-ok result raises in the kernel (a refusal the cell must see).
+    # ``run_bash`` is the exception: a non-zero exit is ordinary output.
+    raises_in_kernel: bool = True
+    # MCP only: the derived args/schema object, so validation errors can be
+    # rewritten into parameter/type language (see mcp_schema.render_validation).
+    error_schema: McpSchema | None = None
 
     def __post_init__(self) -> None:
         """Derive the provider schema from the args model.
@@ -242,6 +258,18 @@ class RunBashArgs(_ToolArgs):
         default=None, ge=1,
         description="kill the command after this many seconds; on timeout the "
                     "shell is restarted and the output so far is returned")
+
+
+class ReplArgs(_ToolArgs):
+    """One Python cell for the persistent kernel."""
+
+    code: str = Field(
+        description="Python source to execute in the session's persistent "
+                    "kernel")
+    timeout_seconds: int | None = Field(
+        default=None, ge=1,
+        description="kill and restart the kernel after this many seconds; the "
+                    "output so far is returned and variables are lost")
 
 
 class GlobArgs(_ToolArgs):
@@ -428,6 +456,8 @@ class ToolRegistry:
         try:
             args = tool.args_model.model_validate(args)
         except ValidationError as exc:
+            if tool.error_schema is not None:
+                return _bad(render_validation(exc, tool.error_schema))
             return _bad("; ".join(_validation_error(e) for e in exc.errors()))
         try:
             token = _output_sink.set(output_sink)
@@ -733,9 +763,13 @@ def _apply_edits(current: str, edits: "list[EditSpec]") -> str:
         if occurrences == 0:
             raise _EditError(f"{where}: old_string not found in file")
         if occurrences > 1 and not edit.replace_all:
+            # Say *where* the flag goes: `extra="ignore"` silently swallows
+            # a replace_all passed at the top level, and the old wording sent
+            # the model looking for an option the schema did not have.
             raise _EditError(
                 f"{where}: old_string is not unique ({occurrences} matches); "
-                "include more surrounding context, or set replace_all"
+                "include more surrounding context, or set \"replace_all\": "
+                "true on that edit"
             )
         updated = updated.replace(
             edit.old_string, edit.new_string,
@@ -780,10 +814,12 @@ def _make_edit_tool(sandbox: SandboxConfig, default_timeout: float) -> Tool:
     @tool(
         "edit_file",
         "Edit an existing file by replacing exact strings with new text. Pass "
-        "'edits': a list of {old_string, new_string} replacements, applied in "
+        "'edits': a list of {old_string, new_string, replace_all?} "
+        "replacements, applied in "
         "order — batch every change you want to make to the same file into one "
-        "call. Each old_string must appear exactly once (add 'replace_all': "
-        "true to replace every occurrence, e.g. for a rename), and must match "
+        "call. Each old_string must appear exactly once (set \"replace_all\": "
+        "true in that edit to replace every occurrence, e.g. for a rename), "
+        "and must match "
         "the file exactly: include a few surrounding lines to disambiguate. "
         "The batch is all-or-nothing — if any edit fails, nothing is written "
         "and the error identifies the offending edit (e.g. `edit 2: old_string "
@@ -867,7 +903,10 @@ def _make_run_bash_tool(session: SandboxSession) -> Tool:
         "run_bash",
         "Run a shell command " + where +
         f"The shell starts in {root} and keeps its cwd between calls — a "
-        "timeout or a mode switch restarts it. Exported variables stick the same way. "
+        "timeout, a mode switch, or a command that ends the shell itself "
+        "(`exit`, `kill $$`) restarts it, and the result says so when cwd "
+        "or exported variables were lost that way. Exported variables stick "
+        "the same way. "
         f"Commands are killed after {int(session.default_timeout)}s unless "
         "timeout_seconds says otherwise. "
         "The command's stdin is /dev/null, so interactive commands read EOF "
@@ -879,35 +918,155 @@ def _make_run_bash_tool(session: SandboxSession) -> Tool:
         RunBashArgs,
     )
     async def run_bash(args: RunBashArgs) -> ToolResult:
-        command = args.command
-        if not command.strip():
-            # Whitespace-only would make the persistent-shell group below an
-            # empty `{ }`, a syntax error that kills the shell.
-            return _bad("'command' is required")
-        timeout = args.timeout_seconds
-        result = await session.run(command, on_output=_output_sink.get(), timeout=timeout)
-        if result.timed_out:
-            label = f" after {timeout}s" if timeout is not None else ""
-            return ToolResult(
-                status="error",
-                content=(
-                    f"{result.stdout}\n[command timed out{label} (shell "
-                    "restarted); the rest of the command did not run; the "
-                    "output above is what it printed before the timeout]"
-                ),
-            )
-        # Status line on every result: empty output plus a non-zero exit is
-        # otherwise indistinguishable from success with no output. A failing
-        # call keeps its output — the model must see what the command printed.
-        output = result.stdout
-        if output and not output.endswith("\n"):
-            output += "\n"
-        return ToolResult(
-            status="ok" if result.exit_code == 0 else "error",
-            content=f"{output}[exit {result.exit_code}]",
-        )
+        return await _run_shell(
+            session, args.command, on_output=_output_sink.get(),
+            timeout=args.timeout_seconds)
 
+    # ``bash()`` in a cell, ``run_bash`` as a provider tool. A non-zero exit
+    # is ordinary output (the model reads the [exit N] line), so it does not
+    # raise the way a refused file edit does.
+    run_bash.kernel_name = "bash"
+    run_bash.raises_in_kernel = False
     return run_bash
+
+
+async def _run_shell(
+    session: SandboxSession,
+    command: str,
+    *,
+    on_output: Callable[[str], None] | None = None,
+    timeout: float | None = None,
+) -> ToolResult:
+    """Run one command in the persistent shell and shape the result.
+
+    Shared by the ``run_bash`` tool and the repl interface's ``bash()``
+    skill, so both speak the same `[exit N]`/timeout language and one
+    behaviour change covers both surfaces."""
+    if not command.strip():
+        # Whitespace-only would make the persistent-shell group below an
+        # empty `{ }`, a syntax error that kills the shell.
+        return _bad("'command' is required")
+    result = await session.run(command, on_output=on_output, timeout=timeout)
+    if result.timed_out:
+        label = f" after {timeout}s" if timeout is not None else ""
+        return ToolResult(
+            status="error",
+            content=(
+                f"{result.stdout}\n[command timed out{label} (shell "
+                "restarted: cwd, exported variables and background jobs are "
+                "gone); the rest of the command did not run; the output "
+                "above is what it printed before the timeout]"
+            ),
+        )
+    # Status line on every result: empty output plus a non-zero exit is
+    # otherwise indistinguishable from success with no output. A failing
+    # call keeps its output — the model must see what the command printed.
+    output = result.stdout
+    if output and not output.endswith("\n"):
+        output += "\n"
+    if result.restarted:
+        # A silent restart is how a model ends up believing it is still in
+        # the directory (or holding the exports) of an earlier command.
+        output = (
+            "[the shell was restarted for this command (it had exited, or the "
+            "mounts changed): cwd, exported variables and background jobs "
+            "from before are gone]\n" + output
+        )
+    status_line = f"[exit {result.exit_code}]"
+    if result.shell_exited:
+        status_line += (
+            " [the shell exited here: the command ended it, or a syntax "
+            "error aborted it. A new shell starts on the next call, so cwd, "
+            "exported variables and background jobs are gone]"
+        )
+    return ToolResult(
+        status="ok" if result.exit_code == 0 else "error",
+        content=f"{output}{status_line}",
+    )
+
+
+# ----------------------------------------------------------------------
+# repl: three native tools, one persistent Python kernel
+
+
+def _make_repl_tool(
+    repl: ReplSession, sandbox: SandboxConfig | None,
+) -> Tool:
+    """The one tool the model calls to act.
+
+    Function only: how state persists, what reaches the context and how long
+    a cell may run are session facts, so the system prompt owns them (see
+    prompts._repl_lines) — a tool description that repeats them drifts."""
+    root = sandbox.tool_root if sandbox is not None else "the workspace"
+    where = (
+        "It runs inside the session's sandbox, next to the workspace."
+        if sandbox is not None and sandbox.use_sandbox
+        else "It runs directly on the user's machine, in the project directory."
+    )
+
+    @tool(
+        "repl",
+        "Run Python source in this session's persistent kernel. The cwd is "
+        f"{root}. {where} Top-level `await` works. The kernel functions "
+        "documented in the system prompt are already in the namespace.",
+        ReplArgs,
+    )
+    async def run_repl(args: ReplArgs) -> ToolResult:
+        if not args.code.strip():
+            return _bad("'code' is required")
+        result = await repl.execute(
+            args.code, on_output=_output_sink.get(),
+            timeout=args.timeout_seconds)
+        text = result.text
+        if result.restarted and result.status == "ok":
+            text = (
+                "[the kernel was restarted for this call (a mount change or an "
+                "interruption that would not yield): variables and imports "
+                "from before are gone]\n" + text
+            )
+        return ToolResult(
+            status="ok" if result.status == "ok" else "error", content=text)
+
+    return run_repl
+
+
+def _skill_from_tool(tool: Tool) -> SkillHandler:
+    """Expose one capability record as a kernel function.
+
+    Validation and the handler are the tool's own — only the transport
+    differs (the value goes back to Python instead of the model). Output is
+    deliberately not truncated here: a skill's result lives in a variable
+    until the cell prints it, and the *printed* text is what the registry
+    caps."""
+
+    async def handler(**kwargs: Any) -> str:
+        try:
+            args = tool.args_model.model_validate(kwargs)
+        except ValidationError as exc:
+            if tool.error_schema is not None:
+                raise SkillError(render_validation(exc, tool.error_schema)) from exc
+            raise SkillError(
+                "; ".join(_validation_error(e) for e in exc.errors())) from exc
+        result = await tool.handler(args)
+        if result.status != "ok" and tool.raises_in_kernel:
+            raise SkillError(result.content)
+        return result.content
+
+    return handler
+
+
+def build_repl_skills(capabilities: list[Tool]) -> dict[str, SkillHandler]:
+    """The host side of the kernel's API: every capability but ``repl``.
+
+    Native tools (``subagent``/``ask_user``) are callable inside a cell too,
+    so they are in this table as well. A capability the session may not
+    perform is simply absent, and the kernel reports the refusal as an
+    ordinary Python exception."""
+    return {
+        cap.kernel_name or cap.name: _skill_from_tool(cap)
+        for cap in capabilities
+        if cap.name != "repl"
+    }
 
 
 # ----------------------------------------------------------------------
@@ -1101,7 +1260,7 @@ def _make_subagent_tool(
     return subagent
 
 
-def build_registry(
+def build_capabilities(
     sandbox: SandboxConfig | None,
     session: SandboxSession | None,
     mode: str = "write",
@@ -1109,8 +1268,15 @@ def build_registry(
     default_timeout: float = DEFAULT_TIMEOUT,
     spawn_subagent: Callable[[str, str], Awaitable[str]] | None = None,
     mcp: McpManager | None = None,
-) -> ToolRegistry:
-    """Build the tool set for one session.
+    interface: str = "tools",
+    repl: ReplSession | None = None,
+) -> list[Tool]:
+    """Every capability this session may perform, for the given surface.
+
+    This is the one registry: a :class:`Tool` is the capability record
+    (name, description, args model, handler), and the surface table decides
+    which of them the provider sees natively. The repl's kernel functions
+    are the same records routed through :func:`build_repl_skills`.
 
     Plan mode is read-only: read_file plus run_bash against a read-only
     workspace mount. Without a container there is no mount to enforce that
@@ -1121,22 +1287,45 @@ def build_registry(
     (``spawn_subagent``; a subagent itself gets neither). The read-only-git
     policy is enforced by the PATH shim (gitwork.git_shim_script), not here.
 
-    ``mcp`` adds the tools of connected MCP servers, namespaced and tagged
-    with their server as ``source``. They run on the host, outside the
-    sandbox, so they are available in plan mode too (the server itself
-    cannot be made read-only).
+    ``mcp`` adds one tool per method in the tools surface, and one generic
+    ``mcp(server, tool, **kwargs)`` capability in the repl surface (where the
+    kernel's static ``mcp`` namespace calls it). MCP servers run on the host,
+    outside the sandbox, so they are available in plan mode too.
 
     Does NOT touch ``sandbox.read_only`` — the caller owns the sandbox's mode
-    (set it to ``mode != "write"`` before calling; a persistent
-    SandboxSession restarts its shell to pick up the new mounts).
+    (set it to ``mode != "write"`` before calling).
     """
-    registry = ToolRegistry()
+    surface = clamp_interface(interface, sandbox)
+    capabilities: list[Tool] = []
+
+    if surface == REPL:
+        if repl is not None:
+            capabilities.append(_make_repl_tool(repl, sandbox))
+        if spawn_subagent is not None:
+            capabilities.append(_make_subagent_tool(mode, spawn_subagent))
+        if ask_callback is not None:
+            capabilities.append(_make_ask_user_tool(ask_callback))
+        if sandbox is not None:
+            capabilities.append(_make_read_tool(sandbox, default_timeout))
+            # A kernel cell is never run through the tools-surface plan rule:
+            # a non-sandboxed repl is clamped to write, so a plan kernel here
+            # is always under a read-only mount.
+            if session is not None:
+                capabilities.append(_make_run_bash_tool(session))
+            capabilities.extend(_make_search_tools(sandbox))
+            if mode == "write":
+                capabilities.append(_make_write_tool(sandbox, default_timeout))
+                capabilities.append(_make_edit_tool(sandbox, default_timeout))
+        if mcp is not None and mcp.tool_specs():
+            capabilities.append(_make_mcp_call_tool(mcp))
+        return capabilities
+
     if ask_callback is not None:
-        registry.register(_make_ask_user_tool(ask_callback))
+        capabilities.append(_make_ask_user_tool(ask_callback))
     if spawn_subagent is not None:
-        registry.register(_make_subagent_tool(mode, spawn_subagent))
+        capabilities.append(_make_subagent_tool(mode, spawn_subagent))
     if sandbox is not None:
-        registry.register(_make_read_tool(sandbox, default_timeout))  # read_file always available
+        capabilities.append(_make_read_tool(sandbox, default_timeout))
         # Plan mode is fully read-only: the workspace is mounted read-only
         # (sandbox.read_only) and the persistent shell restarts under those
         # mounts, so run_bash cannot change files. Write mode drops the
@@ -1150,36 +1339,105 @@ def build_registry(
         # without a shell. filter_list, allow_network and gpu_access are
         # likewise ignored in that mode (see SandboxConfig.use_sandbox).
         if session is not None and (sandbox.use_sandbox or mode != "plan"):
-            registry.register(_make_run_bash_tool(session))  # run_bash
+            capabilities.append(_make_run_bash_tool(session))
         elif mode == "plan" and not sandbox.use_sandbox:
-            # Container-free plan mode: no shell, read-only search instead.
-            for search_tool in _make_search_tools(sandbox):
-                registry.register(search_tool)
+            capabilities.extend(_make_search_tools(sandbox))
         if mode == "write":
-            registry.register(_make_write_tool(sandbox, default_timeout))  # write_file
-            registry.register(_make_edit_tool(sandbox, default_timeout))  # edit_file
+            capabilities.append(_make_write_tool(sandbox, default_timeout))
+            capabilities.append(_make_edit_tool(sandbox, default_timeout))
     if mcp is not None:
-        for tool in mcp_tools(mcp):
-            registry.register(tool)
+        capabilities.extend(mcp_tools(mcp))
+    return capabilities
+
+
+def build_registry(
+    sandbox: SandboxConfig | None,
+    session: SandboxSession | None,
+    mode: str = "write",
+    ask_callback: Callable[[list[AskQuestion]], Awaitable[list[str] | None]] | None = None,
+    default_timeout: float = DEFAULT_TIMEOUT,
+    spawn_subagent: Callable[[str, str], Awaitable[str]] | None = None,
+    mcp: McpManager | None = None,
+    interface: str = "tools",
+    repl: ReplSession | None = None,
+    capabilities: list[Tool] | None = None,
+) -> ToolRegistry:
+    """Register the capabilities that are native on this surface.
+
+    The tools surface renders every available capability as a provider tool;
+    the repl surface renders exactly ``repl``, ``subagent`` and ``ask_user``
+    (see :data:`xarness.surface.SURFACES`). Everything else is reached from
+    inside a cell."""
+    surface = clamp_interface(interface, sandbox)
+    capabilities = capabilities if capabilities is not None else build_capabilities(
+        sandbox, session, mode, ask_callback, default_timeout,
+        spawn_subagent, mcp, interface, repl,
+    )
+    registry = ToolRegistry()
+    for capability in capabilities:
+        if is_native(surface, capability.name):
+            registry.register(capability)
     return registry
 
 
-class _McpArgs(BaseModel):
-    """Permissive argument carrier for MCP tools.
+class McpCallArgs(_ToolArgs):
+    """The generic ``mcp(server, tool, **kwargs)`` capability.
 
-    The server owns its real input schema, so the harness advertises that
-    schema verbatim (``Tool.schema``) and does not second-guess the shape
-    here: extra keys survive into ``model_dump()`` and the server validates.
-    """
+    Extra keys are the tool's own arguments, so they must survive into the
+    call (the per-tool schema validates them when one exists)."""
 
     model_config = ConfigDict(extra="allow")
+
+    server: str = Field(description="the MCP server name")
+    tool: str = Field(description="the tool name on that server")
+
+
+def _make_mcp_call_tool(manager: McpManager) -> Tool:
+    """The kernel's ``mcp(server, tool, **kwargs)`` fallback.
+
+    The namespace (``mcp.<server>.<tool>``) sends the same host request; this
+    single handler is what gives both forms identical text and validation.
+    Unknown names are answered here, with candidates, because the model has
+    no server-side schema in front of it."""
+
+    @tool(
+        "mcp",
+        "Call one tool of a connected MCP server. Keyword arguments are the "
+        "tool's own arguments; the kernel's mcp.<server>.<tool>(...) "
+        "namespace reaches the same handler.",
+        McpCallArgs,
+    )
+    async def mcp_call(args: McpCallArgs) -> ToolResult:
+        arguments = args.model_dump(exclude={"server", "tool"}, exclude_none=True)
+        servers = {
+            spec.server for spec in manager.tool_specs()
+        } | set(manager.connected_server_names())
+        if args.server not in servers:
+            close = difflib.get_close_matches(args.server, sorted(servers), n=3)
+            hint = f"; did you mean: {', '.join(close)}" if close else ""
+            return _denied(
+                f"no MCP server '{args.server}'{hint} (connected: "
+                f"{', '.join(sorted(servers)) or 'none'})")
+        names = manager.server_tool_names(args.server)
+        if args.tool not in names:
+            close = difflib.get_close_matches(args.tool, names, n=3)
+            hint = f"; did you mean: {', '.join(close)}" if close else ""
+            return _denied(f"no tool '{args.tool}' on {args.server}{hint}")
+        return await manager.call(args.server, args.tool, arguments)
+
+    return mcp_call
 
 
 def mcp_tools(manager: McpManager) -> list[Tool]:
     """Wrap every enabled tool of every connected MCP server as a Tool."""
     def tool_for(meta: McpToolMeta) -> Tool:
+        derived = build_mcp_schema(meta.input_schema, meta.name)
+
         async def handler(args: BaseModel) -> ToolResult:
-            return await manager.call(meta.server, meta.name, args.model_dump())
+            return await manager.call(
+                meta.server, meta.name,
+                args.model_dump(exclude_none=True),
+            )
 
         description = meta.description.strip() or meta.name
         return Tool(
@@ -1188,10 +1446,13 @@ def mcp_tools(manager: McpManager) -> list[Tool]:
                 description if description.lower().startswith("mcp")
                 else f"MCP ({meta.server}): {description}"
             ),
-            args_model=_McpArgs,
+            args_model=derived.model,
             handler=handler,
+            # The provider still gets the server's own schema: the derived
+            # model is for validation and the kernel signature.
             schema=_mcp_schema(meta.input_schema),
             source=meta.server,
+            error_schema=derived,
         )
 
     return [tool_for(meta) for meta in manager.tool_specs()]

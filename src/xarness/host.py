@@ -371,6 +371,7 @@ class Host:
         session = Session(
             **parts.session_kwargs(name),
             no_save=request.no_session,
+            interface=request.interface,
             view=request.view,
         )
         self.sessions[name] = session
@@ -458,6 +459,10 @@ class Host:
             sandbox=sandbox,
             workspace_state=state,
             mode=mode,
+            # A repl parent spawns repl children (the paper's "subagents
+            # inherit the execution primitives"), so the child has its own
+            # kernel under the same mounts.
+            interface=parent.interface,
             tool_output_limit=parent.tool_registry.max_output_chars,
             no_save=parent.no_save,
             parent_id=parent.name,

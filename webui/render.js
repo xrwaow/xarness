@@ -213,6 +213,7 @@ const MCP_COLORS = ['#d8648f', '#2fa3a3', '#c08a1f', '#7f6cf0', '#4f9b64', '#d46
 // Mid-tone, saturated hues: legible on #fafafa and on #121212 alike.
 const TOOL_COLORS = {
   run_bash: '#e0a526', bash: '#e0a526',   // golden amber
+  repl: '#4c89d6',                        // python blue
   read_file: '#8bc34a',                   // lime
   write_file: '#2ebd85',                  // emerald
   edit_file: '#b86bff',                   // violet
@@ -503,7 +504,8 @@ function createNode(item) {
         bubble.parentElement.classList.remove('armed');
         this.onUndoTo?.(item.messageId);
       });
-      const node = el('article', { class: 'item item-user' }, bubble, undo);
+      const node = el('article', { class: `item item-user${item.notice ? ' item-notice' : ''}` }, bubble, undo);
+      if (item.notice) undo.hidden = true;
       node._text = text;
       return node;
     }
@@ -750,6 +752,22 @@ function bashBody(item, body, args) {
   else if (!output.trim() && !exit && item.status === STATUS.MAKING) body.appendChild(noteLine('running…'));
 }
 
+function replBody(item, body, args) {
+  const code = (
+    args && typeof args.code === 'string' ? args.code : partialString(item.args, 'code', true)
+  ).replace(/\s+$/, '');
+  if (code.trim()) {
+    const pre = el('pre', { class: 'tool-code' });
+    appendHighlighted(pre, code, 'python');
+    body.appendChild(pre);
+  }
+  const output = item.output || '';
+  if (output.trim()) body.appendChild(el('pre', { class: 'tool-code', text: output }));
+  if (!code.trim() && !output) body.appendChild(noteLine('waiting for the cell…'));
+  else if (!output.trim() && item.status === STATUS.MAKING) body.appendChild(noteLine('running…'));
+  if (toolFailed(item) && !output.trim()) body.appendChild(noteLine('the cell failed'));
+}
+
 function writeBody(item, body, args) {
   const failed = toolFailed(item);
   const content =
@@ -844,6 +862,7 @@ function toolPath(item) {
 function renderToolBody(item, body) {
   const args = parseArgs(item.args);
   if (BASH_TOOLS.has(item.name)) return bashBody(item, body, args);
+  if (item.name === 'repl') return replBody(item, body, args);
   if (item.name === 'write_file') return writeBody(item, body, args);
   if (item.name === 'edit_file') return editBody(item, body);
   if (item.name === 'read_file') return readBody(item, body);

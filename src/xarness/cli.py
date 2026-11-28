@@ -92,6 +92,11 @@ def build_parser() -> argparse.ArgumentParser:
         "error: it needs a name or a boolean.",
     )
     parser.add_argument(
+        "--repl", action="store_true",
+        help="Act through a persistent Python kernel (the repl interface) "
+        "instead of one tool per capability. Fixed for the session's life.",
+    )
+    parser.add_argument(
         "--preset", default=None,
         help="Named preset from the config's 'presets' section "
         "(default: the 'defaults' section's preset).",
@@ -341,6 +346,7 @@ def _run_chat(args: argparse.Namespace) -> None:
         enable_tracking=args.enable_tracking,
         no_init_repo=args.no_init_repo,
         no_session=args.no_session,
+        interface="repl" if args.repl else "tools",
         startup_notices=startup_notices,
     )
 
