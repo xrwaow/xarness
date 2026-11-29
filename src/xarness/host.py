@@ -960,6 +960,67 @@ class Host:
             # snapshotted just has no pending changes to show.
             return protocol.DiffInfo(tracking=False)
 
+    async def workspace_rebaseline(
+        self, workspace: str, *, accept: bool,
+    ) -> protocol.WorkspaceRebaselineResult:
+        """Lock in or discard a workspace's pending changes, hosting no
+        session (a draft chat's /accept and /reject).
+
+        Tracking is per repo root, so this needs no session any more than a
+        draft's /diff does. Every agent already working here is told the
+        baseline moved, exactly as a session's own /accept does."""
+        verb = "/accept" if accept else "/reject"
+        ws = Path(workspace).expanduser().resolve()
+        if not ws.is_dir():
+            raise SessionError(f"{verb}: workspace does not exist: {ws}")
+        try:
+            state = await self.open_workspace(ws)
+            if state is None:
+                raise SessionError(
+                    f"{verb}: no change tracking for this workspace (it "
+                    "isn't a git repo, or tracking setup failed)"
+                )
+            summary = await state.diff_info(None)
+            unrestorable: tuple[str, ...] = ()
+            if accept:
+                await state.accept()
+            else:
+                unrestorable = await state.reject()
+        except (GitWorktreeError, OSError) as exc:
+            raise SessionError(f"{verb} failed: {exc}") from exc
+        self.notify_workspace(state, reason="accept" if accept else "reject")
+        if accept:
+            if not summary.files:
+                notice = (
+                    "accepted: no pending changes — baseline reset; /diff "
+                    "now measures from here"
+                )
+            else:
+                notice = (
+                    f"accepted: {len(summary.files)} file(s) "
+                    f"+{summary.additions} -{summary.deletions} locked in; "
+                    "/diff is reset"
+                )
+            return protocol.WorkspaceRebaselineResult(notice=notice)
+        if not summary.files and not summary.groups:
+            notice, level = "rejected: nothing to discard", "info"
+        else:
+            drift = sum(1 for row in summary.files if row.kind == "drift")
+            detail = f" (including {drift} drift file(s))" if drift else ""
+            notice = (
+                f"rejected: {len(summary.files)} file(s) "
+                f"+{summary.additions} -{summary.deletions} since the last "
+                f"accept were reverted{detail}"
+            )
+            level = "info"
+        if unrestorable:
+            notice += (
+                f"; {len(unrestorable)} ignored file(s) edited by agents "
+                "were not restored: " + ", ".join(unrestorable[:5])
+            )
+            level = "warn"
+        return protocol.WorkspaceRebaselineResult(notice=notice, level=level)
+
     def server_info(self) -> ServerInfo:
         return ServerInfo(
             version=__version__,

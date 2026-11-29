@@ -472,6 +472,29 @@ def meta_router(host: Host) -> APIRouter:
     ) -> list[protocol.RefInfo]:
         return await host.update_workspace_refs(body)
 
+    @router.post(
+        "/workspaces/accept",
+        response_model=protocol.WorkspaceRebaselineResult,
+        summary="Lock in a workspace's pending changes (no session needed)",
+    )
+    async def workspace_accept(
+        body: protocol.WorkspaceRebaselineRequest,
+    ) -> protocol.WorkspaceRebaselineResult:
+        """A draft chat's /accept: tracking is per repo root, so a chat that
+        has not started can rebaseline the workspace itself."""
+        return await host.workspace_rebaseline(body.workspace, accept=True)
+
+    @router.post(
+        "/workspaces/reject",
+        response_model=protocol.WorkspaceRebaselineResult,
+        summary="Discard a workspace's pending changes (no session needed)",
+    )
+    async def workspace_reject(
+        body: protocol.WorkspaceRebaselineRequest,
+    ) -> protocol.WorkspaceRebaselineResult:
+        """A draft chat's /reject: see :func:`workspace_accept`."""
+        return await host.workspace_rebaseline(body.workspace, accept=False)
+
     @router.get(
         "/workspaces/diff",
         response_model=protocol.DiffInfo,

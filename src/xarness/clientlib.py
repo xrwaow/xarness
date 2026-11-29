@@ -255,6 +255,26 @@ class XarnessClient:
             model=protocol.DiffInfo,
         )
 
+    async def workspace_accept(
+        self, workspace: str,
+    ) -> protocol.WorkspaceRebaselineResult:
+        """A draft chat's /accept: lock in the workspace's pending changes
+        without creating a session."""
+        return await self._post(
+            "/v1/workspaces/accept", {"workspace": workspace},
+            model=protocol.WorkspaceRebaselineResult,
+        )
+
+    async def workspace_reject(
+        self, workspace: str,
+    ) -> protocol.WorkspaceRebaselineResult:
+        """A draft chat's /reject: discard the workspace's pending changes
+        without creating a session."""
+        return await self._post(
+            "/v1/workspaces/reject", {"workspace": workspace},
+            model=protocol.WorkspaceRebaselineResult,
+        )
+
     # ------------------------------------------------------------------
     # sessions
 

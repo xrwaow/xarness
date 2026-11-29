@@ -118,5 +118,7 @@ from .views import (  # noqa: F401
     WebInfo,
     WebUpdate,
     WorkspaceInfo,
+    WorkspaceRebaselineRequest,
+    WorkspaceRebaselineResult,
     WorkspaceRefUpdate,
 )

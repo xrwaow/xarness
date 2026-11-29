@@ -2602,27 +2602,46 @@ class App {
     await this.openPatch(file ? file.path : arg, file ? (file.author ?? null) : null);
   }
 
-  accept() {
-    if (this.session) this.postCommand({ type: 'accept' });
+  async accept() {
+    if (this.session) {
+      this.postCommand({ type: 'accept' });
+      return;
+    }
+    await this.workspaceRebaseline('accept');
   }
 
   async reject() {
-    if (!this.session) return;
-    const drift = (this.diff?.files || []).filter((file) => file.kind === 'drift');
+    const info = this.session ? this.diff : this.diff || (await this.loadDiff().catch(() => null));
+    const drift = (info?.files || []).filter((file) => file.kind === 'drift');
     if (drift.length) {
       const ok = await showConfirm({
         title: 'Reject all pending changes?',
         text: `This also reverts ${drift.length} file(s) you changed yourself (they are not the agent's work).`,
-        detail: drift
-          .slice(0, 12)
-          .map((file) => file.path)
-          .join('\n'),
+        detail: drift.slice(0, 12).map((file) => file.path).join('\n'),
         confirmLabel: 'Reject all',
         danger: true,
       });
       if (!ok) return;
     }
-    this.postCommand({ type: 'reject' });
+    if (this.session) this.postCommand({ type: 'reject' });
+    else await this.workspaceRebaseline('reject');
+  }
+
+  /** A draft's /accept or /reject: tracking is per workspace, so the host
+   * rebaselines the folder the first message would start in. */
+  async workspaceRebaseline(kind) {
+    const workspace = this.startWorkspace();
+    if (!workspace) return this.addLine(`/${kind}: no workspace`, 'error');
+    try {
+      const result =
+        kind === 'accept' ? await api.workspaceAccept(workspace) : await api.workspaceReject(workspace);
+      if (result?.notice) this.addLine(result.notice, result.level || 'info');
+      this.diffPatch = null;
+      this.diffOpen = false;
+      if (this.diff) void this.refreshDiff();
+    } catch (error) {
+      this.addLine(`/${kind} failed: ${error.message}`, 'error');
+    }
   }
   // ------------------------------------------------------------- commands
   postCommand(command) {

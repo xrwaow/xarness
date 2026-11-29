@@ -79,6 +79,21 @@ class WorkspaceRefUpdate(BaseModel):
     add: bool
 
 
+class WorkspaceRebaselineRequest(BaseModel):
+    """POST /v1/workspaces/accept|reject: the repo whose pending changes
+    to lock in or discard."""
+
+    workspace: str
+
+
+class WorkspaceRebaselineResult(BaseModel):
+    """Reply to a draft's /accept or /reject: the notice to show (a draft
+    has no session stream to carry one)."""
+
+    notice: str = ""
+    level: Literal["info", "warn", "error"] = "info"
+
+
 class Status(BaseModel):
     """Everything a client renders about a session: what it is doing right
     now, and how it is configured.

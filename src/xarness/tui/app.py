@@ -1157,7 +1157,11 @@ class AgentApp(App[None]):
 
         Accepting locks in everything pending, drift included, so there is
         nothing to warn about: the host's notice reports how much of it
-        wasn't this agent's work."""
+        wasn't this agent's work. A draft chat (``/new``) has no session, but
+        tracking belongs to the workspace, so it rebaselines that instead."""
+        if self.session_name is None:
+            self._draft_rebaseline(accept=True)
+            return
         self._post_command(Accept())
 
     @work(group="confirm", exclusive=True)
@@ -1165,7 +1169,8 @@ class AgentApp(App[None]):
         """Reject, first warning when drift (the user's own edits) would be
         reverted too."""
         if self.session_name is None:
-            return  # a draft's /diff panel is not a session's pending set
+            self._draft_rebaseline(accept=False, confirm_drift=True)
+            return
         info = self._last_diff
         drift = [f for f in (info.files if info else []) if f.kind == "drift"]
         if drift:
@@ -1177,6 +1182,50 @@ class AgentApp(App[None]):
             if not choice:
                 return
         self._post_command(Reject())
+
+    @work(group="rebaseline", exclusive=True)
+    async def _draft_rebaseline(
+        self, *, accept: bool, confirm_drift: bool = False,
+    ) -> None:
+        """A draft chat's /accept or /reject: tracking is per workspace, so
+        the host rebaselines the folder the first message would start in,
+        hosting no session (exactly like a draft's /diff). On a reject, drift
+        — the user's own edits — warns first; the pending rows are fetched
+        when the panel never opened."""
+        workspace = self.view_status.workspace or str(Path.cwd())
+        label = "/accept" if accept else "/reject"
+        if confirm_drift:
+            info = self._last_diff
+            if info is None:
+                try:
+                    info = await self.client.workspace_diff(
+                        workspace, scope=self._selected_diff_scope(),
+                    )
+                except ClientError as exc:
+                    self._error(f"{label} failed: {exc}")
+                    return
+            drift = [
+                f for f in (info.files if info else []) if f.kind == "drift"
+            ]
+            if drift:
+                choice = await self.push_screen_wait(ConfirmScreen(
+                    f"This will also revert {len(drift)} drift file(s) you "
+                    "changed yourself.",
+                    confirm_label="Reject all",
+                ))
+                if not choice:
+                    return
+        try:
+            result = await (
+                self.client.workspace_accept(workspace) if accept
+                else self.client.workspace_reject(workspace)
+            )
+        except ClientError as exc:
+            self._error(f"{label} failed: {exc}")
+            return
+        self._line(result.notice, kind=result.level)
+        self._last_diff = None
+        await self.refresh_diff_summary()
 
     def _handle_slash_command(self, text: str) -> bool:
         """Run a registered slash command. Returns False (handling nothing)
