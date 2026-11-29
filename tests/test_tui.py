@@ -1186,12 +1186,21 @@ class LiveToolDetailTest(unittest.IsolatedAsyncioTestCase):
     def test_running_command_truncates_like_the_settled_one(self) -> None:
         """A long command may not shrink when the call finishes: the live
         detail keeps the settled width."""
-        from xarness.tui.tool_view import _bash_settled, live_parts
+        from xarness.tui.tool_view import (
+            HEADER_MAX,
+            ToolCallView,
+            live_parts,
+            summary_text,
+        )
+        from xarness.tui.transcript import ToolStatus
 
         args = json.dumps({"command": "rg " + "x" * 200})
         live = live_parts("run_bash", args)[1]
-        self.assertEqual(live, _bash_settled(args).plain.strip())
-        self.assertLessEqual(len(live), 80)
+        settled = summary_text(ToolCallView(
+            name="run_bash", args=args, status=ToolStatus.CALL_SUCCEEDED,
+        )).plain
+        self.assertEqual(live, settled[len("run_bash"):].strip())
+        self.assertLessEqual(len(live), HEADER_MAX - len("run_bash") - 1)
 
     async def test_streamed_arguments_render_live_details(self) -> None:
 

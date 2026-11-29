@@ -49,6 +49,7 @@ from ..images import token_text
 from ..theme import blend_hex as _lerp_hex
 from ..util import format_duration, format_elapsed, format_usage
 from .tool_view import (
+    HEADER_MAX,
     ToolCallView,
     body_renderable,
     display_name,
@@ -433,6 +434,9 @@ class Presenter:
                 head = _tool_head(item, view)
             if item.usage is not None:
                 head.append(" " + format_usage(item.usage), style=p["muted"])
+            # The header never wraps: it is cropped to the same max size for
+            # every tool (and to the available width on narrow terminals).
+            head.truncate(max(0, min(width, HEADER_MAX) - 2), overflow="ellipsis")
             dot_strips = render_strips(Text.assemble(dot, " ", head), width)
             strips = list(dot_strips)
             if item.expanded:

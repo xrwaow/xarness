@@ -25,6 +25,12 @@ from .widgets import (
 )
 
 
+# The settled/live tool header line is capped at this many cells (dot + space
+# + verb + name + detail), so every tool's header has the same max size no
+# matter how long its name or argument is.
+HEADER_MAX = 100
+
+
 def _shorten(text: str, limit: int = 60) -> str:
     text = " ".join(text.split())
     return text if len(text) <= limit else text[: limit - 1] + "…"
@@ -95,7 +101,7 @@ def _counts_detail(
     adds: int, dels: int | None, path: str,
 ) -> Text:
     """The settled '+N [-M] path' detail, styled like the live label."""
-    detail = Text(" ")
+    detail = Text()
     detail.append(f"+{adds}", style=theme.PALETTE["diff_add"])
     if dels is not None:
         detail.append(" ")
@@ -184,7 +190,7 @@ ToolView = tuple[
 
 def _path_settled(args_text: str) -> Text | None:
     path = _path(args_text)
-    return None if not path else _muted(" " + _shorten(path))
+    return None if not path else _muted(path)
 
 
 def _with_output(body: str, output: str) -> RenderableType:
@@ -224,8 +230,8 @@ def _read_settled(args_text: str) -> Text | None:
     path = _path(args_text)
     if not path:
         return None
-    args, detail = json_tool_args(args_text), Text(" ")
-    detail.append(_shorten(path), style=theme.PALETTE["muted"])
+    args, detail = json_tool_args(args_text), Text()
+    detail.append(path, style=theme.PALETTE["muted"])
     ranges = [
         f"{key}={args[key]}" for key in ("start_line", "end_line")
         if args.get(key) is not None
@@ -273,12 +279,12 @@ def _bash_line(args_text: str) -> str:
     Not ``splitlines()[0]``: a command that opens with a blank line or spans
     several lines would otherwise render as a bare "Running run_bash" while
     it executes, only naming the command after it settled."""
-    return _shorten(_command(args_text), 80)
+    return " ".join(_command(args_text).split())
 
 
 def _bash_settled(args_text: str) -> Text | None:
     command = _bash_line(args_text)
-    return _muted(" " + command) if command else None
+    return _muted(command) if command else None
 
 
 def _bash_live(args_text: str) -> tuple[str, str]:
@@ -328,9 +334,9 @@ def _mcp_detail(args_text: str) -> str:
     ):
         value = args.get(key) or _partial_string(args_text, key, unescape=True)
         if isinstance(value, str) and value:
-            return _shorten(value, 72)
+            return " ".join(value.split())
     try:
-        return _shorten(json.dumps(args, ensure_ascii=False), 72) if args else ""
+        return json.dumps(args, ensure_ascii=False) if args else ""
     except (TypeError, ValueError):
         return ""
 
@@ -338,7 +344,7 @@ def _mcp_detail(args_text: str) -> str:
 def _mcp_settled(args_text: str) -> Text | None:
     """The dimmed argument of a settled MCP row."""
     detail = _mcp_detail(args_text)
-    return _muted(" " + detail) if detail else None
+    return _muted(detail) if detail else None
 
 
 def _mcp_body(call: ToolCallView) -> RenderableType:
@@ -378,16 +384,21 @@ TOOL_VIEWS: dict[str, ToolView] = {
 def live_parts(tool_name: str, args_text: str) -> tuple[str, str]:
     """The shimmering tool name and the static argument-derived detail.
 
-    Truncated at the same width as the settled detail, so the command a
-    running call shows does not shrink when it finishes. A tool without a
-    bespoke view (subagent, ask_user, …) names itself, not the anonymous
-    "tool"."""
+    The detail is budgeted so the whole header (dot + space + name + detail)
+    never exceeds ``HEADER_MAX`` cells, so every tool's header has the same
+    max size and the live label does not shrink when the call finishes. A
+    tool without a bespoke view (subagent, ask_user, …) names itself, not
+    the anonymous "tool"."""
     view = TOOL_VIEWS.get(tool_name)
     if view is None:
+        name = display_name(tool_name)
         detail = _mcp_detail(args_text) if mcp_parts(tool_name) else ""
-        return display_name(tool_name), _shorten(detail, 80)
-    name, detail = view[0](args_text)
-    return name, _shorten(detail, 80) if detail else detail
+    else:
+        name, detail = view[0](args_text)
+    budget = HEADER_MAX - len(name) - 1
+    if budget < 1:
+        return name, ""
+    return name, _shorten(detail, budget) if detail else detail
 
 
 def summary_text(call: ToolCallView) -> Text:
@@ -400,6 +411,12 @@ def summary_text(call: ToolCallView) -> Text:
         else TOOL_VIEWS.get(call.name, _DEFAULT)[1](call.args)
     )
     if detail is not None:
+        budget = HEADER_MAX - len(text.plain) - 1
+        if budget < 1:
+            return text
+        detail = detail.copy()
+        detail.truncate(budget, overflow="ellipsis")
+        text.append(" ")
         text.append_text(detail)
     return text
 
