@@ -1058,11 +1058,12 @@ class Host:
         models = [
             protocol.ModelInfo(
                 name=name,
-                display_name=p.display_name or p.model_id,
+                model_id=p.model_id,
                 cot_strength=p.cot_strength.value,
                 max_context=p.max_context,
                 supports_vision=p.supports_vision,
                 auto_compact=p.auto_compact,
+                auto_compact_threshold=p.auto_compact_threshold,
             )
             for name, p in sectioned.models.items()
         ]
@@ -1072,11 +1073,6 @@ class Host:
         return protocol.ConfigInfo(
             models=models, sandboxes=sandboxes, presets=presets,
             default_model=default_model,
-            default_model_display_name=(
-                sectioned.models[default_model].display_name
-                or sectioned.models[default_model].model_id
-                if default_model in sectioned.models else default_model
-            ),
             default_sandbox=sectioned.default_preset_sandbox(),
         )
 

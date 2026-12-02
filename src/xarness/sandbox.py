@@ -791,6 +791,16 @@ class SandboxConfig:
             # without exposed caps — direct ioctls are unaffected.
             _, empty_dir = _shadow_placeholders()
             argv += ["--bind", empty_dir, "/proc/driver/nvidia/capabilities"]
+        # Triton finds libcuda with `ldconfig -p`, which has no cache in the
+        # synthetic /etc (see _etc_skeleton) — torch.compile would die there
+        # the moment Inductor asks for a kernel. Name the driver directory
+        # instead: TRITON_LIBCUDA_PATH is checked first and skips ldconfig.
+        for lib_dir in ("/usr/lib64", "/usr/lib/x86_64-linux-gnu",
+                        "/usr/lib/aarch64-linux-gnu", "/usr/lib",
+                        "/usr/local/cuda/lib64", "/usr/lib/wsl/lib"):
+            if Path(lib_dir, "libcuda.so.1").exists():
+                argv += ["--setenv", "TRITON_LIBCUDA_PATH", lib_dir]
+                break
         return argv
 
     def _filter_binds(self) -> list[str]:

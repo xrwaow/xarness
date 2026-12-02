@@ -184,7 +184,6 @@ button { cursor: pointer; touch-action: manipulation; }
 .foot-status .model:hover, .foot-status .model:focus-visible, .foot-status .mode:hover, .foot-status .mode:focus-visible { color: var(--highlight); outline: none; }
 .foot-status .ctx { margin-left: auto; flex: 0 0 auto; color: var(--muted); font-variant-numeric: tabular-nums; }
 .foot-status .io { flex: 0 0 auto; color: var(--muted); font-variant-numeric: tabular-nums; }
-.foot-status .wide { display: none; }
 .icon-btn {
   min-width: var(--tap);
   min-height: var(--tap);
@@ -1220,8 +1219,8 @@ pre.md-code { margin: 0.6em 0; padding: 0; overflow-x: auto; font-family: var(--
   .sheet-close { width: 44px; min-width: 44px; min-height: 44px; }
   .sheet-buttons { padding-bottom: calc(10px + var(--safe-bottom)); }
   .sheet-buttons .btn { flex: 1 1 auto; }
-  /* the raw model id costs the human name most of its width on a phone and
-     says nothing the display name does not; effort and vision stay */
+  /* the config key adds little beside the model id on a phone; effort and
+     vision stay */
   .sheet-row .cell.model-id { display: none; }
 }
 
@@ -1275,8 +1274,4 @@ pre.md-code { margin: 0.6em 0; padding: 0; overflow-x: auto; font-family: var(--
 
 @media (max-width: 379px) {
   .foot-status .ctx { display: none; }
-}
-
-@media (min-width: 1024px) {
-  .foot-status .wide { display: inline; }
 }

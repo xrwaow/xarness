@@ -76,6 +76,7 @@ from ..protocol import (
     ToolCallStarted,
     TurnEnded,
     ViewState,
+    model_label,
 )
 from . import flow as tflow
 from .confirm_screen import ConfirmScreen
@@ -802,13 +803,12 @@ class AgentApp(App[None]):
     def _refresh_status(self) -> None:
         status = self.view_status
         self.query_one("#status-bar", StatusBar).update_status(
-            display_name=status.model_display_name,
-            effort=status.cot_strength,
+            model_label=model_label(status.model_id, status.cot_strength),
             mode=status.mode,
             total_in=status.usage_total.input_tokens,
             total_out=status.usage_total.output_tokens,
             context_used=status.last_usage.context_tokens(),
-            max_context=status.max_context,
+            context_limit=status.context_limit,
             workspace=status.workspace,
         )
 
@@ -827,21 +827,25 @@ class AgentApp(App[None]):
             None,
         )
         if entry is not None:
-            display_name = entry.display_name or entry.name or "—"
+            model_id = entry.model_id or entry.name or ""
             effort = entry.cot_strength or "medium"
             max_context = entry.max_context or 128_000
+            auto_compact = entry.auto_compact
+            threshold = entry.auto_compact_threshold
         else:
-            display_name = (
-                config.default_model_display_name if config else None
-            ) or "—"
+            model_id = target or ""
             effort = "medium"
             max_context = 128_000
+            auto_compact = False
+            threshold = 0.9
         return Status(
             mode=self._draft_mode,
             model_name=target or "",
-            model_display_name=display_name,
+            model_id=model_id,
             cot_strength=effort,
             max_context=max_context,
+            auto_compact=auto_compact,
+            auto_compact_threshold=threshold,
             workspace=str(self.workspace) if self.workspace else None,
         )
 
@@ -1462,13 +1466,7 @@ class AgentApp(App[None]):
         # a draft) read its status from here.
         config = self._config_cache
         if config is not None:
-            entry = next(
-                (m for m in config.models if m.name == name), None,
-            )
             config.default_model = name
-            config.default_model_display_name = (
-                entry.display_name if entry is not None else None
-            ) or name
             self._refresh_status()
 
     @work(group="picker", exclusive=True)

@@ -95,8 +95,6 @@ class ProviderProfile(BaseModel):
     model_id: str
     # The key in the config's "models" section; set when parsing.
     name: str | None = None
-    # User-facing label shown in the status bar and pickers.
-    display_name: str | None = None
     max_context: int = Field(default=128_000, gt=0)
     cot_strength: CotStrength = CotStrength.MEDIUM
     # Send assistant reasoning back to the model on later rounds.

@@ -28,7 +28,6 @@ def test_profile_fields_parsed(tmp_path: Path) -> None:
             "base_url": "https://api.openai.com/v1/",
             "api_key_env": "MY_KEY",
             "model_id": "gpt-4.1",
-            "display_name": "GPT-4.1",
             "max_context": 128000,
             "cot_strength": "medium",
         }}},
@@ -37,7 +36,6 @@ def test_profile_fields_parsed(tmp_path: Path) -> None:
     assert profile.base_url == "https://api.openai.com/v1"  # trailing slash trimmed
     assert profile.api_key_env == "MY_KEY"
     assert profile.model_id == "gpt-4.1"
-    assert profile.display_name == "GPT-4.1"
     assert profile.max_context == 128_000
     assert profile.cot_strength is CotStrength.MEDIUM
     assert profile.name == "a"  # implied by the section key

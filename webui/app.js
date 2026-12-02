@@ -63,6 +63,14 @@ const commandRow = (command) => ({
 const MCP_SCOPE_NEXT = { off: 'global', global: 'workspace', workspace: 'off' };
 const MCP_SCOPE_WORD = { off: 'off', global: 'on (global)', workspace: 'on (workspace)' };
 
+/** The name shown for a model: the tail of its id plus the reasoning
+ * effort, e.g. `deepseek-v4.1-flash-1017:medium`. */
+function modelLabel(status) {
+  const id = String(status.model_id || status.model_name || '').split('/').pop(),
+    effort = status.cot_strength || 'medium';
+  return id ? `${id}:${effort}` : '';
+}
+
 function shorten(text, limit = 60) {
   const clean = String(text ?? '')
     .replace(/\s+/g, ' ')
@@ -1883,10 +1891,10 @@ class App {
       state: pending?.state === 'compacting' ? 'compacting' : pending && !['idle', 'saved'].includes(pending.state) ? 'running' : 'idle',
       mode: this.draftMode,
       model_name: target || '',
-      model_display_name: entry?.display_name || config?.default_model_display_name || '—',
-      model_id: '',
+      model_id: entry?.model_id || '',
       cot_strength: entry?.cot_strength || 'medium',
       max_context: entry?.max_context || 128000,
+      context_limit: entry?.context_limit || entry?.max_context || 128000,
       supports_vision: entry?.supports_vision || false,
       sandbox_name: config?.default_sandbox || null,
       workspace: pending?.workspace || this.startWorkspace(),
@@ -1914,8 +1922,8 @@ class App {
     const status = this.viewStatus;
     this.syncFavicon();
     const used = (status.last_usage?.input_tokens || 0) + (status.last_usage?.output_tokens || 0);
-    const max = status.max_context || 0,
-      percentLeft = max ? Math.max(0, Math.round(100 * (1 - used / max))) : 100;
+    const max = status.context_limit || status.max_context || 0,
+      label = modelLabel(status);
     const totalIn = status.usage_total?.input_tokens || 0,
       totalOut = status.usage_total?.output_tokens || 0;
     const bar = byId('statusbar');
@@ -1924,8 +1932,8 @@ class App {
       el('button', {
         class: 'model',
         type: 'button',
-        text: status.model_display_name || '—',
-        title: `${status.model_name ? `${status.model_display_name} (${status.model_name})` : status.model_display_name || 'model'} — switch model`,
+        text: label || '—',
+        title: `${status.model_name ? `${label} (${status.model_name})` : label || 'model'} — switch model`,
         on: { click: () => this.pickModel() },
       }),
       el('button', {
@@ -1941,9 +1949,8 @@ class App {
       }),
       el(
         'span',
-        { class: 'ctx', title: `context ${formatTokens(used)} of ${formatTokens(max)} · ${percentLeft}% left` },
+        { class: 'ctx', title: `context ${formatTokens(used)} of ${formatTokens(max)}` },
         `ctx ${formatTokens(used)}/${formatTokens(max)}`,
-        el('span', { class: 'wide', text: ` · ${percentLeft}% left` }),
       ),
       el(
         'span',
@@ -1952,11 +1959,10 @@ class App {
       ),
     );
     bar.title = [
-      status.model_display_name,
+      label,
       status.model_name,
       status.mode,
-      `effort ${status.cot_strength || 'medium'}`,
-      `ctx ${formatTokens(used)}/${formatTokens(max)} (${percentLeft}% left)`,
+      `ctx ${formatTokens(used)}/${formatTokens(max)}`,
       `in ${formatTokens(totalIn)} · out ${formatTokens(totalOut)}`,
       status.workspace,
     ]
@@ -1967,11 +1973,11 @@ class App {
 
   renderInfo() {
     const status = this.viewStatus;
+    const label = modelLabel(status);
     const rows = [
       ['session', shortName(this.session) || 'new (not started)'],
       ['workspace', status.workspace || 'host cwd'],
-      ['model', `${status.model_display_name || '—'}${status.model_name ? ` (${status.model_name})` : ''}`],
-      ['effort', status.cot_strength || 'medium'],
+      ['model', `${label || '—'}${status.model_name ? ` (${status.model_name})` : ''}`],
       ['mode', status.mode],
       ['sandbox', status.use_sandbox === false ? 'off' : status.sandbox_name || '—'],
       [
@@ -2859,7 +2865,7 @@ class App {
     const current = this.viewStatus.model_name;
     const rows = this.config.models.map((model) => ({
       id: model.name,
-      label: model.display_name || model.name,
+      label: model.model_id || model.name,
       current: model.name === current,
       meta: [
         { text: model.name, class: 'model-id' },

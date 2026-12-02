@@ -776,10 +776,11 @@ class Session:
             workspace=str(self.workspace),
             mode=self.mode,
             model_name=self.profile_name or "",
-            model_display_name=self.profile.display_name or self.profile.model_id,
             model_id=self.profile.model_id,
             cot_strength=self.profile.cot_strength.value,
             max_context=self.profile.max_context,
+            auto_compact=self.profile.auto_compact,
+            auto_compact_threshold=self.profile.auto_compact_threshold,
             sandbox_name=self.sandbox.name,
             filter_list=(
                 list(self.sandbox.settings.filter_list)

@@ -395,26 +395,23 @@ def crop_path(path: str, max_len: int = 16) -> str:
 
 
 class StatusBar(Static):
-    """Persistent footer: model, effort, session tokens, context headroom."""
+    """Persistent footer: model (with its effort), session tokens, context."""
 
     def update_status(
         self,
         *,
-        display_name: str,
-        effort: str,
+        model_label: str,
         mode: str,
         total_in: int,
         total_out: int,
         context_used: int,
-        max_context: int,
+        context_limit: int,
         workspace: str | None = None,
     ) -> None:
         palette = theme.PALETTE
-        percent_left = max(0, round(100 * (1 - context_used / max_context))) if max_context else 100
 
         line = Text()
-        line.append(display_name, style=f"bold {palette['status']}")
-        line.append(f" · effort {effort}", style=palette["muted"])
+        line.append(model_label or "—", style=f"bold {palette['status']}")
         line.append(f" · {mode}", style=palette["accent2"] if mode == "write" else palette["text"])
         line.append("  │  ", style=palette["border"])
         line.append("in ", style=palette["muted"])
@@ -423,8 +420,7 @@ class StatusBar(Static):
         line.append(_fmt_tokens(total_out), style=palette["text"])
         line.append("  │  ", style=palette["border"])
         line.append("ctx ", style=palette["muted"])
-        line.append(f"{_fmt_tokens(context_used)}/{_fmt_tokens(max_context)}", style=palette["text"])
-        line.append(f" · {percent_left}% left", style=palette["muted"])
+        line.append(f"{_fmt_tokens(context_used)}/{_fmt_tokens(context_limit)}", style=palette["text"])
         if workspace:
             line.append("  │  ", style=palette["border"])
             line.append(crop_path(workspace), style=palette["muted"])

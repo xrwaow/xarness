@@ -44,8 +44,9 @@ async def run_app(app, size=None):
 
 def _model_info() -> dict:
     """Full ModelInfo fields (ConfigInfo.models is typed now)."""
-    return {"cot_strength": "medium", "max_context": 128_000,
-            "supports_vision": False, "auto_compact": True}
+    return {"model_id": "glm-flash", "cot_strength": "medium",
+            "max_context": 128_000, "supports_vision": False,
+            "auto_compact": True}
 
 
 class FakeClient:
@@ -115,12 +116,10 @@ class FakeClient:
 
     async def config(self):
         return protocol.ConfigInfo(
-            models=[dict(_model_info(), name="glm-flash",
-                         display_name="GLM Flash")],
+            models=[dict(_model_info(), name="glm-flash")],
             sandboxes=[{"name": "default"}],
             presets=["default"], themes=[],
             default_model="glm-flash",
-            default_model_display_name="GLM Flash",
         )
 
     async def diff(
@@ -195,7 +194,7 @@ def make_snapshot(state: str = "idle") -> Snapshot:
         status=Status(
             state=state,  # type: ignore[arg-type]
             session_name="s1", workspace="/tmp/ws", mode="write",
-            model_name="m", model_display_name="m", model_id="m",
+            model_name="m", model_id="m",
         ),
     )
 
@@ -512,7 +511,7 @@ class NoLocalEchoTest(unittest.IsolatedAsyncioTestCase):
             client.queue.put_nowait(protocol.StatusChanged(status=Status(
                 state="running",  # type: ignore[arg-type]
                 session_name="s1", workspace="/tmp/ws", mode="write",
-                model_name="m", model_display_name="m", model_id="m",
+                model_name="m", model_id="m",
                 queued=[protocol.QueuedMessage(text="steer!")],
             )))
             await pilot.pause()
@@ -1869,7 +1868,7 @@ class TerminalTitleTest(unittest.IsolatedAsyncioTestCase):
                 snap, "status",
                 Status(
                     session_name="other", workspace="/other/ws",
-                    mode="write", model_name="m", model_display_name="m",
+                    mode="write", model_name="m",
                     model_id="m",
                 ),
             )
@@ -1900,7 +1899,7 @@ class TerminalTitleTest(unittest.IsolatedAsyncioTestCase):
                 Status(
                     session_name="other",
                     workspace="/workspace/projects/xarness",
-                    mode="write", model_name="m", model_display_name="m",
+                    mode="write", model_name="m",
                     model_id="m",
                 ),
             )
@@ -2238,7 +2237,7 @@ class DraftStatusTest(unittest.IsolatedAsyncioTestCase):
             await pilot.pause()
             bar = app.query_one("#status-bar")
             # Default model visible before any session exists.
-            self.assertIn("GLM Flash", str(bar.render()))
+            self.assertIn("glm-flash:medium", str(bar.render()))
             self.assertIn("write", str(bar.render()))
 
             # Tab in draft mode: no session, so it must not send a command;
@@ -2259,7 +2258,7 @@ class DraftStatusTest(unittest.IsolatedAsyncioTestCase):
             client.queue.put_nowait(protocol.StatusChanged(status=Status(
                 state="idle", session_name="s-new", workspace="/tmp/ws",
                 mode="write", model_name="glm-flash",
-                model_display_name="GLM Flash", model_id="glm-flash",
+                model_id="glm-flash",
             )))
             await pilot.pause()
             await pilot.pause()
@@ -2280,16 +2279,13 @@ class DraftStatusTest(unittest.IsolatedAsyncioTestCase):
         async def config():
             return protocol.ConfigInfo(
                 models=[
-                    dict(_model_info(), name="glm-flash",
-                         display_name="GLM Flash"),
-                    dict(_model_info(), name="other",
-                         display_name="Other Model", cot_strength="high",
-                         max_context=200_000),
+                    dict(_model_info(), name="glm-flash"),
+                    dict(_model_info(), name="other", model_id="other-model",
+                         cot_strength="high", max_context=200_000),
                 ],
                 sandboxes=[{"name": "default"}],
                 presets=["default"], themes=[],
                 default_model="glm-flash",
-                default_model_display_name="GLM Flash",
             )
 
         client.config = config
@@ -2298,7 +2294,7 @@ class DraftStatusTest(unittest.IsolatedAsyncioTestCase):
         async with run_app(app) as pilot:
             await pilot.pause()
             bar = app.query_one("#status-bar")
-            self.assertIn("GLM Flash", str(bar.render()))
+            self.assertIn("glm-flash:medium", str(bar.render()))
 
             async def pick(names, current=None, title=""):
                 return "other"
@@ -2315,7 +2311,7 @@ class DraftStatusTest(unittest.IsolatedAsyncioTestCase):
             # ...but the header already shows the picked model, and the
             # first message will create the session on it.
             self.assertEqual(app.model, "other")
-            self.assertIn("Other Model", str(bar.render()))
+            self.assertIn("other-model:high", str(bar.render()))
 
 
 class ReplayShimmerAndTimingTest(unittest.IsolatedAsyncioTestCase):
@@ -3678,7 +3674,7 @@ class AskFlowTest(unittest.IsolatedAsyncioTestCase):
         return Status(
             state="idle",
             session_name="s1", workspace="/tmp/ws", mode="write",
-            model_name="m", model_display_name="m", model_id="m",
+            model_name="m", model_id="m",
             pending_ask=protocol.PendingAsk(ask_id="a1", questions=list(questions)),
         )
 

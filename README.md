@@ -584,8 +584,9 @@ Config is JSON at `~/.config/xarness/config.json`. The layout is sectioned:
   - `api_key_env` — environment variable holding the API key; never stored in
     the config itself. Set to `null` for providers that need no key (e.g.
     local models).
-  - `model_id` — the model to request.
-  - `display_name` — optional display name in the UI.
+  - `model_id` — the model to request; the UI shows its tail after the last
+    `/`, with the effort: `deepseek/deepseek-v4.1-flash-1017` at medium
+    effort reads `deepseek-v4.1-flash-1017:medium`.
   - `max_context` — context-window size used for compaction (default 128000).
   - `cot_strength` — reasoning effort sent to the provider: `off`, `low`,
     `medium`, or `high` (no interactive picker; set it here).

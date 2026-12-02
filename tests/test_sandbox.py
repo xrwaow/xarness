@@ -872,6 +872,17 @@ class ConfigFlagsTest(SandboxArgvTest):
                           if f == "--dev-bind"},
                          {str(p) for p in nodes})
 
+    def test_gpu_access_names_the_driver_dir_for_triton(self):
+        """Triton looks libcuda up with `ldconfig -p`, which has no cache in
+        the synthetic /etc, so torch.compile used to die asking for a kernel.
+        The driver dir is handed over explicitly instead."""
+        if not list(Path("/usr").glob("lib*/libcuda.so.1")):
+            self.skipTest("no libcuda on this host")
+        lib_dir = argv_env(self.argv(gpu_access=True))["TRITON_LIBCUDA_PATH"]
+        self.assertIn("libcuda.so.1", os.listdir(lib_dir))
+        self.assertNotIn("TRITON_LIBCUDA_PATH",
+                         argv_env(self.argv(gpu_access=False)))
+
     # -- filter_list: target always /workspace/<rel> -------------------
 
     def test_filtered_target_always_at_workspace_rel(self):

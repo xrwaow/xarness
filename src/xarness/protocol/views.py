@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, computed_field
 
 from ..conversation import (
     AskQuestion,
@@ -22,6 +22,21 @@ from ..images import ImageRef
 
 State = Literal["idle", "running", "compacting"]
 Mode = Literal["plan", "write"]
+
+
+def model_label(model_id: str, cot_strength: str = "") -> str:
+    """The name a client shows for a model: the tail of its id, plus the
+    reasoning effort. ``deepseek/deepseek-v4.1-flash-1017`` at medium effort
+    reads ``deepseek-v4.1-flash-1017:medium``."""
+    short = (model_id or "").rsplit("/", 1)[-1]
+    return f"{short}:{cot_strength}" if short and cot_strength else short
+
+
+def _context_limit(max_context: int, auto_compact: bool, threshold: float) -> int:
+    """The context size a turn can reach before compaction kicks in."""
+    return max(1, int(max_context * threshold)) if auto_compact else max_context
+
+
 # Who a pending diff row came from (see the README's attribution table).
 # ``mine`` displays as ``agent`` with the accent color; it is kept separate
 # so the client can tell its own writes from another agent's.
@@ -115,10 +130,13 @@ class Status(BaseModel):
     workspace: str | None = None
     mode: Mode = "write"
     model_name: str = ""
-    model_display_name: str = ""
     model_id: str = ""
     cot_strength: str = "medium"
     max_context: int = 128_000
+    # Auto-compaction fires at ``auto_compact_threshold`` of ``max_context``,
+    # so the window a turn can actually fill is smaller than the model's.
+    auto_compact: bool = False
+    auto_compact_threshold: float = 0.9
     supports_vision: bool = False
     sandbox_name: str | None = None
     use_sandbox: bool = True
@@ -132,6 +150,13 @@ class Status(BaseModel):
     tools: list[str] = Field(default_factory=list)
     # This session's saved view choices (see ViewState).
     view: ViewState = Field(default_factory=ViewState)
+
+    @computed_field
+    @property
+    def context_limit(self) -> int:
+        return _context_limit(
+            self.max_context, self.auto_compact, self.auto_compact_threshold,
+        )
 
 
 class QuitVerdict(BaseModel):
@@ -366,11 +391,19 @@ class ModelInfo(BaseModel):
     """One configured model profile (names and non-secret fields only)."""
 
     name: str
-    display_name: str
+    model_id: str = ""
     cot_strength: str
     max_context: int
     supports_vision: bool
     auto_compact: bool
+    auto_compact_threshold: float = 0.9
+
+    @computed_field
+    @property
+    def context_limit(self) -> int:
+        return _context_limit(
+            self.max_context, self.auto_compact, self.auto_compact_threshold,
+        )
 
 
 class SandboxInfo(BaseModel):
@@ -444,7 +477,6 @@ class ConfigInfo(BaseModel):
     # What a fresh session starts on (from the default preset), so the
     # client's draft status bar shows real values before any session exists.
     default_model: str | None = None
-    default_model_display_name: str | None = None
     default_sandbox: str | None = None
 
 
