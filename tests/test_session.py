@@ -164,7 +164,7 @@ def test_send_runs_turn_and_fans_out_no_gap(tmp_path) -> None:
     assert types[1] == "MessageAdded"
     assert "TurnEnded" in types
     # Snapshot + subscribe has no gap and no duplicate.
-    assert snapshot.messages == []
+    assert snapshot.page.messages == []
 
 
 class _NoArgs(_PydanticBase):
@@ -373,7 +373,7 @@ def _slow_after_tree(monkeypatch, session, gate: asyncio.Event):
     blocks on ``gate``, widening the teardown window a Cancel can land in."""
     calls = 0
 
-    async def snapshot():
+    async def snapshot(*, locked: bool = False):
         nonlocal calls
         calls += 1
         if calls == 1:
@@ -382,7 +382,7 @@ def _slow_after_tree(monkeypatch, session, gate: asyncio.Event):
         await asyncio.sleep(0.2)
         return "b" * 40
 
-    session.workspace_state._snapshot = snapshot
+    session.workspace_state.observe = snapshot
 
     async def noop():
         pass
@@ -913,7 +913,7 @@ def test_snapshot_carries_hidden_epochs_as_human_history(tmp_path) -> None:
     ))
 
     snap = session.snapshot()
-    assert [m.id for m in snap.messages] == [old.id, summary.id]
+    assert [m.id for m in snap.page.messages] == [old.id, summary.id]
 
 
 def test_windowed_snapshot_is_the_newest_whole_turns(tmp_path) -> None:
@@ -926,14 +926,14 @@ def test_windowed_snapshot_is_the_newest_whole_turns(tmp_path) -> None:
     full = list(session.conversation.messages)
 
     snap = session.snapshot(window="[-10:]")
-    assert snap.message_total == 120 and snap.has_more
-    assert 0 < snap.message_offset < 120 and snap.message_offset % 2 == 0
-    assert snap.messages == full[snap.message_offset:] and len(snap.messages) >= 10
+    assert snap.page.total == 120 and snap.page.has_more
+    assert 0 < snap.page.start < 120 and snap.page.start % 2 == 0
+    assert snap.page.messages == full[snap.page.start:] and len(snap.page.messages) >= 10
 
     # No limit: the whole history, with the window fields saying so.
     for whole in (session.snapshot(), session.subscribe()[0]):
-        assert whole.messages == full and not whole.has_more
-        assert (whole.message_offset, whole.message_total) == (0, 120)
+        assert whole.page.messages == full and not whole.page.has_more
+        assert (whole.page.start, whole.page.total) == (0, 120)
 
 
 def test_message_pages_walk_the_history_once_in_whole_turns(tmp_path) -> None:
@@ -997,18 +997,18 @@ def test_attach_snapshot_takes_the_same_slim_mode_as_a_page(tmp_path) -> None:
     session.conversation.add(ToolMessage(tool_call_id="c1", content="output"))
 
     snapshot, _queue = session.subscribe(window="[-10:]", slim=True)
-    assert snapshot.slim is True
-    assert [m.role for m in snapshot.messages] == ["user", "assistant", "tool"]
-    assert snapshot.messages[1].content == "answer"
-    assert snapshot.messages[1].tool_calls[0].arguments_json == ""
-    assert snapshot.messages[2].content == ""
+    assert snapshot.page.slim is True
+    assert [m.role for m in snapshot.page.messages] == ["user", "assistant", "tool"]
+    assert snapshot.page.messages[1].content == "answer"
+    assert snapshot.page.messages[1].tool_calls[0].arguments_json == ""
+    assert snapshot.page.messages[2].content == ""
 
     # The default attach is still complete: the TUI takes the whole history
     # and renders it without a second round trip.
     full = session.snapshot()
-    assert full.slim is False
-    assert full.messages[2].content == "output"
-    assert full.messages[1].tool_calls[0].arguments_json == '{"command": "ls"}'
+    assert full.page.slim is False
+    assert full.page.messages[2].content == "output"
+    assert full.page.messages[1].tool_calls[0].arguments_json == '{"command": "ls"}'
 
 
 def test_history_page_keeps_a_tool_call_with_its_result(tmp_path) -> None:
@@ -1172,7 +1172,7 @@ def test_a_running_tool_stays_in_the_live_round(tmp_path) -> None:
         assert [(c.call_id, c.status) for c in snap.partial_round.tool_calls] \
             == [("c1", None)]
         # Nothing to pair the call with yet: the history alone would lie.
-        assert [m.role for m in snap.messages] == ["user", "assistant"]
+        assert [m.role for m in snap.page.messages] == ["user", "assistant"]
         release.set()
         await wait_idle(session)
 
@@ -1262,7 +1262,7 @@ def test_undo_history_replaced_renders_once_on_attach(tmp_path) -> None:
         assert snapshot.partial_round is None
         # The undo dropped the turn: the rewritten history (which the client
         # renders exactly once) holds no leftover messages.
-        assert snapshot.messages == []
+        assert snapshot.page.messages == []
 
     asyncio.run(go())
 
@@ -1714,10 +1714,12 @@ def test_diff_info_path_snapshots_workspace_once(tmp_path, monkeypatch) -> None:
         calls = 0
         real = state.observe
 
-        async def counting():
+        async def counting(*, locked: bool = False):
+            # Count entries to the snapshot, not the recursive locked call.
             nonlocal calls
-            calls += 1
-            return await real()
+            if not locked:
+                calls += 1
+            return await real(locked=locked)
 
         state.observe = counting
         payload = await session.diff_info("a.txt")
@@ -1800,21 +1802,28 @@ def test_event_recording_is_atomic_with_accept(tmp_path, monkeypatch) -> None:
             [ContentDelta(text="done"), RoundComplete()],
         ], registry)
 
-        # Gate the after-snapshot: the test then knows the recorder holds the
-        # workspace lock, between its snapshot and its event append.
-        inside = asyncio.Event()
-        resume = asyncio.Event()
-        real_snapshot = state.snapshot
-
-        async def gated():
-            tree = await real_snapshot()
-            inside.set()
-            await resume.wait()
-            return tree
-
-        state.snapshot = gated
         await session.execute(SendMessage(text="go"))
         await asyncio.wait_for(started.wait(), 5)
+
+        # Gate the after-snapshot: with the command still blocked and no
+        # earlier snapshot left to take, the next one is the recorder's. The
+        # test then knows it holds the workspace lock, between its snapshot
+        # and its event append.
+        inside = asyncio.Event()
+        resume = asyncio.Event()
+        real_observe = state.observe
+        gated_once = False
+
+        async def gated(*, locked: bool = False):
+            nonlocal gated_once
+            tree = await real_observe(locked=locked)
+            if not gated_once:
+                gated_once = True
+                inside.set()
+                await resume.wait()
+            return tree
+
+        state.observe = gated
         release.set()
         await asyncio.wait_for(inside.wait(), 5)
 
@@ -1928,8 +1937,12 @@ def test_reject_restores_the_baseline_mid_turn(tmp_path, monkeypatch) -> None:
 
         release.set()
         await wait_idle(session)
-        # The turn spans the reject, so it is no longer revertible.
-        assert session.turn_checkpoints() == []
+        # A reject restores the baseline tree without moving it, so the
+        # turn's checkpoint stays listed (revertibility keys on the
+        # baseline); the tool's late event must not resurrect the file the
+        # reject removed.
+        assert session.turn_checkpoints()
+        assert not (tmp_path / "ws" / "a.txt").exists()
 
     asyncio.run(go())
 
@@ -2093,9 +2106,9 @@ def test_set_mode_is_allowed_mid_turn(tmp_path) -> None:
     asyncio.run(go())
 
 
-def test_accept_emits_checkpoints_changed_not_history_replaced(tmp_path, monkeypatch) -> None:
+def test_accept_emits_diff_changed_not_history_replaced(tmp_path, monkeypatch) -> None:
     """/accept rebaselines the checkpoints: clients get a lightweight
-    CheckpointsChanged, not a full HistoryReplaced snapshot."""
+    DiffChanged, not a full HistoryReplaced snapshot."""
     session = make_session([_round("one")], tmp_path)
     state = _tracked_workspace(tmp_path)
 
@@ -2109,16 +2122,20 @@ def test_accept_emits_checkpoints_changed_not_history_replaced(tmp_path, monkeyp
     state.diff = fake_diff
     session.workspace_state = state
 
+    async def fake_diff_info(viewer=None):
+        return protocol.DiffInfo()
+
+    session.diff_info = fake_diff_info
+
     async def go():
         queue = session.subscribe()[1]
         await session.execute(protocol.Accept())
+        await asyncio.sleep(0.3)  # DiffChanged is debounced
         events = []
         while not queue.empty():
             events.append(queue.get_nowait())
-        assert any(
-            isinstance(e, protocol.CheckpointsChanged) and e.reason == "accept"
-            for e in events
-        ), [type(e).__name__ for e in events]
+        assert any(isinstance(e, protocol.DiffChanged) for e in events), [
+            type(e).__name__ for e in events]
         assert not any(isinstance(e, protocol.HistoryReplaced) for e in events)
 
     asyncio.run(go())
@@ -2219,10 +2236,10 @@ def test_load_starts_watermark_at_end_and_closes_crashed_turns(tmp_path) -> None
         # The watermark starts "everything persisted": the first write must
         # not rewrite a loaded history.
         assert loaded.conversation._dirty_from is None
-        assert loaded.conversation.open_turn is None  # closed on load
-        assert all(t.closed for t in loaded.conversation.turns.values())
-        # Untracked: closing a crashed turn leaves its trees unset.
-        assert all(t.after_tree is None
+        assert loaded.conversation.open_turn is None  # finished on load
+        # Untracked: finishing a crashed turn leaves it with the "no
+        # tracking" sentinel, so it never looks open again.
+        assert all(t.after_tree == ""
                    for t in loaded.conversation.turns.values())
 
     asyncio.run(go())

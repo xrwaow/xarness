@@ -268,13 +268,13 @@ class SandboxSettings(BaseModel):
         return merged
 
 
-class McpServerSettings(BaseModel):
-    """One MCP server (the ``mcp.servers`` config map).
+class McpServerSpec(BaseModel):
+    """One MCP server's transport: what to run or connect to.
 
-    A server is either a stdio child process (``command`` + ``args``) or a
-    remote Streamable HTTP endpoint (``url``). Servers are host-side and
-    deliberately not sandboxed: an MCP server is a trusted extension, and
-    the UI says so where its tools appear."""
+    Shared by the config entry (:class:`McpServerSettings`) and the
+    ``add_mcp_server`` command, so the fields and their validation are
+    declared once: a server the client can describe is exactly one the
+    config will accept."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -289,15 +289,9 @@ class McpServerSettings(BaseModel):
     env: dict[str, str] = Field(default_factory=dict)
     # Working directory; a relative path is resolved against the workspace.
     cwd: str | None = None
-    enabled: bool = True
     # Per-call timeout (seconds). Process startup uses a smaller cap so a
     # broken command cannot hold session creation for the full call budget.
     timeout: float = Field(default=120.0, gt=0)
-    # Tools the user switched off from /tools. Persisted with the server so
-    # the choice survives a restart. ``enabled`` is the global scope only; a
-    # server switched on for one workspace stays ``enabled: false`` here and
-    # is listed in that workspace's row (load_workspace_mcp_servers).
-    disabled_tools: list[str] = Field(default_factory=list)
 
     @field_validator("command", "url", "cwd", mode="before")
     @classmethod
@@ -318,16 +312,47 @@ class McpServerSettings(BaseModel):
             raise ValueError(f"cwd must not contain '..': {value!r}")
         return value
 
-    @field_validator("args", "disabled_tools")
+    @field_validator("args")
     @classmethod
     def _validate_strings(cls, value: list[str]) -> list[str]:
         return [str(item) for item in value if str(item)]
 
     @model_validator(mode="after")
-    def _one_transport(self) -> "McpServerSettings":
+    def _one_transport(self) -> "McpServerSpec":
         if bool(self.command) == bool(self.url):
             raise ValueError("set exactly one of 'command' (stdio) or 'url' (HTTP)")
         return self
+
+
+class McpServerSettings(McpServerSpec):
+    """One MCP server (the ``mcp.servers`` config map).
+
+    A server is either a stdio child process (``command`` + ``args``) or a
+    remote Streamable HTTP endpoint (``url``). Servers are host-side and
+    deliberately not sandboxed: an MCP server is a trusted extension, and
+    the UI says so where its tools appear."""
+
+    enabled: bool = True
+    # Tools the user switched off from /tools. Persisted with the server so
+    # the choice survives a restart. ``enabled`` is the global scope only; a
+    # server switched on for one workspace stays ``enabled: false`` here and
+    # is listed in that workspace's row (load_workspace_mcp_servers).
+    disabled_tools: list[str] = Field(default_factory=list)
+
+    @field_validator("disabled_tools")
+    @classmethod
+    def _validate_disabled_tools(cls, value: list[str]) -> list[str]:
+        return [str(item) for item in value if str(item)]
+
+    @classmethod
+    def from_spec(cls, spec: McpServerSpec) -> "McpServerSettings":
+        """A config entry from an already-validated spec.
+
+        The transport was checked when the spec was built, so this only
+        fills in the config-only defaults (enabled, disabled_tools)."""
+        return cls.model_construct(
+            **spec.model_dump(), enabled=True, disabled_tools=[],
+        )
 
 
 class McpSettings(BaseModel):

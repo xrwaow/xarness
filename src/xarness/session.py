@@ -53,7 +53,7 @@ from .config import (
     save_mcp_settings,
     validate_filter_path,
 )
-from .errors import RefError, SessionError
+from .errors import SessionError
 from .conversation import (
     AssistantMessage,
     Conversation,
@@ -111,6 +111,7 @@ from .workspace import (
     WorkspaceState,
     change_workspace_ref,
     load_workspace_mcp_servers,
+    rebaseline,
     save_workspace_mcp_servers,
     save_workspace_refs,
 )
@@ -241,7 +242,7 @@ class SessionParts:
     workspace_refs: list[str] = field(default_factory=list)
     # Called after a workspace event so every agent in the repo refreshes
     # its diff; injected by the host (None outside it).
-    notify_workspace: Callable[[str | None], None] | None = None
+    notify_workspace: Callable[[], None] | None = None
     # Called whenever this session's listing row could have changed; the
     # host fans it out on the session-list stream (None outside it).
     notify_state: Callable[["Session"], None] | None = None
@@ -279,7 +280,7 @@ class Session:
         no_save: bool = False,
         parent_id: str | None = None,
         workspace_refs: list[str] | None = None,
-        notify_workspace: Callable[[str | None], None] | None = None,
+        notify_workspace: Callable[[], None] | None = None,
         notify_state: Callable[["Session"], None] | None = None,
         subagent_model: str | None = None,
         spawn_subagent: Callable[["Session", str, str], Awaitable[str]] | None = None,
@@ -576,12 +577,9 @@ class Session:
     async def _cmd_add_mcp_server(
         self, command: protocol.AddMcpServer,
     ) -> CommandResult:
-        try:
-            settings = McpServerSettings(
-                **command.model_dump(exclude={"type", "name"}),
-            )
-        except ValueError as exc:
-            raise SessionError(f"invalid MCP server: {exc}") from None
+        # AddMcpServer validates the transport with the config's own model
+        # (McpServerSpec), so this cannot fail on a bad spec.
+        settings = McpServerSettings.from_spec(command)
         await self._apply_mcp(lambda: self.mcp.add_server(command.name, settings))
         state = self._mcp_state(command.name)
         self._emit_notice(
@@ -781,6 +779,7 @@ class Session:
             max_context=self.profile.max_context,
             auto_compact=self.profile.auto_compact,
             auto_compact_threshold=self.profile.auto_compact_threshold,
+            keep_reasoning=self.profile.keep_reasoning,
             sandbox_name=self.sandbox.name,
             filter_list=(
                 list(self.sandbox.settings.filter_list)
@@ -790,7 +789,6 @@ class Session:
             use_sandbox=self.sandbox.use_sandbox,
             enable_tracking=self.workspace_state is not None,
             supports_vision=self.profile.supports_vision,
-            tools=[tool.name for tool in self.tool_registry.tools()],
             state=self.state,
             usage_total=self.usage_total,
             last_usage=self.last_usage,
@@ -832,13 +830,9 @@ class Session:
         row hydrates on demand."""
         page = self.message_page(window=window or "[:]", slim=slim)
         return Snapshot(
-            messages=page.messages,
             status=self.status(),
             partial_round=self.partial_round or None,
-            message_offset=page.start,
-            message_total=page.total,
-            has_more=page.has_more,
-            slim=page.slim,
+            page=page,
         )
 
     def message_page(
@@ -986,8 +980,11 @@ class Session:
     ) -> None:
         """Persist and broadcast the rewritten history in one step."""
         self._persist()
+        # The newest page, not the whole history: a rewrite of a long chat
+        # would otherwise ship every message to every client.
         self._emit(protocol.HistoryReplaced(
-            snapshot=self.snapshot(), reason=reason, **fields,
+            snapshot=self.snapshot(window=DEFAULT_HISTORY_WINDOW),
+            reason=reason, **fields,
         ))
 
     def _schedule_diff_changed(self) -> None:
@@ -1266,42 +1263,16 @@ class Session:
             )
         mid_turn = self.state != "idle"
         try:
-            summary = await ws.diff(self.name)
-            await ws.accept()
-        except GitWorktreeError as exc:
+            result = await rebaseline(ws, accept=True, viewer=self.name)
+        except (GitWorktreeError, OSError) as exc:
             raise SessionError(f"/accept failed: {exc}") from exc
-        self._workspace_changed("accept")
+        self._workspace_changed()
         if mid_turn:
             self._emit_notice(
                 "note: the current turn is still generating — it may keep "
                 "editing files on top of the accepted state", "warn",
             )
-        accepted = summary.files
-        foreign = [row for row in accepted if row.kind != "mine"]
-        shared = [row for row in accepted if len(row.authors) > 1]
-        if not summary.files:
-            self._emit_notice(
-                "accepted: no pending changes — baseline reset; /diff and /undo "
-                "now measure from here"
-            )
-        else:
-            detail = ""
-            if foreign:
-                detail = (
-                    f"; {len(foreign)} of {len(summary.files)} pending "
-                    "files weren't made by this agent"
-                )
-            if shared:
-                detail += (
-                    f"; {len(shared)} of the pending files were written by "
-                    "more than one agent, so the totals count each author's "
-                    "own delta"
-                )
-            self._emit_notice(
-                f"accepted: {len(accepted)} file(s) +{summary.additions} "
-                f"-{summary.deletions} locked in{detail}; /diff is reset and "
-                "/undo can no longer revert them"
-            )
+        self._emit_notice(result.notice, result.level)
         return CommandResult()
 
     async def _cmd_reject(self) -> CommandResult:
@@ -1315,31 +1286,16 @@ class Session:
             )
         mid_turn = self.state != "idle"
         try:
-            summary = await ws.diff(self.name)
-            unrestorable = await ws.reject()
-        except GitWorktreeError as exc:
+            result = await rebaseline(ws, accept=False, viewer=self.name)
+        except (GitWorktreeError, OSError) as exc:
             raise SessionError(f"/reject failed: {exc}") from exc
-        self._workspace_changed("reject")
+        self._workspace_changed()
         if mid_turn:
             self._emit_notice(
                 "note: the current turn is still generating — it may keep "
                 "editing files on top of the reverted state", "warn",
             )
-        if not summary.files and not summary.groups:
-            self._emit_notice("rejected: nothing to discard")
-        else:
-            drift = sum(1 for row in summary.files if row.kind == "drift")
-            detail = f" (including {drift} drift file(s))" if drift else ""
-            self._emit_notice(
-                f"rejected: {len(summary.files)} file(s) "
-                f"+{summary.additions} -{summary.deletions} since the last "
-                f"accept were reverted{detail}"
-            )
-        if unrestorable:
-            self._emit_notice(
-                f"{len(unrestorable)} ignored file(s) edited by agents were "
-                "not restored: " + ", ".join(unrestorable[:5]), "warn",
-            )
+        self._emit_notice(result.notice, result.level)
         return CommandResult()
 
     def _cmd_set_mode(self, command: protocol.SetMode) -> CommandResult:
@@ -1357,7 +1313,7 @@ class Session:
         self.view = command.view
         self._persist()
         self._emit_status()
-        return CommandResult()
+        return CommandResult(view=self.view)
 
     async def _cmd_switch_model(self, command: protocol.SwitchModel) -> CommandResult:
         profile = self._validate_model(command.name)
@@ -1473,12 +1429,9 @@ class Session:
         is the workspace store's (:func:`change_workspace_ref`), shared with
         the host's workspace-level endpoint."""
         raw = self._validate_ref(path)
-        try:
-            specs, host = change_workspace_ref(
-                self.workspace, raw, add, save=False,
-            )
-        except RefError as exc:
-            raise SessionError(str(exc)) from exc
+        specs, host = change_workspace_ref(
+            self.workspace, raw, add, save=False,
+        )
         try:
             if not self.no_save:
                 save_workspace_refs(self.workspace, specs)
@@ -1595,7 +1548,7 @@ class Session:
         self.conversation.add(message)
         self.conversation.begin_turn(
             message, before_tree,
-            self.workspace_state.epoch if self.workspace_state else 0,
+            self.workspace_state.baseline_tree if self.workspace_state else "",
         )
         self._emit_user_message(message)
 
@@ -1908,7 +1861,9 @@ class Session:
             self._turn_task = None
             self._emit_status()
             self._emit(protocol.TurnEnded(outcome=outcome, stats=stats))
-        await self._emit_diff_changed()
+        # The turn's edits can change the pending diff: one workspace refresh
+        # (host) or the standalone fallback pushes the new summary.
+        self._workspace_changed()
         # A queued message sent at the exact end of the turn (or a
         # "send queued now" cancel) starts immediately.
         await self._start_queued()
@@ -2085,15 +2040,15 @@ class Session:
         """Log what one command changed, from the snapshots around it."""
         async with ws.lock:
             try:
-                after = await ws.snapshot()
+                after = await ws.observe(locked=True)
                 ignored_after = await ws.ignored()
             except GitWorktreeError:
                 return
-            stat = await tree_diff_stat(ws, before, after)
+            files = await tree_diff_stat(ws, before, after)
             ws.record(
                 session=self.name, tool=call.name,
                 turn=self.conversation.open_turn_id,
-                paths=tuple(f.path for f in stat.files),
+                paths=tuple(f.path for f in files),
                 auto=tuple(sorted(set(ignored_after) - set(ignored_before))),
             )
 
@@ -2146,16 +2101,13 @@ class Session:
     # ------------------------------------------------------------------
     # git tracking
 
-    def _workspace_changed(self, reason: str | None = None) -> None:
+    def _workspace_changed(self) -> None:
         """A tool changed the workspace (or its events): refresh the diff in
-        every agent sharing it, not only this one. ``reason`` also announces
-        an accept/reject rebaseline."""
+        every agent sharing it, not only this one."""
         if self._notify_workspace_cb is not None:
-            self._notify_workspace_cb(reason)
+            self._notify_workspace_cb()
             return
         self._schedule_diff_changed()
-        if reason is not None:
-            self._emit(protocol.CheckpointsChanged(reason=reason))
 
     async def _take_checkpoint(self) -> str | None:
         """Snapshot the workspace's current state as a tree and return the
@@ -2170,18 +2122,19 @@ class Session:
     async def _finish_turn(self) -> None:
         """Record the workspace state after the turn's edits as the open
         turn's after tree, so /undo can reverse exactly this turn's diff
-        later, and mark the turn closed. No-op without an open turn; a
-        failed snapshot closes the turn without an after tree (its edits
-        just become unrevertable, like untracked turns')."""
+        later, and finish the turn (``after_tree`` is None only while it is
+        open). A failed snapshot finishes it without trees: its edits just
+        become unrevertable, like untracked turns'."""
         turn = self.conversation.open_turn
         if turn is None:
             return
+        after = ""
         if self.workspace_state is not None and turn.before_tree:
             try:
-                turn.after_tree = await self.workspace_state.refresh()
+                after = await self.workspace_state.refresh()
             except GitWorktreeError:
-                turn.after_tree = None
-        turn.closed = True
+                pass
+        turn.after_tree = after
 
     def _open_turn_before(self) -> str | None:
         """The still-open turn's before tree, or None."""
@@ -2189,12 +2142,13 @@ class Session:
         return turn.before_tree if turn is not None else None
 
     def turn_checkpoints(self) -> list[TurnCheckpoint]:
-        """The reversible turns in the workspace's current epoch, oldest
-        first. A turn that spans an accept/reject is deliberately excluded:
+        """The reversible turns against the workspace's current baseline,
+        oldest first. A turn that spans an accept is deliberately excluded:
         its before tree no longer describes the baseline."""
         if self.workspace_state is None:
             return []
-        return self.conversation.turn_checkpoints(self.workspace_state.epoch)
+        return self.conversation.turn_checkpoints(
+            self.workspace_state.baseline_tree)
 
     async def _revert_changes(self, turn_ids: list[str]) -> int:
         """Reverse the given turns' file edits (newest first) onto the live
@@ -2203,14 +2157,14 @@ class Session:
         Raises :class:`RevertConflict` with the conflicting paths when any
         of a turn's files changed since it ended (the workspace is left
         untouched). No tracking, an empty list, or turns from before an
-        accept/reject (their epoch is stale) is a clean no-op."""
+        accept (their baseline is stale) is a clean no-op."""
         ws = self.workspace_state
         if ws is None or not turn_ids:
             return 0
         turns = [
             (turn_id, turn) for turn_id in turn_ids
             if (turn := self.conversation.turns.get(turn_id)) is not None
-            and turn.epoch == ws.epoch
+            and turn.baseline_tree == ws.baseline_tree
         ]
         if not turns:
             return 0
@@ -2284,7 +2238,6 @@ class Session:
         rewrites from there."""
         stored = StoredSession(
             conversation=self.conversation,
-            turns=self.conversation.turns,
             mode=self.mode,
             profile=self.profile_name,
             workspace=str(self.workspace),

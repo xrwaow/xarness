@@ -29,7 +29,7 @@ async def open_state(path: Path, **kwargs) -> WorkspaceState:
     return state
 
 
-async def diff(state: WorkspaceState) -> gitwork.DiffStat:
+async def diff(state: WorkspaceState) -> list[gitwork.DiffFile]:
     """The pending diff: baseline vs the live worktree."""
     return await tree_diff_stat(
         state, state.baseline_tree, await state.observe(),
@@ -118,7 +118,7 @@ class GitworkTest(unittest.IsolatedAsyncioTestCase):
         # Snapshots/diffs work against the external store.
         (workspace / "notes.txt").write_text("agent edited\n")
         stat = await diff(state)
-        assert [f.path for f in stat.files] == ["notes.txt"]
+        assert [f.path for f in stat] == ["notes.txt"]
 
     async def test_external_store_revert_works(self):
         """In gitless (external-store) mode the full cycle works: snapshot,
@@ -162,7 +162,7 @@ class GitworkTest(unittest.IsolatedAsyncioTestCase):
         (repo / "big.dat").write_bytes(b"1" * (1024 * 1024 + 1))
 
         stat = await diff(state)
-        assert [f.path for f in stat.files] == ["notes.png", "small.txt"]
+        assert [f.path for f in stat] == ["notes.png", "small.txt"]
         # The oversized file was found under the size limit at workspace open.
         assert "big.dat" in state.oversized
         # Binaries are detected by content whether or not they are large.
@@ -185,7 +185,7 @@ class GitworkTest(unittest.IsolatedAsyncioTestCase):
         (repo / "diagram.png").write_text("<svg>two</svg>\n")
 
         stat = await diff(state)
-        assert [f.path for f in stat.files] == [
+        assert [f.path for f in stat] == [
             "diagram.png", "text.dat", "wide.txt",
         ]
         assert set(state.binary) == {"blob.dat", "blob.unknown", "archive.zip"}
@@ -209,7 +209,7 @@ class GitworkTest(unittest.IsolatedAsyncioTestCase):
 
         assert "blob.bin" not in state.binary
         stat = await diff(state)
-        assert "blob.bin" in {f.path for f in stat.files}
+        assert "blob.bin" in {f.path for f in stat}
 
     async def test_binary_and_oversized_edge_cases(self):
         """A tracked file frozen as binary is unfrozen once text again, and a
@@ -222,7 +222,7 @@ class GitworkTest(unittest.IsolatedAsyncioTestCase):
         assert "app.py" in state.binary
         (repo / "app.py").write_text("line1\nline2\nchanged\n")
         stat = await diff(state)
-        assert [f.path for f in stat.files] == ["app.py"]
+        assert [f.path for f in stat] == ["app.py"]
         assert "app.py" not in state.binary
 
         (repo / "big.dat").write_bytes(b"x" * (2 * 1024 * 1024))
@@ -230,7 +230,7 @@ class GitworkTest(unittest.IsolatedAsyncioTestCase):
         await state.observe()
         assert "link.dat" not in state.oversized
         stat = await diff(state)
-        assert {f.path for f in stat.files} == {"app.py", "link.dat"}
+        assert {f.path for f in stat} == {"app.py", "link.dat"}
 
     async def test_sniffed_binary_is_a_diff_group(self):
         """Detected binaries are a group per file: git has no pattern for them."""
@@ -273,7 +273,7 @@ class GitworkTest(unittest.IsolatedAsyncioTestCase):
         (repo / "app.py").write_text("edited\n")
 
         stat = await diff(state)
-        paths = [f.path for f in stat.files]
+        paths = [f.path for f in stat]
         # Neither the grown files nor a phantom "deleted" row for them: the
         # file is ignored, so /diff says nothing about it.
         assert paths == ["app.py"]
@@ -309,7 +309,7 @@ class GitworkTest(unittest.IsolatedAsyncioTestCase):
         (repo / "app.py").write_text("edited\n")
 
         stat = await diff(state)
-        assert [f.path for f in stat.files] == ["app.py"]
+        assert [f.path for f in stat] == ["app.py"]
         assert "dump.dat" in state.oversized
         tree = await state.refresh()
         assert "dump.dat" not in _git(repo, "ls-tree", "-r", "--name-only", tree).split()
@@ -333,7 +333,7 @@ class GitworkTest(unittest.IsolatedAsyncioTestCase):
         (repo / "src" / "main.rs").write_text("fn main() {}\n")
 
         stat = await diff(state)
-        assert [f.path for f in stat.files] == ["src/main.rs"]
+        assert [f.path for f in stat] == ["src/main.rs"]
         listing = await gitwork.ignored_listing(repo)
         assert "target" in listing and "target-sandbox" in listing
 
@@ -351,7 +351,7 @@ class GitworkTest(unittest.IsolatedAsyncioTestCase):
         (repo / "app.py").write_text("edited\n")
 
         stat = await diff(state)
-        assert [f.path for f in stat.files] == ["app.py"]
+        assert [f.path for f in stat] == ["app.py"]
         assert "Cargo.lock" in await gitwork.ignored_listing(repo)
 
     async def test_cargo_lock_tracked_without_cargo_toml(self):
@@ -363,7 +363,7 @@ class GitworkTest(unittest.IsolatedAsyncioTestCase):
 
         (repo / "Cargo.lock").write_text("v2\n")
         stat = await diff(state)
-        assert [f.path for f in stat.files] == ["Cargo.lock"]
+        assert [f.path for f in stat] == ["Cargo.lock"]
 
     async def test_target_dir_tracked_without_cargo_toml(self):
         """Not every `target/` is cargo's: without Cargo.toml it stays a
@@ -376,7 +376,7 @@ class GitworkTest(unittest.IsolatedAsyncioTestCase):
 
         (repo / "target" / "notes.txt").write_text("edited\n")
         stat = await diff(state)
-        assert [f.path for f in stat.files] == ["target/notes.txt"]
+        assert [f.path for f in stat] == ["target/notes.txt"]
 
     async def test_xarness_ignore_is_resolved_per_snapshot(self):
         """`.xarness/ignore` (gitignore syntax) takes effect on the next
@@ -400,7 +400,7 @@ class GitworkTest(unittest.IsolatedAsyncioTestCase):
         (repo / "app.py").write_text("edited\n")
 
         stat = await diff(state)
-        assert [f.path for f in stat.files] == ["app.py"]
+        assert [f.path for f in stat] == ["app.py"]
 
     async def test_ignore_paths_are_not_globs(self):
         """A resolved ignore path is excluded literally: a name like
@@ -418,7 +418,7 @@ class GitworkTest(unittest.IsolatedAsyncioTestCase):
         (repo / "x1.dat").write_text("v2\n")
 
         stat = await diff(state)
-        assert [f.path for f in stat.files] == ["x1.dat"]
+        assert [f.path for f in stat] == ["x1.dat"]
 
     async def test_harness_build_output_is_excluded(self):
         """node_modules/dist/build etc. never enter a snapshot: their blobs
@@ -432,7 +432,7 @@ class GitworkTest(unittest.IsolatedAsyncioTestCase):
         (repo / "app.py").write_text("edited\n")
 
         stat = await diff(state)
-        assert [f.path for f in stat.files] == ["app.py"]
+        assert [f.path for f in stat] == ["app.py"]
         listing = await gitwork.ignored_listing(repo)
         assert set(listing) >= {"node_modules", "dist", "build"}
 
@@ -444,7 +444,7 @@ class GitworkTest(unittest.IsolatedAsyncioTestCase):
         (repo / "draft.txt").write_text("untracked\n")
 
         state = await open_state(repo)
-        assert (await diff(state)).files == []
+        assert (await diff(state)) == []
 
     async def test_open_respects_allow_init_false(self):
         workspace = self.base / "plain"
@@ -468,7 +468,7 @@ class GitworkTest(unittest.IsolatedAsyncioTestCase):
         (repo / "f" / "notes.txt").write_text("tracked\nagent edit\n")
         (repo / "stray.txt").write_text("untracked\n")
         stat = await diff(state)
-        by_path = {f.path: f for f in stat.files}
+        by_path = {f.path: f for f in stat}
         assert set(by_path) == {"f/notes.txt", "stray.txt"}
         assert by_path["f/notes.txt"].additions == 1
         assert by_path["stray.txt"].is_new
@@ -584,7 +584,7 @@ class GitworkTest(unittest.IsolatedAsyncioTestCase):
         (repo / "a" / "old").rmdir()
 
         stat = await diff(state)
-        assert {f.path for f in stat.files} == {"a/new/f.txt"}
+        assert {f.path for f in stat} == {"a/new/f.txt"}
 
     async def test_grown_files_drop_out_of_the_snapshot(self):
         """The 1 MB rule holds mid-session, not just at setup."""
@@ -730,12 +730,12 @@ class GitworkTest(unittest.IsolatedAsyncioTestCase):
         (repo / "pkg" / "mod.py").unlink()
 
         stat = await diff(state)
-        by_path = {f.path: f for f in stat.files}
+        by_path = {f.path: f for f in stat}
         assert set(by_path) == {"app.py", "added.txt", "pkg/mod.py"}
         assert by_path["app.py"].additions == 1
         assert by_path["added.txt"].is_new
         assert by_path["pkg/mod.py"].deletions == 1
-        assert stat.additions == 2 and stat.deletions == 1
+        assert sum(f.additions for f in stat) == 2 and sum(f.deletions for f in stat) == 1
 
     async def test_full_and_file_diff(self):
         repo = self.make_repo()
@@ -755,7 +755,7 @@ class GitworkTest(unittest.IsolatedAsyncioTestCase):
         (repo / "app.py").rename(repo / "renamed.py")
 
         stat = await diff(state)
-        assert {f.path for f in stat.files} == {"renamed.py"}
+        assert {f.path for f in stat} == {"renamed.py"}
 
     # ------------------------------------------------------------------
     # accept (re-baselining)
@@ -768,12 +768,12 @@ class GitworkTest(unittest.IsolatedAsyncioTestCase):
             session="A", tool="edit_file", turn="t1",
             paths=("app.py",), auto=(),
         )
-        assert (await diff(state)).files
+        assert (await diff(state))
 
         sha = await state.accept()
 
         assert state.baseline_tree == sha
-        assert (await diff(state)).files == []  # /diff resets
+        assert (await diff(state)) == []  # /diff resets
 
         # Later work measures against the new baseline only.
         (repo / "app.py").write_text("feature\nmore\n")
@@ -783,9 +783,9 @@ class GitworkTest(unittest.IsolatedAsyncioTestCase):
             paths=("app.py", "second.py"), auto=(),
         )
         stat = await diff(state)
-        by_path = {f.path: f for f in stat.files}
+        by_path = {f.path: f for f in stat}
         assert set(by_path) == {"app.py", "second.py"}
-        assert stat.additions == 2
+        assert sum(f.additions for f in stat) == 2
 
     # ------------------------------------------------------------------
     # the generated git shim (the read-only policy at execution time)
@@ -931,7 +931,7 @@ class GitworkTest(unittest.IsolatedAsyncioTestCase):
         (repo / ".gitignore").write_text("junk.log\n")
         (repo / "junk.log").write_text("noise\n")
         (repo / "new.txt").write_text("n\n")
-        assert {f.path for f in (await diff(state)).files} == {
+        assert {f.path for f in (await diff(state))} == {
             ".gitignore", "new.txt",
         }
 
@@ -939,7 +939,7 @@ class GitworkTest(unittest.IsolatedAsyncioTestCase):
         # not retroactively untrack it.
         (repo / ".gitignore").write_text("junk.log\nkept.txt\n")
         (repo / "kept.txt").write_text("k2\n")
-        assert "kept.txt" in {f.path for f in (await diff(state)).files}
+        assert "kept.txt" in {f.path for f in (await diff(state))}
 
 
 if __name__ == "__main__":  # pragma: no cover

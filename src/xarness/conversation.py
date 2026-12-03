@@ -24,9 +24,10 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Annotated, Any, Literal, NamedTuple, Union
 
-from pydantic import BaseModel, Field, PrivateAttr, TypeAdapter
+from pydantic import BaseModel, Field, PrivateAttr, TypeAdapter, computed_field
 from pydantic import field_validator, model_validator
 
+from . import tool_text
 from .gitwork import TurnCheckpoint
 from .images import IMAGE_TOKEN_RE, ImageAttachment, ImageRef, token_text
 
@@ -150,13 +151,53 @@ def image_refs(message: "Message") -> list[ImageRef]:
     ]
 
 
-class ToolCall(BaseModel):
+class ToolDerived(BaseModel):
+    """The one-line reads derived from a tool call's name and arguments.
+
+    Declared once so the persisted call (:class:`ToolCall`) and the live
+    ``tool_call_arguments_done`` event carry the same figures: two clients
+    counting an edit themselves is how the same ``edit_file`` once showed two
+    different ``+A/-D``. Nothing here reaches a provider (``to_wire`` spells
+    that payload out)."""
+
+    name: str
+    arguments_json: str
+    # pydantic evaluates every computed field on a dump, and an edit_file's
+    # difflib count is the expensive part: remember the one read, keyed by
+    # the values it came from so a model_copy with new arguments re-reads.
+    _reads: tuple[tuple[str, str], tool_text.Derived] | None = PrivateAttr(
+        default=None)
+
+    def _read(self) -> tool_text.Derived:
+        key = (self.name, self.arguments_json)
+        if self._reads is None or self._reads[0] != key:
+            self._reads = (key, tool_text.derived(*key))
+        return self._reads[1]
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def detail(self) -> str:
+        """The one-line argument, e.g. ``+1 -1 app.py`` (see
+        :func:`xarness.tool_text.derived`)."""
+        return self._read().detail
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def additions(self) -> int:
+        """Lines this call added, counted once, the way git counts them."""
+        return self._read().additions
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def deletions(self) -> int:
+        return self._read().deletions
+
+
+class ToolCall(ToolDerived):
     """One tool call the model requested — the single shape used everywhere
     (stream events, history, wire format, TUI)."""
 
     call_id: str
-    name: str
-    arguments_json: str
 
     def to_wire(self) -> dict[str, Any]:
         return {
@@ -224,12 +265,13 @@ class Timing(BaseModel):
     """When a message happened, and — on a turn's last answer — how long it
     took.
 
-    ``send`` is when the client sent a user message (wall-clock UTC ISO
-    8601). The measured numbers are written by the host: ``reasoning_seconds``
-    on the answer they describe, ``stats`` for the whole turn on its last
-    answer."""
+    ``send`` is when the client sent a user message, ``end`` when an
+    interrupted tool result finished (wall-clock UTC ISO 8601). The measured
+    numbers are written by the host: ``reasoning_seconds`` on the answer
+    they describe, ``stats`` for the whole turn on its last answer."""
 
     send: str | None = None
+    end: str | None = None
     reasoning_seconds: float | None = None
     stats: TurnStats | None = None
 
@@ -243,11 +285,10 @@ class BaseMessage(BaseModel):
     # Timestamps. Never sent to the provider.
     timing: Timing = Field(default_factory=Timing)
 
-    # True only for the handoff message a compaction appends. A field (not a
-    # property) so ``UserMessage`` can persist it, but excluded everywhere
-    # else: only the user role ever sets it, and every caller can read it
-    # without a ``role == "user" and ...`` guard.
-    is_summary: bool = Field(default=False, exclude=True)
+
+def is_summary(message: BaseMessage) -> bool:
+    """Whether ``message`` is a compaction handoff (only user messages are)."""
+    return bool(getattr(message, "is_summary", False))
 
 
 class UserMessage(BaseMessage):
@@ -257,8 +298,9 @@ class UserMessage(BaseMessage):
 
     role: Literal["user"] = "user"
     parts: list[TextPart | ImagePart] = Field(default_factory=list)
-    # True for the handoff message compaction appends (re-shared: the base
-    # declaration excludes it, this one persists it).
+    # True for the handoff message compaction appends. Only the user role can
+    # carry one, so it lives here rather than on every message shape; use
+    # :func:`is_summary` rather than reading the attribute directly.
     is_summary: bool = False
 
     @property
@@ -411,13 +453,18 @@ class Conversation(BaseModel):
     # class that mutates messages, so it owns this invariant; the persist
     # code only reads and resets it.
     _dirty_from: int | None = PrivateAttr(default=None)
+    # message id -> index, built on the first lookup and invalidated by any
+    # mutator that can shift indexes. Click-to-undo is a per-click lookup.
+    _by_id: dict[str, int] | None = PrivateAttr(default=None)
 
     def add(self, message: Message) -> Message:
         index = len(self.messages)
-        if message.is_summary:
+        if is_summary(message):
             self._visible_from = index
         self._mark_dirty(index)
         self.messages.append(message)
+        if self._by_id is not None:
+            self._by_id[message.id] = index
         return message
 
     def _mark_dirty(self, index: int) -> None:
@@ -445,9 +492,10 @@ class Conversation(BaseModel):
 
     def _recompute_visible(self) -> None:
         """Recompute the visible slice's start (after a bulk rewrite)."""
+        self._by_id = None
         self._visible_from = next(
             (i for i in range(len(self.messages) - 1, -1, -1)
-             if self.messages[i].is_summary), 0,
+             if is_summary(self.messages[i])), 0,
         )
 
     def visible_index(self) -> int:
@@ -464,22 +512,20 @@ class Conversation(BaseModel):
 
     @property
     def open_turn(self) -> TurnCheckpoint | None:
-        """The still-open turn's checkpoint (``closed`` not yet set), or
-        None.
-
-        ``turns`` is insertion-ordered and entries are added in message
-        order, so the last unclosed entry is the open turn — no walk over
-        the whole message list."""
-        for turn in reversed(list(self.turns.values())):
-            if not turn.closed:
-                return turn
-        return None
+        """The still-open turn's checkpoint (``after_tree`` not yet set), or
+        None."""
+        turn_id = self.open_turn_id
+        return self.turns[turn_id] if turn_id is not None else None
 
     @property
     def open_turn_id(self) -> str | None:
-        """The message id of the still-open turn, or None."""
+        """The message id of the still-open turn, or None.
+
+        ``turns`` is insertion-ordered and entries are added in message
+        order, so the last unfinished entry is the open turn — no walk over
+        the whole message list."""
         for message_id, turn in reversed(list(self.turns.items())):
-            if not turn.closed:
+            if turn.after_tree is None:
                 return message_id
         return None
 
@@ -534,7 +580,7 @@ class Conversation(BaseModel):
         start = next(
             (i for i in range(len(self.messages) - 1, -1, -1)
              if self.messages[i].role == "user"
-             and not self.messages[i].is_summary
+             and not is_summary(self.messages[i])
              and self.messages[i].id in self.turns),
             None,
         )
@@ -542,35 +588,34 @@ class Conversation(BaseModel):
             start = next(
                 (i for i in range(len(self.messages) - 1, -1, -1)
                  if self.messages[i].role == "user"
-                 and not self.messages[i].is_summary),
+                 and not is_summary(self.messages[i])),
                 0,
             )
         return self.messages[start:], start
 
     def close_crashed_turns(self) -> list[TurnCheckpoint]:
-        """Close every turn left open by a crash (a loaded session can never
+        """Finish every turn left open by a crash (a loaded session can never
         have a running turn).
 
-        Tracked turns (``before_tree`` set) with no after tree get the
-        before tree as a placeholder — "no edits attributed" — and are
-        returned so the caller can stamp the real workspace tree over it
-        and mark it seen. Untracked turns (``before_tree`` None) are just
-        closed: the host's tree-based repair never saw them, and a turn
-        left open forever makes ``open_turn`` and ``open_turn_before``
-        return stale results."""
+        A tracked turn (``before_tree`` set) with no after tree gets the
+        before tree as its after state — "no edits attributed" — and is
+        returned so the caller can stamp the real workspace tree over it.
+        Untracked turns finish with the "no tracking" sentinel, so they never
+        look open forever."""
         repaired: list[TurnCheckpoint] = []
         for turn in self.turns.values():
-            if turn.closed:
+            if turn.after_tree is not None:
                 continue
-            turn.closed = True
-            if turn.before_tree is not None and turn.after_tree is None:
+            if turn.before_tree is None:
+                turn.after_tree = ""
+            else:
                 turn.after_tree = turn.before_tree
                 repaired.append(turn)
         return repaired
 
     def begin_turn(
         self, user_message: UserMessage, before_tree: str | None,
-        epoch: int = 0,
+        baseline_tree: str = "",
     ) -> None:
         """Attach a fresh checkpoint to the turn-opening user message.
 
@@ -579,13 +624,17 @@ class Conversation(BaseModel):
         and a rollback plan never has to guess from "the last user
         message" (which could be steering)."""
         self.turns[user_message.id] = TurnCheckpoint(
-            before_tree=before_tree, after_tree=None, epoch=epoch,
+            before_tree=before_tree, after_tree=None,
+            baseline_tree=baseline_tree,
         )
 
     # -- rollback planning ------------------------------------------------
 
     def message_by_id(self, message_id: str) -> Message | None:
-        return next((m for m in self.messages if m.id == message_id), None)
+        if self._by_id is None:
+            self._by_id = {m.id: i for i, m in enumerate(self.messages)}
+        index = self._by_id.get(message_id)
+        return self.messages[index] if index is not None else None
 
     def last_user_message_at(self) -> str | None:
         """Latest user send_time (derived, never stored separately).
@@ -608,7 +657,7 @@ class Conversation(BaseModel):
         the last message), /undo //retry undo the compaction itself first by
         popping the summary; the turn that triggered it stays intact and no
         files are touched."""
-        if self.messages and self.messages[-1].is_summary:
+        if self.messages and is_summary(self.messages[-1]):
             return RollbackPlan(
                 user_text="", revert_turns=[],
                 drop_from=len(self.messages) - 1, compaction=True,
@@ -624,7 +673,7 @@ class Conversation(BaseModel):
             visible = self.visible_messages()
             turn_message = next(
                 (m for m in reversed(visible)
-                 if m.role == "user" and not m.is_summary
+                 if m.role == "user" and not is_summary(m)
                  and m is not visible[-1]),
                 None,
             )
@@ -643,7 +692,7 @@ class Conversation(BaseModel):
         summarized away are found too (truncating past the summary drops it).
         Returns None when the message is not a user turn in this conversation.
         """
-        if message.role != "user" or message.is_summary:
+        if message.role != "user" or is_summary(message):
             return None
         index = next(
             (i for i, m in enumerate(self.messages) if m is message), None,
@@ -679,16 +728,18 @@ class Conversation(BaseModel):
             if message_id in keep
         }
 
-    def turn_checkpoints(self, epoch: int | None = None) -> list[TurnCheckpoint]:
-        """The reversible turns since the baseline, oldest first. With an
-        ``epoch`` only turns opened in that workspace epoch are returned: a
-        turn spanning an accept/reject is deliberately not revertible."""
+    def turn_checkpoints(
+        self, baseline_tree: str | None = None,
+    ) -> list[TurnCheckpoint]:
+        """The reversible turns since the baseline, oldest first. With a
+        ``baseline_tree`` only turns opened against that baseline are
+        returned: an accept moves it, and a turn spanning one is
+        deliberately not revertible."""
         return [
-            turn for message in self.messages
-            if (turn := self.turns.get(message.id)) is not None
-            and turn.before_tree and turn.after_tree
+            turn for turn in self.turns.values()
+            if turn.before_tree and turn.after_tree
             and turn.before_tree != turn.after_tree
-            and (epoch is None or turn.epoch == epoch)
+            and (baseline_tree is None or turn.baseline_tree == baseline_tree)
         ]
 
 

@@ -269,19 +269,20 @@ and vocabulary, but rows are laid out for a thumb, not a terminal.
   label — half of each 3.4s cycle is a natural pause between sweeps rather
   than the band jumping straight back to the left edge.
 - **`edit_file` and `read_file` summaries.** `edit_file` shows `+A -D path`
-  (computed from salvaged partial JSON, so it grows while the arguments
-  stream) and `read_file` just its path — a read has no additions to count —
-  plus the window as a bare tuple: `[10, 20]`, `[10, …]` to the end of the
-  file, `[…, 20]` from the top. (The TUI spells out `[start_line=10,
-  end_line=20]`; on a phone that ran off the row for no gain — this is the one
-  place the web row is terser than the TUI's.) A row whose name and summary fit
-  on one phone line (all three file tools, most of the time) keeps its summary
-  beside the name. `render.js` tries the one-line row and lets the browser
-  decide — `scrollWidth` past `clientWidth` means the tail would be ellipsised,
-  so the summary takes its own full-width line and wraps instead. Measuring the
-  laid-out width, not counting characters: `read_file`'s `path [10, 20]` is a
-  handful of characters longer than `edit_file`'s `+3 -3 path` but still fits
-  beside the name on a phone. The expanded body of a streaming `write_file` shows its content
+  and `read_file` its path — a read has no additions to count — plus the
+  window spelled out (`[start_line=10, end_line=20]`). Both strings are the
+  host's: `ToolCall.detail`/`ToolCallArgumentsDone.detail` derive them, so the
+  web row, the TUI row and git agree on the counts instead of each counting
+  the edit. While the arguments are still streaming there is nothing to count
+  yet, so the row shows the path and the `+A -D` appears with the call. A row
+  whose name and summary fit on one phone line (all three file tools, most of
+  the time) keeps its summary beside the name. `render.js` tries the one-line
+  row and lets the browser decide — `scrollWidth` past `clientWidth` means the
+  tail would be ellipsised, so the summary takes its own full-width line and
+  wraps instead. Measuring the laid-out width, not counting characters: a
+  `read_file`'s `path [start_line=10, end_line=20]` is a handful of characters
+  longer than `edit_file`'s `+3 -3 path` but still fits beside the name on a
+  phone. The expanded body of a streaming `write_file` shows its content
   and a streaming `edit_file` a provisional `-old`/`+new` diff, instead of
   the raw JSON call; the real diff takes over when the result arrives.
 - **Chain-of-thought closes on tap.** The `Thought for …` pill was already a
@@ -1067,3 +1068,22 @@ The service-worker cache name moved to `xarness-ui-v63`.
   the header two rows taller.
 
 The service-worker cache name moved to `xarness-ui-v64`.
+
+## Data round: one source per derived value
+
+The web shell no longer derives anything the host already knows.
+
+- **A tool row's summary is the host's.** `toolDetail`/`editTotals` and their
+  diff counting are gone from `render.js`: `ToolCall.detail` and
+  `ToolCallArgumentsDone.detail` carry the same string the TUI's row and
+  git's `+A -D` show, so the two frontends cannot disagree on a count.
+- **`history_replaced` carries the newest page.** `/undo`, compaction and
+  `/retry` used to hand every client the rewritten transcript whole; the
+  frame now carries the same `page` `/messages` pages with, and a reader
+  who scrolls to the top loads the older turns with `loadEarlier`. A client
+  that renders in one shot (the TUI) asks for the full history itself.
+- **The listing never asks for stats.** The pending totals ride along on
+  every row (`ListSessions` caches them on the host), so `sessions({stats})`
+  and its query parameter are gone; a listing request still never runs git.
+
+The service-worker cache name moved to `xarness-ui-v67`.

@@ -72,9 +72,10 @@ import os
 import re
 import stat
 import tempfile
+from collections import OrderedDict
 from collections.abc import Iterable
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -124,9 +125,10 @@ class RepoStore(Protocol):
 
     def git_env(self) -> dict[str, str]: ...
 
-    async def snapshot(self) -> str:
-        """Snapshot the worktree now, without locking (the caller holds the
-        workspace lock) and without moving the head tree."""
+    async def observe(self, *, locked: bool = False) -> str:
+        """Snapshot the worktree now without moving the head tree. The
+        caller passes ``locked=True`` when it already holds the workspace
+        lock."""
 
 
 def git_env(root: Path, git_dir: Path, external: bool) -> dict[str, str]:
@@ -150,15 +152,14 @@ class TurnCheckpoint(BaseModel):
     """
 
     before_tree: str | None = None
+    # None while the turn is open; the finished state once its finally ran.
+    # A finished turn with no tracking (no git info, or the snapshot failed)
+    # carries "" — it is closed, and there is nothing to reverse.
     after_tree: str | None = None
-    # The workspace epoch the turn opened in. An accept/reject bumps the
-    # epoch, making the turn (and any checkpoint taken earlier) no longer
+    # The workspace baseline the turn opened against. An accept moves the
+    # baseline, making the turn (and any checkpoint taken earlier) no longer
     # revertible.
-    epoch: int = 0
-    # False until the turn's finally ran ``finish_turn``. Untracked turns
-    # (no git info, or the snapshot failed) close with no trees, so they
-    # never look open forever.
-    closed: bool = False
+    baseline_tree: str = ""
 
 
 # ----------------------------------------------------------------------
@@ -390,23 +391,32 @@ def probe_binary_path(target: Path) -> bool:
         return False
 
 
-def _classify_binary(
-    root: Path, candidates: Iterable[str], cache: dict[str, tuple[int, int]],
-) -> tuple[str, ...]:
-    """Probe ``candidates``, reusing ``cache`` (path -> size, mtime_ns) so
-    an unchanged path costs one lstat and no read. Fills ``cache`` in place."""
+def _scan_changed(
+    root: Path, candidates: Iterable[str], limit: int,
+    cache: dict[str, tuple[int, int]],
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """One lstat pass over the changed paths, returning the oversized and
+    the binary subsets.
+
+    ``cache`` (path -> size, mtime_ns) remembers binaries so an unchanged
+    one costs no read. Fills ``cache`` in place."""
+    grown: list[str] = []
     binary: list[str] = []
     candidates = tuple(candidates)
     for rel in candidates:
         try:
             info = os.lstat(root / rel)
-            key = (info.st_size, info.st_mtime_ns)
-            is_binary = stat.S_ISREG(info.st_mode) and (
-                cache.get(rel) == key or probe_binary_path(root / rel)
-            )
         except OSError:
-            is_binary = False
-        if is_binary:
+            cache.pop(rel, None)
+            continue
+        if not stat.S_ISREG(info.st_mode):
+            # A symlink is stored as text, and directories are never rows.
+            cache.pop(rel, None)
+            continue
+        key = (info.st_size, info.st_mtime_ns)
+        if info.st_size > limit:
+            grown.append(rel)
+        if cache.get(rel) == key or probe_binary_path(root / rel):
             cache[rel] = key
             binary.append(rel)
         else:
@@ -416,7 +426,7 @@ def _classify_binary(
     for rel in set(cache) - set(candidates):
         if not (root / rel).exists():
             del cache[rel]
-    return tuple(binary)
+    return tuple(grown), tuple(binary)
 
 
 _harness_ignore_file: Path | None = None
@@ -526,35 +536,6 @@ async def ignored_listing(
     return tuple(p.rstrip("/") for p in out.split("\0") if p)
 
 
-def oversized_paths(root: Path, limit: int = _MAX_TRACKED_SIZE) -> tuple[str, ...]:
-    """Repo-root-relative paths of files over ``limit`` bytes, walked once
-    when the workspace is opened. Best-effort; skips the harness-ignored
-    directories (cargo's build tree, node_modules, …) and symlinks."""
-    skip = {rule.rstrip("/") for rule in harness_ignores(root) if rule.endswith("/")}
-    skip.add(".git")
-    oversized: list[str] = []
-    stack = [root]
-    while stack:
-        try:
-            entries = list(os.scandir(stack.pop()))
-        except OSError:
-            continue
-        for entry in entries:
-            rel = Path(entry.path).relative_to(root).as_posix()
-            if entry.is_symlink():
-                continue
-            if entry.is_dir(follow_symlinks=False):
-                if rel not in skip and entry.name not in skip:
-                    stack.append(Path(entry.path))
-            elif entry.is_file(follow_symlinks=False):
-                try:
-                    if entry.stat(follow_symlinks=False).st_size > limit:
-                        oversized.append(rel)
-                except OSError:
-                    pass
-    return tuple(sorted(oversized))
-
-
 async def _changed_paths(root: Path, env: dict[str, str]) -> list[str]:
     """Changed/untracked, non-ignored paths (git's stat cache does it)."""
     rc, out, _ = await _run_git(
@@ -570,22 +551,6 @@ def _is_regular(path: Path) -> bool:
         return stat.S_ISREG(os.lstat(path).st_mode)
     except OSError:
         return False
-
-
-def _grown_paths(
-    root: Path, paths: Iterable[str], limit: int = _MAX_TRACKED_SIZE,
-) -> tuple[str, ...]:
-    """The ``paths`` that are regular files over ``limit`` bytes; keeping
-    them out of ``git add`` stops a huge artifact entering the snapshot."""
-    grown = []
-    for rel in paths:
-        try:
-            info = os.lstat(root / rel)
-        except OSError:
-            continue
-        if stat.S_ISREG(info.st_mode) and info.st_size > limit:
-            grown.append(rel)
-    return tuple(grown)
 
 
 async def _git_run(
@@ -766,7 +731,9 @@ async def snapshot_tree(
         # One stat-only scan serves both exclusions below (oversized and
         # binary): cost follows the number of *changed* files, not the tree.
         changed = await _changed_paths(root, env)
-        grown = _grown_paths(root, changed)
+        grown, binary = await asyncio.to_thread(
+            _scan_changed, root, changed, _MAX_TRACKED_SIZE, binary_cache,
+        )
         if grown and oversized_out is not None:
             oversized_out.extend(grown)
         # .xarness/ignore is resolved now, not pinned: an edit to it takes
@@ -775,9 +742,6 @@ async def snapshot_tree(
         # cannot be an index entry, and each one costs a single pathspec).
         ignored = set(await xarness_ignored_paths(root, env_base))
         files = {p for p in ignored if _is_regular(root / p)}
-        binary = await asyncio.to_thread(
-            _classify_binary, root, changed, binary_cache,
-        )
         seeded, null_sha = await _freeze(
             root, env, (*exclude, *grown, *files, *binary), indexed,
         )
@@ -1018,50 +982,82 @@ async def _diff_trees(repo: RepoStore, *extra: str, current: str | None = None) 
     """Diff the workspace's current state (tracked, uncommitted, and
     untracked-not-ignored files) against the session's baseline tree."""
     if current is None:
-        current = await repo.snapshot()
+        current = await repo.observe()
     return await _diff_tree_pair(repo, repo.baseline_tree, current, *extra)
 
 
 # Snapshot trees and recorded blobs are immutable, so their diffs never
 # change once the objects exist: /diff reads the same few tree pairs on every
 # poll and a recorded provenance pair never moves at all. Remember those
-# results for the life of the process, keyed (kind, …) so they share one
-# bounded dict (oldest entry evicted); the values are immutable, so no caller
-# can corrupt them.
+# results for the life of the process. Two LRUs keep tree-wide diffs and
+# per-blob stats from evicting each other; the values are immutable, so no
+# caller can corrupt them.
 _MEMO_LIMIT = 512
-_memo: dict[tuple, Any] = {}
+_tree_memo: OrderedDict[tuple, Any] = OrderedDict()
+_blob_memo: OrderedDict[tuple, Any] = OrderedDict()
 
 
-def _memo_put(key: tuple, value: Any) -> Any:
-    """Remember one entry (evicting the oldest when full) and return it."""
-    if len(_memo) >= _MEMO_LIMIT:
-        _memo.pop(next(iter(_memo)))
-    _memo[key] = value
+def _memo_get(memo: OrderedDict[tuple, Any], key: tuple) -> Any:
+    """One cached value, refreshing its LRU position (None when absent)."""
+    value = memo.get(key)
+    if value is not None:
+        memo.move_to_end(key)
     return value
 
 
-async def _diff_between(repo: RepoStore, base_tree: str, other_tree: str) -> tuple[str, str]:
-    """Cached ``(--numstat, --name-status)`` NUL-separated output between two
-    snapshot trees. ``--name-status`` is where ``is_new`` comes from (the
-    ``A`` rows), so no second ``ls-tree`` pass per tree is needed."""
+def _memo_put(memo: OrderedDict[tuple, Any], key: tuple, value: Any) -> Any:
+    """Remember one entry (evicting the least recently used) and return it."""
+    memo[key] = value
+    memo.move_to_end(key)
+    while len(memo) > _MEMO_LIMIT:
+        memo.popitem(last=False)
+    return value
+
+
+def _parse_diff_z(out: str) -> tuple[list[DiffFile], frozenset[str]]:
+    """Parse one ``git diff --numstat --raw -z`` output.
+
+    Git writes the raw records first, then the numstat ones. Each raw record
+    is a ``:mode mode sha sha STATUS`` header followed by its path (two paths
+    for a rename/copy); the status letter is all we need here (``A`` marks a
+    file created against the base tree)."""
+    fields = out.split("\0")
+    created: set[str] = set()
+    index = 0
+    while index < len(fields) and fields[index].startswith(":"):
+        status = fields[index].rsplit(" ", 1)[-1]
+        index += 1
+        index += 2 if status[:1] in ("R", "C") else 1
+        path = fields[index - 1]
+        if status[:1] == "A":
+            created.add(path)
+    return _parse_numstat_z("\0".join(fields[index:])), frozenset(created)
+
+
+async def _diff_stat_between(
+    repo: RepoStore, base_tree: str, other_tree: str,
+) -> tuple[tuple[DiffFile, ...], frozenset[str]]:
+    """Cached ``(rows, new paths)`` between two snapshot trees, from ONE
+    ``git diff`` (``--numstat`` and ``--raw`` together)."""
     key = ("numstat", base_tree, other_tree)
-    cached = _memo.get(key)
+    cached = _memo_get(_tree_memo, key)
     if cached is None:
-        numstat = await _diff_tree_pair(repo, base_tree, other_tree, "--numstat", "-z")
-        status = await _diff_tree_pair(repo, base_tree, other_tree, "--name-status", "-z")
-        cached = _memo_put(key, (numstat, status))
+        out = await _diff_tree_pair(
+            repo, base_tree, other_tree, "--numstat", "--raw", "-z",
+        )
+        cached = _memo_put(_tree_memo, key, _parse_diff_z(out))
     return cached
 
 
-async def tree_diff_stat(repo: RepoStore, base_tree: str, other_tree: str) -> DiffStat:
+async def tree_diff_stat(
+    repo: RepoStore, base_tree: str, other_tree: str,
+) -> list[DiffFile]:
     """Per-file +/- counts between two snapshot trees, with ``is_new`` set
     relative to ``base_tree``."""
-    numstat, status = await _diff_between(repo, base_tree, other_tree)
-    files = _parse_numstat_z(numstat)
-    created = {path for change, path in _parse_status_z(status) if change.startswith("A")}
-    for f in files:
-        f.is_new = f.path in created
-    return _diff_info(files)
+    files, created = await _diff_stat_between(repo, base_tree, other_tree)
+    return [
+        replace(file, is_new=file.path in created) for file in files
+    ]
 
 
 async def git_diff(
@@ -1140,14 +1136,15 @@ async def _blob_pair(
     """The pair to diff, with an absent side mapped to the empty blob."""
     if base and other:
         return base, other
-    empty = _memo.get(("empty", repo.root))
+    empty = _memo_get(_tree_memo, ("empty", repo.root))
     if empty is None:
-        empty = _memo_put(("empty", repo.root), await write_blob(repo, b""))
+        empty = _memo_put(
+            _tree_memo, ("empty", repo.root), await write_blob(repo, b""))
     return base or empty, other or empty
 
 
 async def blob_diff_stat(
-    repo: RepoStore, base: str | None, other: str | None,
+    repo: RepoStore, path: str, base: str | None, other: str | None,
 ) -> tuple[int, int]:
     """``(additions, deletions)`` of one path between two blobs, where
     ``None`` means the path was absent.
@@ -1155,21 +1152,22 @@ async def blob_diff_stat(
     This is the per-author delta /diff reports: a patch between the content
     just before an agent's first write and just after its last one, so an
     earlier agent's hunks in the same file are not credited to it."""
-    key = ("blobstat", *await _blob_pair(repo, base, other))
-    if key[1] == key[2]:
+    first, second = await _blob_pair(repo, base, other)
+    key = ("blobstat", path, first, second)
+    if first == second:
         return 0, 0
-    cached = _memo.get(key)
+    cached = _memo_get(_blob_memo, key)
     if cached is not None:
         return cached
     rc, out, err = await _run_git(
-        ["diff", "--numstat", "-z", key[1], key[2]],
+        ["diff", "--numstat", "-z", first, second],
         cwd=repo.root, env=repo.git_env(),
     )
     if rc != 0:
         raise GitWorktreeError(f"git diff failed: {err.strip()}")
     files = _parse_numstat_z(out)
     stat = (files[0].additions, files[0].deletions) if files else (0, 0)
-    return _memo_put(key, stat)
+    return _memo_put(_blob_memo, key, stat)
 
 
 async def blob_diff_text(
@@ -1241,22 +1239,6 @@ class DiffFile:
     additions: int
     deletions: int
     is_new: bool = False
-
-
-@dataclass(slots=True)
-class DiffStat:
-    files: list[DiffFile] = field(default_factory=list)
-    additions: int = 0
-    deletions: int = 0
-
-
-def _diff_info(files: list[DiffFile]) -> DiffStat:
-    """A DiffStat with the totals computed from ``files``."""
-    return DiffStat(
-        files=files,
-        additions=sum(f.additions for f in files),
-        deletions=sum(f.deletions for f in files),
-    )
 
 
 # ----------------------------------------------------------------------

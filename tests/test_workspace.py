@@ -174,9 +174,9 @@ class WorkspaceTest(unittest.IsolatedAsyncioTestCase):
             ("A", "agent"), ("B", "agent"),
         ]
 
-        # Either way the workspace totals are the file's pending change.
+        # The rows are the whole story: there are no per-workspace totals
+        # left to disagree with them.
         info = await state.diff("A", scope="mine")
-        assert (info.additions, info.deletions) == (2, 1)
         assert info.files[0].authors == ("A", "B")
 
     async def test_all_scope_reports_the_files_whole_pending_change(self) -> None:
@@ -356,7 +356,7 @@ class WorkspaceTest(unittest.IsolatedAsyncioTestCase):
         assert groups["build/"].kind == "auto"
         assert groups["build/"].files == 20
         assert groups["node_modules/"].kind == "drift"
-        assert summary.ignored_files == 21
+        assert sum(g.files for g in summary.groups) == 21
         assert summary.files == []
 
         # A second build creates no new group and no extra event.
@@ -383,7 +383,7 @@ class WorkspaceTest(unittest.IsolatedAsyncioTestCase):
 
         one = await state.diff("A", path="a.txt")
         assert [row.path for row in one.files] == ["a.txt"]
-        assert (one.groups, one.ignored_files) == ([], 0)
+        assert one.groups == []
         # A group prefix has neither a stat row nor a group of its own; its
         # diff is file_diff's "added" patch.
         assert (await state.diff("A", path="build/")).files == []
@@ -511,7 +511,8 @@ class WorkspaceTest(unittest.IsolatedAsyncioTestCase):
             paths=tuple(edits), auto=(),
         )
         return TurnCheckpoint(
-            before_tree=before, after_tree=after, epoch=state.epoch,
+            before_tree=before, after_tree=after,
+            baseline_tree=state.baseline_tree,
         )
 
     async def test_accept_absorbs_drift(self) -> None:
@@ -535,7 +536,7 @@ class WorkspaceTest(unittest.IsolatedAsyncioTestCase):
         assert await gitwork.tree_entry(state, state.baseline_tree, "agent.txt")
         assert await gitwork.tree_entry(state, state.baseline_tree, "drift.txt")
         assert state.events == []
-        assert state.epoch == 1
+        assert state.head_tree == state.baseline_tree
 
     async def test_accept_records_a_deletion(self) -> None:
         repo = self.make_repo()
@@ -717,7 +718,7 @@ class WorkspaceTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_two_concurrent_accepts_serialize(self) -> None:
         """There is no no-op short-circuit: the second /accept runs after the
-        first (a second epoch bump), and neither ever splices twice."""
+        first, and neither ever splices twice."""
         repo = self.make_repo()
         state = await open_state(repo)
         (repo / "a.txt").write_text("a\n")
@@ -727,7 +728,7 @@ class WorkspaceTest(unittest.IsolatedAsyncioTestCase):
         )
         first, second = await asyncio.gather(state.accept(), state.accept())
         assert first == second == state.baseline_tree
-        assert state.epoch == 2
+        assert state.head_tree == state.baseline_tree
         assert state.events == []
         assert await self.kinds(state, "A") == {}
         assert (repo / "a.txt").read_text() == "a\n"
@@ -786,6 +787,31 @@ class WorkspaceTest(unittest.IsolatedAsyncioTestCase):
             rows = (await reopened.diff("A")).files
         assert [(row.path, row.kind) for row in rows] == [("app.py", "mine")]
 
+    async def test_excludes_persist_as_rows_and_drop_stale_ones(self) -> None:
+        """The auto/oversized/binary sets live in ``workspace_excludes`` and
+        are synced on save: a reopened workspace has them, and a path that
+        left the set has its row deleted (not rewritten wholesale)."""
+        repo = self.make_repo()
+        db_dir = self.base / "db"
+        with mock.patch.object(session_store, "SESSIONS_DIR", db_dir):
+            state = await open_workspace(repo)
+            assert state is not None
+            state.auto = ("dist",)
+            state.oversized = ("big.bin",)
+            state.binary = {"img.png": (3, 4)}
+            state.save()
+            reopened = await open_workspace(repo)
+            assert reopened is not None
+            assert (reopened.auto, reopened.oversized, reopened.binary) == (
+                ("dist",), ("big.bin",), {"img.png": (3, 4)})
+            reopened.oversized = ()
+            reopened.save()
+            with session_store.connection() as db:
+                rows = db.execute(
+                    "SELECT path, kind FROM workspace_excludes "
+                    "ORDER BY kind, path").fetchall()
+        assert rows == [("dist", "auto"), ("img.png", "binary")]
+
     async def test_enable_persistence_flushes_state_and_events(self) -> None:
         """A saved session joining a --no-session workspace flushes the
         in-memory state and its events in one transaction."""
@@ -805,7 +831,7 @@ class WorkspaceTest(unittest.IsolatedAsyncioTestCase):
             reopened = await open_workspace(repo)  # persist=True
         assert reopened is not None
         assert reopened.baseline_tree == state.baseline_tree
-        assert reopened.epoch == state.epoch
+        assert reopened.head_tree == state.head_tree
         assert [(e.session, e.tool, e.paths) for e in reopened.events] == [
             ("A", "edit_file", ("a.txt",)),
         ]

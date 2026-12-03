@@ -471,9 +471,9 @@ any path conflicts nothing is touched at all and the conflict list is
 reported instead. It is therefore all-or-nothing per undo, and it never
 touches another agent's paths.
 
-A turn's checkpoint is stamped with the workspace epoch, so a turn that
-spans an `/accept` or `/reject` is not revertible any more (the pre-accept
-part is already in the new baseline; use `/reject` for the rest).
+A turn's checkpoint remembers the workspace baseline it opened against, so a
+turn that spans an `/accept` is not revertible any more (the pre-accept part
+is already in the new baseline; use `/reject` for the rest).
 
 **Only file edits are reversed.** Non-file side effects of `run_bash` —
 package installs, background jobs, network calls, anything outside the
@@ -532,8 +532,9 @@ per workspace, so a resumed session measures against the same baseline as
 the one it left (and as any other agent in that repo). Whatever changed
 while it was closed — your edits, another agent's — simply shows up in
 `/diff` as `drift` or `agent`; nothing is reverted or accepted
-implicitly. A session saved by an older schema is refused with a "start a
-new session" error rather than half-migrated. `/delete` removes the saved
+implicitly. A session saved by an older schema is migrated forward when it
+is loaded; one saved by a newer build than the host is refused with a
+"start a new session" error rather than half-read. `/delete` removes the saved
 session (its rows and image blobs) and starts a fresh chat, and never
 touches your workspace files.
 

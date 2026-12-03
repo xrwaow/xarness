@@ -213,15 +213,14 @@ def sessions_router(host: Host) -> APIRouter:
     )
     async def list_sessions(
         active: bool | None = None, workspace: str | None = None,
-        stats: bool = False,
         window: Range = None,
     ) -> list[SessionSummary]:
-        """``stats`` is accepted for compatibility and ignored: the pending
-        diff totals are cached on the host and ride along on every row (this
-        route never runs git). ``range`` slices the recency-sorted list
-        (newest first), so a large history can be read a page at a time."""
+        """The pending diff totals are cached on the host and ride along on
+        every row (this route never runs git). ``range`` slices the
+        recency-sorted list (newest first), so a large history can be read a
+        page at a time."""
         return await host.list_sessions(
-            active=active, workspace=workspace, stats=stats, window=window,
+            active=active, workspace=workspace, window=window,
         )
 
     @router.post(

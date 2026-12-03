@@ -26,18 +26,18 @@ from xarness.tui import transcript as tr
 
 
 def _snap(messages):
-    return Snapshot(status=Status(state="idle"), messages=messages)
+    return Snapshot(status=Status(state="idle"), page={"messages": messages})
 
 
 def _user(text, mid="u"):
     return user_message(text, id=mid)
 
 
-def _stamped(start: str, end: str, **stats) -> Timing:
+def _stamped(end: str, **stats) -> Timing:
     """The timing a finished turn's last answer carries: the host's numbers."""
     figures = {"total": 5.0, "busy": 4.0, "idle": 1.0}
     figures.update(stats)
-    return Timing(start=start, end=end, stats=TurnStats(**figures))
+    return Timing(end=end, stats=TurnStats(**figures))
 
 
 class TranscriptTest(unittest.TestCase):
@@ -46,10 +46,7 @@ class TranscriptTest(unittest.TestCase):
                        timing=Timing(send="2025-01-01T00:00:00+00:00"))
         call = ToolCall(call_id="c1", name="read_file", arguments_json="{}")
         assistant = AssistantMessage(content="", tool_calls=[call],
-            timing=_stamped(
-                "2025-01-01T00:00:00+00:00",
-                "2025-01-01T00:00:01+00:00",
-            ),
+            timing=_stamped("2025-01-01T00:00:01+00:00"),
         )
         result = ToolMessage(tool_call_id="c1", content="body", status="error")
         t = tr.Transcript()
@@ -72,7 +69,7 @@ class TranscriptTest(unittest.TestCase):
         new_answer = AssistantMessage(content="after", id="a2")
         snap = Snapshot(
             status=Status(state="idle"),
-            messages=[old_user, old_answer, summary, new_answer],
+            page={"messages": [old_user, old_answer, summary, new_answer]},
         )
         items = tr.Transcript().load(snap)
         self.assertEqual(
@@ -89,7 +86,7 @@ class TranscriptTest(unittest.TestCase):
         result = ToolMessage(tool_call_id="c1", content="body", id="t1")
         snap = Snapshot(
             status=Status(state="idle"),
-            messages=[_user("hi"), assistant, result],
+            page={"messages": [_user("hi"), assistant, result]},
         )
         items = tr.Transcript().load(snap)
         tool = next(item for item in items if isinstance(item, tr.ToolItem))
@@ -252,12 +249,12 @@ class TranscriptTest(unittest.TestCase):
         # A reload reads the local-only usage stamped on the tool message.
         loaded = tr.Transcript().load(Snapshot(
             status=Status(state="idle"),
-            messages=[
+            page={"messages": [
                 AssistantMessage(tool_calls=[
                     ToolCall(call_id="c", name="subagent", arguments_json="{}")]),
                 ToolMessage(tool_call_id="c", content="done",
                             usage=Usage(input_tokens=8, output_tokens=4)),
-            ],
+            ]},
         ))
         reloaded = next(i for i in loaded if isinstance(i, tr.ToolItem)).usage
         self.assertEqual((reloaded.input_tokens, reloaded.output_tokens), (8, 4))

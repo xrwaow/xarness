@@ -47,7 +47,7 @@ from .config import (
 from .gitwork import GitWorktreeError
 from .protocol import ServerInfo, ServerStats, SessionSummary
 from .sandbox import SandboxConfig, SandboxRuntime, SandboxUnavailable, ref_infos
-from .errors import RefError, SessionError
+from .errors import SessionError
 from .session import Session, SessionParts
 from .tools import report_tool_usage
 from .workspace import (
@@ -56,6 +56,7 @@ from .workspace import (
     has_workspace_state,
     load_workspace_refs,
     open_workspace,
+    rebaseline,
 )
 from .util import parse_range, same_path, utcnow_iso as _utcnow
 
@@ -142,6 +143,10 @@ class Host:
     ) -> None:
         self.persistent = persistent
         self.config_path = config_path
+        # Reads open the database read-only (they neither create nor migrate
+        # it), so bring an existing one up to date before the first listing
+        # queries the new columns.
+        session_store.migrate()
         # A directly spawned host or --server must not fail on first run.
         try:
             ensure_config(config_path)
@@ -352,8 +357,7 @@ class Host:
             mcp=sectioned.mcp.model_copy(deep=True),
             workspace_refs=workspace_refs,
             notify_workspace=(
-                (lambda reason=None: self.notify_workspace(
-                    workspace_state, reason=reason))
+                (lambda: self.notify_workspace(workspace_state))
                 if workspace_state is not None else None
             ),
             notify_state=self._session_state_changed,
@@ -464,7 +468,7 @@ class Host:
             workspace_refs=list(parent.workspace_refs),
             mcp_manager=parent.mcp,
             notify_workspace=(
-                (lambda reason=None: self.notify_workspace(state, reason=reason))
+                (lambda: self.notify_workspace(state))
                 if state is not None else None
             ),
             notify_state=self._session_state_changed,
@@ -581,36 +585,25 @@ class Host:
         # becomes the saved meta row (state ``saved``, ``hosted`` false).
         self._broadcast_released(session.name)
 
-    def notify_workspace(
-        self, workspace: WorkspaceState, *, reason: str | None = None,
-    ) -> None:
-        """Nudge every agent in a workspace to refresh its diff.
+    def notify_workspace(self, workspace: WorkspaceState) -> None:
+        """Nudge a workspace's one debounced refresh (session list + /diff).
 
         The workspace (and its event log) is shared, so a change recorded
-        by one agent is visible to all of them; ``reason`` also announces
-        an accept/reject rebaseline."""
-        for session in self.sessions.values():
-            if session.workspace_state is not workspace:
-                continue
-            if reason is not None:
-                session._emit(protocol.CheckpointsChanged(reason=reason))
-            session._schedule_diff_changed()
-        # The +/- totals are derived from the workspace event log, so one
-        # snapshot+diff answers for every session here. The listing itself
-        # always reads the cached result (see list_sessions).
+        by one agent is visible to all of them. One refresh per burst does
+        the snapshot, the pending-diff rows for the listing and the
+        per-viewer DiffChanged frames for every attached session."""
         self._schedule_stats(workspace)
 
     async def list_sessions(
         self, *, active: bool | None = None, workspace: str | None = None,
-        stats: bool = False, window: str | None = None,
+        window: str | None = None,
     ) -> list[SessionSummary]:
         """One listing of hosted and saved sessions. Never runs git.
 
-        ``stats`` is accepted for wire compatibility and ignored: the totals
-        ride along on every summary, since they are cached on the session and
-        including them is free. They are maintained by the host on workspace
-        events — see :meth:`_refresh_stats` — never here: a listing request
-        must not block on a worktree snapshot.
+        The totals ride along on every summary: they are cached on the
+        session by the host's workspace refresh (see :meth:`_refresh_stats`),
+        never computed here: a listing request must not block on a worktree
+        snapshot.
 
         Saved (not hosted) sessions get no totals: their workspace is
         usually not open, and guessing what is pending there would cost a
@@ -734,12 +727,18 @@ class Host:
     # cached pending-diff totals
 
     def _schedule_stats(self, state: WorkspaceState | None) -> None:
-        """Coalesce one workspace diff refresh for the listing.
+        """Coalesce one workspace refresh: snapshot, listing totals and the
+        pending-diff frame for every attached session.
 
-        Only worth doing when someone is watching the list (the totals are
-        cosmetic and only live sessions have them). The debounce collapses
-        a burst of tool writes into one snapshot."""
-        if state is None or not self._watchers:
+        Worth doing when someone watches the session list or an agent in
+        this repo has a client attached. The debounce collapses a burst of
+        tool writes into one snapshot served to all of them."""
+        if state is None:
+            return
+        if not self._watchers and not any(
+            session.workspace_state is state and session.clients_attached
+            for session in self.sessions.values()
+        ):
             return
         key = id(state)
         self._stats_dirty.add(key)
@@ -787,14 +786,13 @@ class Host:
             await self._refresh_stats(state)
 
     async def _refresh_stats(self, state: WorkspaceState) -> None:
-        """One snapshot+diff for a workspace, fanned out to its sessions.
+        """One snapshot and diff per workspace burst, fanned out to it.
 
-        One diff answers for every agent in the repo: ``scope="mine"``
-        produces a row per author, so a session's total is the sum of the
-        rows authored by itself or a hosted descendant (the same subtree
-        semantics the old per-session listing computed, without the N
-        git runs). Best-effort: a failing snapshot leaves the last cached
-        values in place."""
+        The same snapshot answers the listing (``scope="mine"`` produces a
+        row per author) and every attached client's ``DiffChanged`` (built
+        for its viewer from the same tree), so a mutating call costs one
+        ``observe()`` and one tree diff, not one per session. Best-effort: a
+        failing snapshot leaves the last cached values in place."""
         sessions = [
             session for session in self.sessions.values()
             if session.workspace_state is state
@@ -803,7 +801,8 @@ class Host:
             return
         children = self._children_by_parent()
         try:
-            info = await self._pending_diff(state)
+            current = await state.observe()
+            info = await state.diff(None, current=current, scope="mine")
         except Exception as exc:  # a git failure must not break the list
             LOG.warning("session stats refresh failed for %s: %s", state.root, exc)
             return
@@ -813,13 +812,28 @@ class Host:
             additions, deletions = self._subtree_totals(
                 info, self._subtree(session.name, children),
             )
-            if (additions, deletions) == (
+            if (additions, deletions) != (
                 session.pending_additions, session.pending_deletions,
             ):
+                session.pending_additions = additions
+                session.pending_deletions = deletions
+                self._broadcast_session(session)
+            if not session.clients_attached:
                 continue
-            session.pending_additions = additions
-            session.pending_deletions = deletions
-            self._broadcast_session(session)
+            # Per-session labels (mine vs agent) and the saved scope come
+            # from the same snapshot tree; the tree diff is memoized.
+            try:
+                summary = await state.diff(
+                    session.name, current=current,
+                    scope=session.view.diff_scope,
+                )
+            except Exception as exc:
+                LOG.warning(
+                    "diff broadcast failed for %s: %s", session.name, exc,
+                )
+                continue
+            summary.tracking = True
+            session._emit(protocol.DiffChanged(summary=summary))
 
     async def _saved_workspace_diff(
         self, workspace: str | None,
@@ -918,8 +932,6 @@ class Host:
         ws = Path(update.workspace).expanduser().resolve()
         try:
             specs, _host = change_workspace_ref(ws, update.path, update.add)
-        except RefError as exc:
-            raise SessionError(str(exc)) from exc
         except OSError as exc:
             raise SessionError(f"could not save references: {exc}") from exc
         for session in self.sessions.values():
@@ -980,46 +992,13 @@ class Host:
                     f"{verb}: no change tracking for this workspace (it "
                     "isn't a git repo, or tracking setup failed)"
                 )
-            summary = await state.diff_info(None)
-            unrestorable: tuple[str, ...] = ()
-            if accept:
-                await state.accept()
-            else:
-                unrestorable = await state.reject()
+            result = await rebaseline(state, accept=accept)
         except (GitWorktreeError, OSError) as exc:
             raise SessionError(f"{verb} failed: {exc}") from exc
-        self.notify_workspace(state, reason="accept" if accept else "reject")
-        if accept:
-            if not summary.files:
-                notice = (
-                    "accepted: no pending changes — baseline reset; /diff "
-                    "now measures from here"
-                )
-            else:
-                notice = (
-                    f"accepted: {len(summary.files)} file(s) "
-                    f"+{summary.additions} -{summary.deletions} locked in; "
-                    "/diff is reset"
-                )
-            return protocol.WorkspaceRebaselineResult(notice=notice)
-        if not summary.files and not summary.groups:
-            notice, level = "rejected: nothing to discard", "info"
-        else:
-            drift = sum(1 for row in summary.files if row.kind == "drift")
-            detail = f" (including {drift} drift file(s))" if drift else ""
-            notice = (
-                f"rejected: {len(summary.files)} file(s) "
-                f"+{summary.additions} -{summary.deletions} since the last "
-                f"accept were reverted{detail}"
-            )
-            level = "info"
-        if unrestorable:
-            notice += (
-                f"; {len(unrestorable)} ignored file(s) edited by agents "
-                "were not restored: " + ", ".join(unrestorable[:5])
-            )
-            level = "warn"
-        return protocol.WorkspaceRebaselineResult(notice=notice, level=level)
+        self.notify_workspace(state)
+        return protocol.WorkspaceRebaselineResult(
+            notice=result.notice, level=result.level,
+        )
 
     def server_info(self) -> ServerInfo:
         return ServerInfo(
@@ -1064,6 +1043,7 @@ class Host:
                 supports_vision=p.supports_vision,
                 auto_compact=p.auto_compact,
                 auto_compact_threshold=p.auto_compact_threshold,
+                keep_reasoning=p.keep_reasoning,
             )
             for name, p in sectioned.models.items()
         ]

@@ -323,7 +323,23 @@ def _run_chat(args: argparse.Namespace) -> None:
     # not this shell's, so a relative path would land somewhere else there.
     workspace = (args.workspace or Path.cwd()).expanduser().resolve()
 
+    from .protocol import CreateSessionRequest
     from .tui.app import AgentApp
+
+    # The draft's one-shot choices: updated in place by /model while the
+    # chat has no session, then passed to create_session verbatim.
+    draft_request = CreateSessionRequest(
+        workspace=str(workspace),
+        model=args.model,
+        sandbox=args.sandbox,
+        preset=args.preset,
+        use_sandbox=args.use_sandbox,
+        network=args.network,
+        gpu=args.gpu,
+        enable_tracking=args.enable_tracking,
+        no_init_repo=args.no_init_repo,
+        no_session=args.no_session,
+    )
 
     # client=None: the app connects on mount, inside Textual's event loop —
     # a client created under its own asyncio.run() would carry a closed loop.
@@ -332,15 +348,7 @@ def _run_chat(args: argparse.Namespace) -> None:
         workspace=workspace,
         session_name=args.session,
         config_path=DEFAULT_CONFIG_PATH,
-        model=args.model,
-        sandbox=args.sandbox,
-        use_sandbox=args.use_sandbox,
-        preset=args.preset,
-        network=args.network,
-        gpu=args.gpu,
-        enable_tracking=args.enable_tracking,
-        no_init_repo=args.no_init_repo,
-        no_session=args.no_session,
+        draft_request=draft_request,
         startup_notices=startup_notices,
     )
 

@@ -31,7 +31,7 @@ from ..protocol import (
     ToolInfo,
     ToolsInfo,
 )
-from .tool_view import _shorten, mcp_parts
+from ..tool_text import mcp_parts, shorten as _shorten
 
 # status -> (dot, palette color, word). Unknown states fall back to muted.
 SERVER_LOOK = {

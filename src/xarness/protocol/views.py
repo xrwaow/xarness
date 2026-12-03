@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, computed_field
+from pydantic import BaseModel, Field, computed_field, model_validator
 
 from ..conversation import (
     AskQuestion,
@@ -20,7 +20,14 @@ from ..conversation import (
 )
 from ..images import ImageRef
 
-State = Literal["idle", "running", "compacting"]
+# One vocabulary for a session's state. ``ask`` and ``waiting`` are real
+# states (blocked on the ask tool / on a tool call), and ``saved`` is the
+# listing's not-loaded state; keeping them in one literal stops the clients
+# from shadowing the server's answer with their own enum.
+SessionState = Literal[
+    "idle", "running", "compacting", "ask", "waiting", "saved",
+]
+State = SessionState
 Mode = Literal["plan", "write"]
 
 
@@ -137,6 +144,10 @@ class Status(BaseModel):
     # so the window a turn can actually fill is smaller than the model's.
     auto_compact: bool = False
     auto_compact_threshold: float = 0.9
+    # Whether reasoning is sent back on later rounds. It decides whether a
+    # turn's reasoning tokens count toward the context the footer reports,
+    # exactly as compaction.context_tokens measures it.
+    keep_reasoning: bool = True
     supports_vision: bool = False
     sandbox_name: str | None = None
     use_sandbox: bool = True
@@ -146,8 +157,6 @@ class Status(BaseModel):
     filter_list: list[str] = Field(default_factory=list)
     # External reference paths currently bound into the sandbox.
     refs: list[RefInfo] = Field(default_factory=list)
-    # Tool names exposed to the model (for the /tools command).
-    tools: list[str] = Field(default_factory=list)
     # This session's saved view choices (see ViewState).
     view: ViewState = Field(default_factory=ViewState)
 
@@ -157,6 +166,12 @@ class Status(BaseModel):
         return _context_limit(
             self.max_context, self.auto_compact, self.auto_compact_threshold,
         )
+
+    @computed_field
+    @property
+    def model_label(self) -> str:
+        """The name a client shows for the model; see :func:`model_label`."""
+        return model_label(self.model_id, self.cot_strength)
 
 
 class QuitVerdict(BaseModel):
@@ -237,42 +252,37 @@ class PartialRound(BaseModel):
         return bool(self.reasoning or self.content or self.tool_calls)
 
 
-class Snapshot(BaseModel):
-    """The state a client receives when it attaches (SSE first event).
-
-    ``messages`` is usually a *window* onto the end of the history, sized by
-    the fields below; :class:`MessagePage` fetches the rest. Untrimmed it is
-    the whole append-only history (compacted-away prefix included), which is
-    what the TUI expects."""
-
-    # A slice of the history (the whole list when untrimmed); every summary
-    # renders as a handoff divider.
-    messages: list[Message] = Field(default_factory=list)
-    status: Status = Field(default_factory=Status)
-    # Live round state; None when no round is streaming.
-    partial_round: PartialRound | None = None
-    # Index of ``messages[0]`` in the whole history, its length, and whether
-    # older messages exist to page in.
-    message_offset: int = 0
-    message_total: int = 0
-    has_more: bool = False
-    # The bodies were stripped (see ``slim_message``): tool output, tool
-    # arguments and all but the head of the reasoning. A client that opens a
-    # row hydrates it from GET …/messages/{index}.
-    slim: bool = False
-
-
 class MessagePage(BaseModel):
-    """One page of older history (GET /sessions/{name}/messages): whole turns
+    """One page of history (GET /sessions/{name}/messages): whole turns
     (see ``session.history_page``), so a round keeps its results. ``slim``
-    stripped the bodies; :class:`MessageBody` fills them per round."""
+    stripped the bodies; :class:`MessageBody` fills them per round.
+
+    The attach snapshot reuses this shape for its initial window, so paging
+    has one vocabulary end to end."""
 
     messages: list[Message] = Field(default_factory=list)
-    # Index of ``messages[0]``; pass it back as ``before`` for the next page.
+    # Index of ``messages[0]`` in the whole history; pass it back as
+    # ``before`` for the next page.
     start: int = 0
     total: int = 0
     has_more: bool = False
     slim: bool = False
+
+
+class Snapshot(BaseModel):
+    """The state a client receives when it attaches (SSE first event).
+
+    ``page`` holds the history window in the same shape
+    :class:`MessagePage` uses for paging; untrimmed it is the whole
+    append-only history (compacted-away prefix included), which is what the
+    TUI expects."""
+
+    status: Status = Field(default_factory=Status)
+    # Live round state; None when no round is streaming.
+    partial_round: PartialRound | None = None
+    # The history window: messages, where it starts, the history's length
+    # and whether older messages exist to page in.
+    page: MessagePage = Field(default_factory=MessagePage)
 
 
 class MessageBody(BaseModel):
@@ -339,9 +349,7 @@ class SessionSummary(BaseModel):
     # "ask", "waiting" and "saved" are host-level states, not conversation
     # states: "ask" means the turn is blocked on the ask tool (the user owes
     # it an answer), "waiting" that it is blocked on a tool call.
-    state: Literal[
-        "idle", "running", "compacting", "ask", "waiting", "saved",
-    ] = "saved"
+    state: SessionState = "saved"
     # True while the host holds the Session in memory. A hosted session that
     # is not running reads ``idle``; only a saved-on-disk one reads ``saved``.
     # Clients use this to tell "warm but idle" from "not loaded".
@@ -397,6 +405,7 @@ class ModelInfo(BaseModel):
     supports_vision: bool
     auto_compact: bool
     auto_compact_threshold: float = 0.9
+    keep_reasoning: bool = True
 
     @computed_field
     @property
@@ -444,11 +453,13 @@ class McpServerInfo(BaseModel):
     error: str | None = None
     tools: list[ToolInfo] = Field(default_factory=list)
 
+    @computed_field
     @property
     def target(self) -> str:
         """What the server is: its URL, or its command line."""
         return self.url or " ".join([self.command, *self.args]).strip()
 
+    @computed_field
     @property
     def available(self) -> bool:
         """Derived from ``status``: one source of truth, not a second flag
@@ -478,6 +489,37 @@ class ConfigInfo(BaseModel):
     # client's draft status bar shows real values before any session exists.
     default_model: str | None = None
     default_sandbox: str | None = None
+    # That draft status, ready to render: a client with no session shows it
+    # (overlaying only its own pre-session choices) instead of synthesizing
+    # a Status from ``models``.
+    draft: Status = Field(default_factory=Status)
+
+    @model_validator(mode="after")
+    def _derive_draft(self) -> ConfigInfo:
+        """Fill ``draft`` from the default preset's model.
+
+        Derived here so a draft status cannot disagree with ``models``: both
+        clients render one real ``Status`` instead of re-deriving the fields.
+        """
+        if "draft" in self.model_fields_set:
+            return self
+        draft = Status(
+            model_name=self.default_model or "",
+            sandbox_name=self.default_sandbox,
+        )
+        entry = next(
+            (m for m in self.models if m.name == self.default_model), None,
+        )
+        if entry is not None:
+            draft.model_id = entry.model_id or entry.name
+            draft.cot_strength = entry.cot_strength
+            draft.max_context = entry.max_context
+            draft.auto_compact = entry.auto_compact
+            draft.auto_compact_threshold = entry.auto_compact_threshold
+            draft.supports_vision = entry.supports_vision
+            draft.keep_reasoning = entry.keep_reasoning
+        self.draft = draft
+        return self
 
 
 class ConfigDefaults(BaseModel):
@@ -494,7 +536,22 @@ class WorkspaceInfo(BaseModel):
     active_sessions: int = 0
 
 
-class DiffFileInfo(BaseModel):
+class _DiffKindRow(BaseModel):
+    """The two derived reads every diff row shares.
+
+    ``section`` is both the word crediting a row (own work reads ``agent``
+    too) and the section it folds into, so neither client needs a map.
+    """
+
+    kind: DiffKind = "drift"
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def section(self) -> str:
+        return "agent" if self.kind in ("mine", "agent") else self.kind
+
+
+class DiffFileInfo(_DiffKindRow):
     path: str
     additions: int = 0
     deletions: int = 0
@@ -508,24 +565,36 @@ class DiffFileInfo(BaseModel):
     # bash-only or drift rows). More than one means the file is shared.
     authors: tuple[str, ...] = ()
 
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def shared(self) -> int:
+        """How many authors a combined row adds up; 0 for a plain row."""
+        if self.author is None and len(self.authors) > 1:
+            return len(self.authors)
+        return 0
 
-class DiffGroup(BaseModel):
+
+class DiffGroup(_DiffKindRow):
     """One directory of ignored paths, reported instead of per-file rows."""
 
     prefix: str
     files: int = 0
-    kind: DiffKind = "drift"
 
 
 class DiffInfo(BaseModel):
     files: list[DiffFileInfo] = Field(default_factory=list)
     groups: list[DiffGroup] = Field(default_factory=list)
-    additions: int = 0
-    deletions: int = 0
-    # Total number of files behind ``groups``.
-    ignored_files: int = 0
     tracking: bool = False
     text: str = ""
+
+    def totals(self) -> tuple[int, int]:
+        """The rows' counts, summed — the workspace's pending change for
+        ``scope="all"`` (per-author rows can overlap). Not a wire field: the
+        rows are the wire shape."""
+        return (
+            sum(f.additions for f in self.files),
+            sum(f.deletions for f in self.files),
+        )
 
 
 Snapshot.model_rebuild()

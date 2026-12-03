@@ -42,7 +42,6 @@ from ..protocol import (
     AskQuestion,
     AskResolved,
     Cancel,
-    CheckpointsChanged,
     Command,
     CommandResult,
     ContentDelta,
@@ -76,22 +75,20 @@ from ..protocol import (
     ToolCallStarted,
     TurnEnded,
     ViewState,
-    model_label,
 )
-from . import flow as tflow
+from . import transcript as tflow
 from .confirm_screen import ConfirmScreen
-from .diff_summary import DiffSummary
-from .flow import LineItem, PendingItem, UserItem
 from .list_picker import (
     ListPicker, merge_session_event, name_options, session_options,
     theme_options,
 )
 from .refs_screen import RefsScreen
 from .tools_screen import ToolsScreen
-from .transcript import Transcript
+from .transcript import LineItem, Transcript, UserItem
 from .widgets import (
     AskBar,
     ChatInput,
+    DiffSummary,
     GeneratingBar,
     StatusBar,
     SteerQueueBar,
@@ -360,15 +357,7 @@ class AgentApp(App[None]):
         workspace: Path | None = None,
         session_name: str | None = None,
         config_path: Path | None = DEFAULT_CONFIG_PATH,
-        model: str | None = None,
-        sandbox: str | None = None,
-        use_sandbox: bool | None = None,
-        preset: str | None = None,
-        network: bool | None = None,
-        gpu: bool | None = None,
-        enable_tracking: bool | None = None,
-        no_init_repo: bool = False,
-        no_session: bool = False,
+        draft_request: CreateSessionRequest | None = None,
         startup_notices: list[str] | None = None,
     ) -> None:
         super().__init__()
@@ -376,16 +365,12 @@ class AgentApp(App[None]):
         self.workspace = workspace
         self.session_name = session_name
         self.config_path = config_path
-        self.model = model
-        self.sandbox_name = sandbox
-        self.preset = preset
-        # Tri-state sandbox overrides (None = not given on the command line).
-        self.use_sandbox = use_sandbox
-        self.network = network
-        self.gpu = gpu
-        self.enable_tracking = enable_tracking
-        self.no_init_repo = no_init_repo
-        self.no_session = no_session
+        # Everything the draft will pass to create_session: the CLI's model/
+        # sandbox/network/... choices live in one request, updated in place
+        # by the draft pickers and replaced once the session is attached.
+        self.draft_request = draft_request or CreateSessionRequest(
+            workspace=str(workspace) if workspace else None,
+        )
         self.startup_notices = startup_notices or []
         # Latest status from the session (drives the bars); a draft has
         # none.
@@ -418,58 +403,27 @@ class AgentApp(App[None]):
         self._command_queue: asyncio.Queue[Command] = asyncio.Queue()
         self._command_worker: Worker | None = None
         self._config_cache = None
+        # The draft chat's status bar (GET /config's draft), None until the
+        # config lands. Draft-only: a session's own Status wins.
+        self._draft_status: Status | None = None
         # Last rendered diff: anchors the reject confirmation.
         self._last_diff = None
-        # The /diff scope we just sent to the host, held until its status
-        # echoes it back. Without it, a StatusChanged already in flight (the
-        # stream emits one per round) would briefly revert the click before
-        # the host applied it.
-        self._diff_scope_pending: DiffScope | None = None
-        # Live phase — the single owner of the ephemeral pending strip.
-        # pending = a round is waiting on the provider (turn start and every
-        # post-tools round); the transitions below are the strip's only
-        # append/remove sites, so a dropped round can never orphan it.
-        self._phase = "idle"
-        self._pending_entry = None
         # Draft-chat state (before any session exists): the mode Tab toggles
         # locally and is applied to the session once it is created.
         self._draft_mode = "write"
 
-    # -- live phase (the pending strip's only owner) ---------------------
+    @property
+    def model(self) -> str | None:
+        """The draft's model choice (the request is the one copy)."""
+        return self.draft_request.model
 
-    def _phase_pending(self) -> None:
-        """A round is waiting on the provider: show the strip."""
-        if self._phase == "pending":
-            return
-        self._phase = "pending"
-        self._pending_entry = self._append_item(PendingItem())
-
-    def _phase_streaming(self) -> None:
-        """Content is arriving: the strip's job is done."""
-        self._phase = "streaming"
-        self._drop_pending()
-
-    def _phase_idle(self) -> None:
-        """Nothing in flight: no strip."""
-        self._phase = "idle"
-        self._drop_pending()
-
-    def _drop_pending(self) -> None:
-        if self._pending_entry is not None:
-            self._remove_entry(self._pending_entry)
-            self._pending_entry = None
+    # -- live strip (owned by the transcript reducer) --------------------
 
     def _sync_compacting(self, state: str) -> None:
-        """Mirror the session's compacting flag into the pending strip (the
-        summarizer emits no ProcessingStarted; status is the only signal)."""
-        if state == "compacting":
-            if self._phase != "compacting":
-                self._drop_pending()
-                self._phase = "compacting"
-                self._pending_entry = self._append_item(
-                    PendingItem(label="Compacting"))
-        elif self._phase == "compacting":
-            self._phase_idle()
+        """Mirror the session's compacting flag into the transcript strip
+        (the summarizer emits no ProcessingStarted; status is the only
+        signal)."""
+        self._sync_entries(self._transcript.sync_compacting(state))
 
     # ------------------------------------------------------------------
     # layout
@@ -543,7 +497,6 @@ class AgentApp(App[None]):
             self._pump_worker.cancel()
             self._pump_worker = None
         self.session_name = name
-        self._diff_scope_pending = None
         self._pump_worker = self._pump_events(name)
 
     @work(group="stream", exit_on_error=False)
@@ -607,11 +560,6 @@ class AgentApp(App[None]):
         if isinstance(event, HistoryReplaced):
             await self._on_history_replaced(event)
             return
-        if isinstance(event, CheckpointsChanged):
-            # Checkpoints were rebaselined (accept/reject) but no
-            # message changed: only the diff/pending view moves.
-            self.call_later(self.refresh_diff_summary)
-            return
         if isinstance(event, AskResolved):
             self._on_ask_resolved(event)
             return
@@ -620,10 +568,10 @@ class AgentApp(App[None]):
             return
         if isinstance(event, TurnEnded):
             # The turn is fully unwound: the reducer settles anything still
-            # live, appends the footer for a finished turn and stops the
-            # shimmer/status without inferring it from a status change.
+            # live, drops the waiting strip, appends the footer for a finished
+            # turn and stops the shimmer/status without inferring it from a
+            # status change.
             self._sync_entries(self._transcript.apply(event))
-            self._phase_idle()
             self._clear_hint_lines()
             if event.outcome == "finished":
                 self._set_title_state("finished")
@@ -635,23 +583,20 @@ class AgentApp(App[None]):
             self._detach()
             return
         if isinstance(event, ProcessingStarted):
-            # A round opened and is waiting on the provider: the strip goes
-            # up (this is the start of a turn AND every post-tools round).
-            # The reducer opens the live round; there is no app-side reset.
+            # A round opened and is waiting on the provider: the reducer puts
+            # the strip up (this is the start of a turn AND every post-tools
+            # round).
             self._sync_entries(self._transcript.apply(event))
-            self._phase_pending()
             # Clear a stale "finished" suffix as soon as the next turn starts.
             self._set_default_title()
             return
-        # Everything else is a streaming-round event: the reducer folds it and
-        # reports the items it created or mutated.
-        if isinstance(event, (ReasoningDelta, ContentDelta, ToolCallStarted)):
-            self._phase_streaming()
+        # Everything else is a streaming-round event: the reducer folds it
+        # (dropping the waiting strip once content arrives) and reports the
+        # items it created or mutated.
         self._sync_entries(self._transcript.apply(event))
         if isinstance(event, RoundComplete):
             self._complete_round(event)
         elif isinstance(event, StreamError):
-            self._phase_idle()
             self._error(event.message)
             self._clear_hint_lines()
 
@@ -793,21 +738,18 @@ class AgentApp(App[None]):
         except NoMatches:
             return  # app shutting down
         saved = self._status.view.diff_scope
-        if self._diff_scope_pending is not None:
-            if saved != self._diff_scope_pending:
-                return  # a status older than our click: keep the click
-            self._diff_scope_pending = None
         if widget.scope != saved:
             self.call_later(widget.set_scope, saved)
 
     def _refresh_status(self) -> None:
         status = self.view_status
         self.query_one("#status-bar", StatusBar).update_status(
-            model_label=model_label(status.model_id, status.cot_strength),
+            model_label=status.model_label,
             mode=status.mode,
             total_in=status.usage_total.input_tokens,
             total_out=status.usage_total.output_tokens,
-            context_used=status.last_usage.context_tokens(),
+            context_used=status.last_usage.context_tokens(
+                status.keep_reasoning),
             context_limit=status.context_limit,
             workspace=status.workspace,
         )
@@ -815,39 +757,43 @@ class AgentApp(App[None]):
     @property
     def view_status(self) -> Status:
         """The status the UI shows: the real session status, or — for a draft
-        chat — one synthesized from ``/config`` defaults plus the pre-session
-        model/mode choices. Never ``None``, so view code has no fake-status
-        branch and ``session_name``/``supports_vision`` need not be mirrored."""
+        chat — the host's ready-made draft status plus the pre-session mode
+        and workspace choices. Never ``None``, so view code has no
+        fake-status branch."""
         if self._status is not None:
             return self._status
+        draft = self._draft_status or Status()
+        return draft.model_copy(update={
+            "mode": self._draft_mode,
+            "workspace": str(self.workspace) if self.workspace else None,
+        })
+
+    def _set_draft_model(self, name: str | None) -> Status | None:
+        """Point the draft status at one config model (unknown keeps the
+        host's default). The pre-session model picker needs no other copy."""
         config = self._config_cache
-        target = self.model or (config.default_model if config else None)
         entry = next(
-            (m for m in (config.models if config else []) if m.name == target),
+            (m for m in (config.models if config else []) if m.name == name),
             None,
         )
-        if entry is not None:
-            model_id = entry.model_id or entry.name or ""
-            effort = entry.cot_strength or "medium"
-            max_context = entry.max_context or 128_000
-            auto_compact = entry.auto_compact
-            threshold = entry.auto_compact_threshold
-        else:
-            model_id = target or ""
-            effort = "medium"
-            max_context = 128_000
-            auto_compact = False
-            threshold = 0.9
-        return Status(
-            mode=self._draft_mode,
-            model_name=target or "",
-            model_id=model_id,
-            cot_strength=effort,
-            max_context=max_context,
-            auto_compact=auto_compact,
-            auto_compact_threshold=threshold,
-            workspace=str(self.workspace) if self.workspace else None,
+        if entry is None:
+            return None
+        base = self._draft_status or (
+            config.draft if config is not None else Status()
         )
+        draft = base.model_copy(update={
+            "model_name": entry.name,
+            "model_id": entry.model_id or entry.name,
+            "cot_strength": entry.cot_strength or "medium",
+            "max_context": entry.max_context,
+            "auto_compact": entry.auto_compact,
+            "auto_compact_threshold": entry.auto_compact_threshold,
+            "supports_vision": entry.supports_vision,
+            "keep_reasoning": entry.keep_reasoning,
+        })
+        self._draft_status = draft
+        self._set_vision(draft.supports_vision)
+        return draft
 
     @work(group="draft-status", exit_on_error=False)
     async def _load_draft_defaults(self) -> None:
@@ -861,7 +807,9 @@ class AgentApp(App[None]):
         except ClientError:
             return
         if self.session_name is None:
-            self._sync_vision_from_config(self.model)
+            self._draft_status = self._config_cache.draft
+            self._set_draft_model(self.draft_request.model)
+            self._set_vision(self.view_status.supports_vision)
             self._refresh_status()
 
     def _set_vision(self, supported: bool) -> None:
@@ -869,15 +817,6 @@ class AgentApp(App[None]):
             self.query_one("#chat-input", ChatInput).supports_vision = supported
         except NoMatches:
             pass
-
-    def _sync_vision_from_config(self, model: str | None = None) -> None:
-        config = self._config_cache
-        if config is None:
-            return
-        name = model or config.default_model
-        entry = next((m for m in config.models if m.name == name), None)
-        if entry is not None:
-            self._set_vision(entry.supports_vision)
 
     def on_chat_input_image_refused(
         self, event: ChatInput.ImageRefused,
@@ -982,31 +921,21 @@ class AgentApp(App[None]):
         False when the session could not be started (error already shown)."""
         if self.session_name is not None:
             return True
+        request = self.draft_request.model_copy(update={
+            "workspace": str(self.workspace) if self.workspace else None,
+            # The view picked in the draft becomes the new session's.
+            "view": ViewState(diff_scope=self._selected_diff_scope()),
+        })
         try:
-            summary = await self.client.create_session(CreateSessionRequest(
-                workspace=str(self.workspace) if self.workspace else None,
-                model=self.model,
-                sandbox=self.sandbox_name,
-                preset=self.preset,
-                use_sandbox=self.use_sandbox,
-                network=self.network,
-                gpu=self.gpu,
-                enable_tracking=self.enable_tracking,
-                no_init_repo=self.no_init_repo,
-                no_session=self.no_session,
-                # The view picked in the draft becomes the new session's.
-                view=ViewState(diff_scope=self._selected_diff_scope()),
-            ))
+            summary = await self.client.create_session(request)
         except ClientError as exc:
             self._error(f"could not start a session: {exc}")
             return False
-        self.model = None
-        self.sandbox_name = None
-        self.preset = None
-        self.use_sandbox = None
-        self.network = None
-        self.gpu = None
-        self.enable_tracking = None
+        # The draft is spent: a later detach (or a new draft) must not reuse
+        # these one-shot overrides.
+        self.draft_request = CreateSessionRequest(
+            workspace=request.workspace,
+        )
         await self._attach(summary.name)
         # Carry the draft-mode toggle (Tab before any message) into the
         # freshly created session.
@@ -1175,17 +1104,33 @@ class AgentApp(App[None]):
         if self.session_name is None:
             self._draft_rebaseline(accept=False, confirm_drift=True)
             return
-        info = self._last_diff
-        drift = [f for f in (info.files if info else []) if f.kind == "drift"]
-        if drift:
-            choice = await self.push_screen_wait(ConfirmScreen(
-                f"This will also revert {len(drift)} drift file(s) you "
-                "changed yourself.",
-                confirm_label="Reject all",
-            ))
-            if not choice:
-                return
+        if not await self._confirm_drift(self._last_diff):
+            return
         self._post_command(Reject())
+
+    async def _confirm_drift(self, info) -> bool:
+        """Ask before a reject would also throw away drift; True = go on.
+
+        The rows come from the last rendered /diff when there is one, so the
+        modal costs no request; only a draft whose panel never opened has to
+        fetch them."""
+        if info is None and self.session_name is None:
+            try:
+                info = await self.client.workspace_diff(
+                    self._workspace_path(),
+                    scope=self._selected_diff_scope(),
+                )
+            except ClientError as exc:
+                self._error(f"/reject failed: {exc}")
+                return False
+        drift = [f for f in (info.files if info else []) if f.kind == "drift"]
+        if not drift:
+            return True
+        return bool(await self.push_screen_wait(ConfirmScreen(
+            f"This will also revert {len(drift)} drift file(s) you "
+            "changed yourself.",
+            confirm_label="Reject all",
+        )))
 
     @work(group="rebaseline", exclusive=True)
     async def _draft_rebaseline(
@@ -1194,31 +1139,11 @@ class AgentApp(App[None]):
         """A draft chat's /accept or /reject: tracking is per workspace, so
         the host rebaselines the folder the first message would start in,
         hosting no session (exactly like a draft's /diff). On a reject, drift
-        — the user's own edits — warns first; the pending rows are fetched
-        when the panel never opened."""
-        workspace = self.view_status.workspace or str(Path.cwd())
+        — the user's own edits — warns first."""
+        workspace = self._workspace_path()
         label = "/accept" if accept else "/reject"
-        if confirm_drift:
-            info = self._last_diff
-            if info is None:
-                try:
-                    info = await self.client.workspace_diff(
-                        workspace, scope=self._selected_diff_scope(),
-                    )
-                except ClientError as exc:
-                    self._error(f"{label} failed: {exc}")
-                    return
-            drift = [
-                f for f in (info.files if info else []) if f.kind == "drift"
-            ]
-            if drift:
-                choice = await self.push_screen_wait(ConfirmScreen(
-                    f"This will also revert {len(drift)} drift file(s) you "
-                    "changed yourself.",
-                    confirm_label="Reject all",
-                ))
-                if not choice:
-                    return
+        if confirm_drift and not await self._confirm_drift(self._last_diff):
+            return
         try:
             result = await (
                 self.client.workspace_accept(workspace) if accept
@@ -1316,7 +1241,6 @@ class AgentApp(App[None]):
             self._pump_worker = None
         self.session_name = None
         self._status = None
-        self._diff_scope_pending = None
         self._refresh_title()
         self._flow_model.clear()
         # The reducer outlives the view: reset it too, so a new draft starts
@@ -1450,24 +1374,24 @@ class AgentApp(App[None]):
             # choice (the first message passes it to create_session) and
             # repaint the status bar now, so the new model is visible
             # before the user sends anything.
-            self.model = name
-            self._sync_vision_from_config(name)
+            self.draft_request.model = name
+            self._set_draft_model(name)
             self._refresh_status()
         else:
             self._post_command(SwitchModel(name=name))
-        # The host owns the config file; the default is one PUT for draft and
-        # live sessions alike.
+        # The host owns the config file; one PUT for draft and live sessions
+        # alike answers with the config it just wrote.
         try:
-            await self.client.set_default_profile(name)
+            updated = await self.client.set_default_profile(name)
         except ClientError as exc:
             self._error(f"could not save default model: {exc}")
-        # The choice is now the config's default for the next session, so
-        # keep the cached config in step: a later /new (which drops back to
-        # a draft) read its status from here.
-        config = self._config_cache
-        if config is not None:
-            config.default_model = name
-            self._refresh_status()
+        else:
+            # A response with no models cannot describe a picker, so the
+            # cache we already have stands.
+            if updated is not None and updated.models:
+                self._config_cache = updated
+                self._draft_status = updated.draft
+        self._refresh_status()
 
     @work(group="picker", exclusive=True)
     async def _pick_sandbox(self) -> None:
@@ -1514,10 +1438,7 @@ class AgentApp(App[None]):
     @work(group="refs", exit_on_error=False)
     async def _open_refs(self) -> None:
         """Open the manager from the workspace, without creating a session."""
-        workspace = self.view_status.workspace or str(Path.cwd())
-        if not workspace:
-            self._error("no workspace to manage references for")
-            return
+        workspace = self._workspace_path()
         try:
             refs = await self.client.workspace_refs(workspace)
         except ClientError as exc:
@@ -1588,10 +1509,7 @@ class AgentApp(App[None]):
 
     @work(group="refs", exit_on_error=False)
     async def _ref_update(self, add: bool, path: str) -> None:
-        workspace = self.view_status.workspace or str(Path.cwd())
-        if not workspace:
-            self._error("no workspace to manage references for")
-            return
+        workspace = self._workspace_path()
         try:
             refs = await self.client.update_workspace_refs(workspace, path, add)
         except ClientError as exc:
@@ -1707,8 +1625,13 @@ class AgentApp(App[None]):
                 self._start_anim(entry, item)
 
     def _sync_entries(self, items) -> None:
-        """Create entries for new items; repaint the rest (and stop their
-        shimmer once they settle)."""
+        """Create entries for new items, repaint the rest (and stop their
+        shimmer once they settle); drop the entries of items the reducer
+        removed (the waiting strip)."""
+        for item in self._transcript.take_removed():
+            entry = self._entries.get(id(item))
+            if entry is not None:
+                self._remove_entry(entry)
         for item in items:
             entry = self._entries.get(id(item))
             if entry is None:
@@ -1720,6 +1643,8 @@ class AgentApp(App[None]):
 
     def _remove_entry(self, entry) -> None:
         self._stop_anim(entry)
+        self._presenter.forget(entry)
+        self._entries.pop(id(entry.item), None)
         if entry.alive:
             entry.remove()
 
@@ -1742,10 +1667,10 @@ class AgentApp(App[None]):
                 return
             e.update()
 
-        self._anim[id(entry)] = view.animate_entry(entry, 0.08, tick)
+        self._anim[entry.id] = view.animate_entry(entry, 0.08, tick)
 
     def _stop_anim(self, entry) -> None:
-        handle = self._anim.pop(id(entry), None)
+        handle = self._anim.pop(entry.id, None)
         if handle is not None:
             handle.stop()
 
@@ -1760,6 +1685,11 @@ class AgentApp(App[None]):
 
     def _error(self, text: str) -> None:
         self._line(text, kind="error")
+
+    def _workspace_path(self) -> str:
+        """The folder workspace-scoped commands act on: the attached
+        session's, or the one the draft would start in."""
+        return self.view_status.workspace or str(Path.cwd())
 
     def _notice(self, text: str) -> None:
         self._line(text)
@@ -1778,11 +1708,9 @@ class AgentApp(App[None]):
                 and self._transcript.thinking is None
                 and not event.has_tool_calls):
             self._error("empty response from model")
-        # The round is over: clear the strip even when tool calls follow. The
-        # strip means "waiting on the provider", not "the turn is busy"; while
-        # the tools execute there is no LLM request in flight. The next round's
-        # ProcessingStarted (after the tools finish) puts it back up.
-        self._phase_idle()
+        # The round is over: the reducer already dropped the waiting strip
+        # (it means "waiting on the provider", not "the turn is busy"). The
+        # next round's ProcessingStarted puts it back up after the tools.
         self._refresh_status()
 
     async def _on_history_replaced(self, event: HistoryReplaced) -> None:
@@ -1794,11 +1722,22 @@ class AgentApp(App[None]):
         # state the host already moved past.
         self._status = event.snapshot.status
         self._refresh_bars()
-        await self._render_history(event.snapshot)
+        await self._render_history(await self._full_history(event.snapshot))
         self._sync_compacting(event.snapshot.status.state)
         self._notice(self._history_text(event))
         self._refresh_status()
         self.call_later(self.refresh_diff_summary)
+
+    async def _full_history(self, snap: Snapshot) -> Snapshot:
+        """Expand a windowed snapshot: the TUI renders in one shot, so it
+        cannot page the older turns in later."""
+        if not snap.page.has_more or self.session_name is None:
+            return snap
+        try:
+            page = await self.client.message_page(self.session_name, window="[:]")
+        except ClientError:
+            return snap  # keep the newest page rather than no rebuild at all
+        return snap.model_copy(update={"page": page})
 
     async def _render_history(self, snap: Snapshot) -> None:
         """Rebuild the transcript from a snapshot via the pure reducer.
@@ -1815,8 +1754,7 @@ class AgentApp(App[None]):
         self._anim = {}
         self._presenter.reset()
         # The snapshot is the transcript now: any ephemeral strip went with
-        # the old model. The caller re-syncs it from the snapshot's status.
-        self._phase, self._pending_entry = "idle", None
+        # the old model; the reducer re-derives it from the snapshot status.
         self._register_items(self._transcript.load(snap))
         try:
             self._flow_view().scroll_to_bottom(animate=False)
@@ -2113,7 +2051,7 @@ class AgentApp(App[None]):
                 self.session_name, path=path, author=author,
             )
         return await self.client.workspace_diff(
-            self.view_status.workspace or str(Path.cwd()),
+            self._workspace_path(),
             path=path, author=author, scope=self._selected_diff_scope(),
         )
 
@@ -2148,22 +2086,22 @@ class AgentApp(App[None]):
         with the create request instead, and the workspace endpoint builds
         its rows now."""
         if self.session_name is None:
-            self._diff_scope_pending = None
             await self.refresh_diff_summary()
             return
-        self._diff_scope_pending = event.scope
         result = await self._send_command(
             SetViewState(view=ViewState(diff_scope=event.scope)),
         )
-        if result is None:
+        if result is None or result.view is None:
             # The host never took the choice: put the chip back where the
             # session's saved scope says it belongs, or the list and the chip
             # would disagree until the next reattach.
-            self._diff_scope_pending = None
             await self.query_one("#diff-summary", DiffSummary).set_scope(
                 self.view_status.view.diff_scope,
             )
             return
+        await self.query_one("#diff-summary", DiffSummary).set_scope(
+            result.view.diff_scope,
+        )
         await self.refresh_diff_summary()
 
     def _selected_diff_scope(self) -> DiffScope:

@@ -133,11 +133,10 @@ export class Api {
     return this.request('POST', '/v1/workspaces/refs', { json: { workspace, path, add } });
   }
 
-  sessions({ active, workspace, stats = false, range } = {}) {
+  sessions({ active, workspace, range } = {}) {
     return this.get('/v1/sessions', {
       active: active === undefined ? undefined : String(active).toLowerCase(),
       workspace,
-      stats: stats ? 'true' : undefined,
       range,
     });
   }

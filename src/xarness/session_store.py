@@ -10,11 +10,12 @@ write only ever has to replace rows from a watermark onward
 re-serializes O(history) on every tool result. Image blobs stay
 content-addressed files under the session directory.
 
-Per-workspace state (tracking trees, epoch, ignored set, reference paths,
-and settings such as servers kept on only there) lives in the same database,
-in the ``workspaces`` table: it is shared by every session opened in the same
-repo. That table belongs to :mod:`xarness.workspace`; this module owns the
-schema and the connection.
+Per-workspace state (tracking trees, exclusion sets, reference paths, and
+settings such as servers kept on only there) lives in the same database,
+in the ``workspaces`` / ``workspace_excludes`` / ``workspace_events``
+tables: it is shared by every session opened in the same repo. Those tables
+belong to :mod:`xarness.workspace`; this module owns the schema and the
+connection.
 """
 
 from __future__ import annotations
@@ -46,9 +47,9 @@ from .util import utcnow_iso as _utcnow_iso
 
 SESSIONS_DIR = Path("~/.local/share/xarness/sessions").expanduser()
 
-# Persisted-payload schema. Sessions from any other version are imported (see
-# _import_v4_rows) or rejected: this build reads and writes one shape.
-SCHEMA_VERSION = 5
+# Persisted-payload schema. Older states are migrated stepwise in
+# :func:`load_state` (see MIGRATIONS); newer ones are rejected.
+SCHEMA_VERSION = 6
 
 _SAFE_SESSION_NAME = re.compile(
     r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}"
@@ -200,13 +201,10 @@ class StoredSession(BaseModel):
 
     schema_version: int = Field(alias="schema", default=SCHEMA_VERSION)
     updated_at: str = Field(default_factory=_utcnow_iso)
+    # The runtime owner of both ``messages`` and the turn checkpoints. It is
+    # never dumped whole (that would serialize the history on every write):
+    # ``_state_block`` and ``serialize_state`` read the parts they need.
     conversation: Conversation = Field(default_factory=Conversation)
-    # Turn checkpoints, keyed by the opening user message's id. ONE home at
-    # runtime (Conversation.turns); this is the persisted shape of it, a
-    # real field so neither serialize nor load has to splice the dict in by
-    # hand. They live in the state row (not on the messages): messages are
-    # immutable, and these mutate at every turn end / accept / rollback.
-    turns: dict[str, TurnCheckpoint] = Field(default_factory=dict)
     profile: str | None = None
     workspace: str | None = None
     # Set only for a subagent's session: the session that spawned it.
@@ -315,80 +313,200 @@ def read_connection() -> Iterator["sqlite3.Connection | None"]:
     yield _connect(readonly=True)
 
 
+def migrate() -> None:
+    """Bring an existing database up to the current schema.
+
+    Reads stay side-effect free (they neither create nor migrate the file),
+    so a host calls this once at startup: otherwise the first listings after
+    an upgrade would query columns an old file does not have and report
+    nothing."""
+    if _db_path().exists():
+        with connection():
+            pass
+
+
 def _ensure_schema(connection: sqlite3.Connection) -> None:
-    connection.executescript(
-        """
-        CREATE TABLE IF NOT EXISTS sessions (
-            name TEXT PRIMARY KEY,
-            schema INTEGER NOT NULL,
-            state TEXT NOT NULL,
-            meta TEXT NOT NULL,
-            updated_at TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS messages (
-            name TEXT NOT NULL,
-            seq INTEGER NOT NULL,
-            data TEXT NOT NULL,
-            PRIMARY KEY (name, seq)
-        );
-        CREATE TABLE IF NOT EXISTS workspaces (
-            root TEXT PRIMARY KEY,
-            state TEXT NOT NULL,
-            refs TEXT NOT NULL,
-            settings TEXT NOT NULL DEFAULT '',
-            updated_at TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS workspace_events (
-            root TEXT NOT NULL,
-            seq INTEGER NOT NULL,
-            data TEXT NOT NULL,
-            PRIMARY KEY (root, seq)
-        );
-        """
-    )
-    # The settings column arrived after the table existed: add it in place.
+    connection.executescript(_TABLES_DDL + _WORKSPACES_DDL + _EVENTS_DDL)
+    # The rebuilds drop and recreate tables, and sqlite3 autocommits DDL
+    # outside an explicit transaction: keep the whole migration atomic so a
+    # crash cannot leave an empty table behind.
+    connection.execute("BEGIN IMMEDIATE")
+    try:
+        _migrate_workspaces(connection)
+        _migrate_events(connection)
+        # After the migrations: an old event table has no ``session`` column.
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS workspace_events_turn "
+            "ON workspace_events (root, session, turn)")
+        connection.commit()
+    except BaseException:
+        connection.rollback()
+        raise
+
+
+_TABLES_DDL = """
+    CREATE TABLE IF NOT EXISTS sessions (
+        name TEXT PRIMARY KEY,
+        schema INTEGER NOT NULL,
+        state TEXT NOT NULL,
+        meta TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS messages (
+        name TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        data TEXT NOT NULL,
+        PRIMARY KEY (name, seq)
+    );
+    -- A workspace's exclusion sets: one row per excluded path, not a blob.
+    CREATE TABLE IF NOT EXISTS workspace_excludes (
+        root TEXT NOT NULL,
+        path TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        size INTEGER NOT NULL DEFAULT 0,
+        mtime_ns INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (root, path, kind)
+    );
+"""
+
+# The workspace's trees are columns: a refresh writes one row, not a JSON
+# blob.
+_WORKSPACES_DDL = """
+    CREATE TABLE IF NOT EXISTS workspaces (
+        root TEXT PRIMARY KEY,
+        baseline_tree TEXT NOT NULL DEFAULT '',
+        head_tree TEXT NOT NULL DEFAULT '',
+        refs TEXT NOT NULL,
+        settings TEXT NOT NULL DEFAULT '',
+        updated_at TEXT NOT NULL
+    );
+"""
+
+# The event log's keys are columns (the path lists stay JSON: variable
+# length). ``seq`` comes from the table, so no writer computes MAX(seq).
+_EVENTS_DDL = """
+    CREATE TABLE IF NOT EXISTS workspace_events (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        root TEXT NOT NULL,
+        session TEXT NOT NULL,
+        tool TEXT NOT NULL,
+        turn TEXT,
+        paths TEXT NOT NULL DEFAULT '[]',
+        auto TEXT NOT NULL DEFAULT '[]',
+        writes TEXT NOT NULL DEFAULT '[]'
+    );
+"""
+
+
+def _migrate_workspaces(connection: sqlite3.Connection) -> None:
+    """Split the old one-JSON-column ``workspaces`` shape into the new
+    columns and excludes rows. The table is rebuilt rather than left with a
+    dead NOT NULL ``state`` column that every new insert would have to fill.
+    """
     columns = {row[1] for row in connection.execute(
         "PRAGMA table_info(workspaces)")}
-    if "settings" not in columns:
-        connection.execute(
-            "ALTER TABLE workspaces ADD COLUMN settings TEXT NOT NULL DEFAULT ''"
-        )
-    _import_v4_rows(connection)
-
-
-def _import_v4_rows(connection: sqlite3.Connection) -> None:
-    """One-off import of schema-4 session rows.
-
-    The conversation tables are unchanged, so a row only lost its ``git``
-    block (tracking moved to the shared workspace row) and gained
-    ``parent_id``. Rewritten in place, once."""
+    if "state" not in columns:
+        return
+    settings = "settings" if "settings" in columns else "''"
     rows = connection.execute(
-        "SELECT name, state FROM sessions WHERE schema < ?", (SCHEMA_VERSION,),
+        f"SELECT root, state, refs, {settings}, updated_at FROM workspaces",
     ).fetchall()
-    for name, state_json in rows:
+    connection.execute("DROP TABLE workspaces")
+    connection.execute(_WORKSPACES_DDL)
+    for root, state, refs, saved_settings, updated_at in rows:
         try:
-            state = json.loads(state_json)
+            saved = json.loads(state or "{}")
         except json.JSONDecodeError:
-            state = {}
-        state.pop("git", None)
-        state.setdefault("parent_id", None)
+            saved = {}
+        if not isinstance(saved, dict):
+            saved = {}
+        baseline = str(saved.get("baseline_tree") or "")
+        head = str(saved.get("head_tree") or baseline)
         connection.execute(
-            "UPDATE sessions SET schema = ?, state = ? WHERE name = ?",
-            (SCHEMA_VERSION, json.dumps(state, separators=(",", ":")), name),
+            "INSERT OR REPLACE INTO workspaces (root, baseline_tree, "
+            "head_tree, refs, settings, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (root, baseline, head, refs, saved_settings, updated_at),
         )
-    if rows:
-        connection.commit()
+        for kind in ("auto", "oversized"):
+            connection.executemany(
+                "INSERT OR IGNORE INTO workspace_excludes "
+                "(root, path, kind) VALUES (?, ?, ?)",
+                [(root, path, kind) for path in saved.get(kind) or ()
+                 if isinstance(path, str)],
+            )
+        for path, key in (saved.get("binary") or {}).items():
+            if isinstance(path, str) and isinstance(key, (list, tuple)) \
+                    and len(key) == 2:
+                connection.execute(
+                    "INSERT OR IGNORE INTO workspace_excludes "
+                    "(root, path, kind, size, mtime_ns) "
+                    "VALUES (?, ?, 'binary', ?, ?)", (root, path, *key),
+                )
+
+
+def _migrate_events(connection: sqlite3.Connection) -> None:
+    """Rebuild the old ``(root, seq, data)`` event table with its keys as
+    columns, parsing the JSON once on the way over."""
+    columns = {row[1] for row in connection.execute(
+        "PRAGMA table_info(workspace_events)")}
+    if "data" not in columns:
+        return
+    rows = connection.execute(
+        "SELECT root, data FROM workspace_events ORDER BY seq").fetchall()
+    connection.execute("DROP TABLE workspace_events")
+    connection.execute(_EVENTS_DDL)
+    for root, data in rows:
+        try:
+            raw = json.loads(data)
+            connection.execute(
+                "INSERT INTO workspace_events "
+                "(root, session, tool, turn, paths, auto, writes) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (root, raw["session"], raw["tool"], raw.get("turn"),
+                 json.dumps(raw.get("paths") or ()),
+                 json.dumps(raw.get("auto") or ()),
+                 json.dumps(raw.get("writes") or ())),
+            )
+        except (json.JSONDecodeError, KeyError, TypeError):
+            continue
+
+
+def _migrate_pre_v5(state: dict[str, Any]) -> dict[str, Any]:
+    """The one shape change before schema 5: tracking moved out of the
+    session row into the shared workspace row (``git``), and ``parent_id``
+    was added."""
+    state.pop("git", None)
+    state.setdefault("parent_id", None)
+    return state
+
+
+def _migrate_v5(state: dict[str, Any]) -> dict[str, Any]:
+    """Turn checkpoints no longer carry the workspace epoch. Dropping it
+    makes every old turn non-revertible (there is no baseline tree to match),
+    which is the conservative answer: its trees may be gone."""
+    for turn in state.get("turns", {}).values():
+        if isinstance(turn, dict):
+            turn.pop("epoch", None)
+    return state
+
+
+# version N -> the function that turns a schema-N state into schema N+1.
+# Applied stepwise by :func:`load_state`.
+MIGRATIONS: dict[int, Any] = {
+    **{version: _migrate_pre_v5 for version in range(1, 5)},
+    5: _migrate_v5,
+}
 
 
 def _state_block(stored: StoredSession) -> dict[str, Any]:
     """Everything but the messages (and the redundant schema/version key).
 
     Dumping only the small fields — never the whole model — keeps a persist
-    O(state), not O(history). ``turns`` comes from the conversation, the one
-    runtime home (``StoredSession.turns`` is its persisted shape)."""
+    O(state), not O(history). ``turns`` is the conversation's own dict, the
+    one runtime home."""
     state = stored.model_dump(
         mode="json", by_alias=True, exclude_none=True,
-        exclude={"conversation", "schema_version", "turns"},
+        exclude={"conversation", "schema_version", "updated_at"},
     )
     state["turns"] = {
         message_id: turn.model_dump(mode="json", exclude_none=True)
@@ -415,10 +533,14 @@ def serialize_state(
     payload = {
         "state": state,
         "messages": [
-            m.model_dump(mode="json", exclude_none=True)
+            m.model_dump(
+                mode="json", exclude_none=True, exclude_computed_fields=True,
+            )
             for m in messages[from_seq:]
         ],
         "from_seq": from_seq,
+        # A column, not a field inside the state blob.
+        "updated_at": stored.updated_at,
     }
     return payload, meta
 
@@ -454,7 +576,7 @@ def write_state(
             "(name, schema, state, meta, updated_at) VALUES (?, ?, ?, ?, ?)",
             (name, SCHEMA_VERSION, state_json,
              json.dumps(meta, separators=(",", ":")),
-             payload["state"]["updated_at"]),
+             payload["updated_at"]),
         )
 
 
@@ -469,12 +591,13 @@ def load_state(name: str) -> StoredSession:
         raise OSError(f"no saved session named {name!r}")
     with connection() as db:
         row = db.execute(
-            "SELECT schema, state FROM sessions WHERE name = ?", (name,)
+            "SELECT schema, state, updated_at FROM sessions WHERE name = ?",
+            (name,),
         ).fetchone()
         if row is None:
             raise OSError(f"no saved session named {name!r}")
-        schema, state_json = row
-        if schema != SCHEMA_VERSION:
+        schema, state_json, updated_at = row
+        if schema > SCHEMA_VERSION:
             raise ValueError(
                 f"session schema {schema} is not supported "
                 f"(current {SCHEMA_VERSION}); start a new session"
@@ -483,16 +606,31 @@ def load_state(name: str) -> StoredSession:
             "SELECT data FROM messages WHERE name = ? ORDER BY seq", (name,)
         ).fetchall()
     raw_state = json.loads(state_json)
+    while schema < SCHEMA_VERSION:
+        migrate = MIGRATIONS.get(schema)
+        if migrate is None:
+            raise ValueError(
+                f"session schema {schema} is not supported "
+                f"(current {SCHEMA_VERSION}); start a new session"
+            )
+        raw_state = migrate(raw_state)
+        schema += 1
     # A state saved by an older build may carry a since-renamed key. Config
     # files reject it with a pointed error (SandboxSettings), but a saved
     # session cannot be hand-edited — migrate it or it stays unloadable.
     settings = raw_state.get("sandbox_settings")
     if isinstance(settings, dict) and "use_container" in settings:
         settings["use_sandbox"] = settings.pop("use_container")
+    raw_state["updated_at"] = updated_at
+    # ``turns`` is the persisted shape of Conversation.turns; it lives in the
+    # state row (not on the messages) and is folded back into the one runtime
+    # home instead of being validated as a second model field.
+    turns = raw_state.pop("turns", None) or {}
     stored = StoredSession(schema=SCHEMA_VERSION, **raw_state)
-    # Conversation.turns is the ONE runtime home; the state row is its
-    # persisted shape (a real StoredSession field).
-    stored.conversation.turns = stored.turns
+    stored.conversation.turns = {
+        message_id: TurnCheckpoint.model_validate(turn)
+        for message_id, turn in turns.items()
+    }
     messages: list[Message] = []
     for (data,) in rows:
         messages.append(MESSAGE_ADAPTER.validate_python(json.loads(data)))
@@ -509,7 +647,8 @@ def load_meta(name: str) -> SessionSummary | None:
             if db is None:
                 return None
             row = db.execute(
-                "SELECT meta, updated_at FROM sessions WHERE name = ?", (name,)
+                "SELECT meta, updated_at FROM sessions WHERE name = ?",
+                (name,),
             ).fetchone()
     except sqlite3.Error:
         return None
@@ -540,8 +679,8 @@ def load_metas() -> dict[str, SessionSummary]:
 def _meta_row(
     name: str, row: "tuple[str, str] | None",
 ) -> SessionSummary | None:
-    """Decode one (meta JSON, updated_at column) row, injecting the name and
-    the column value the meta block deliberately does not duplicate."""
+    """Decode one (meta JSON, updated_at column) row, injecting the name
+    and the column value the meta block deliberately does not duplicate."""
     if row is None:
         return None
     meta_json, updated_at = row

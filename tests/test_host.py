@@ -161,7 +161,6 @@ def test_workspace_diff_needs_no_session(tmp_path, monkeypatch) -> None:
                         path="a.txt", additions=1, deletions=0, is_new=True,
                         kind="agent",
                     )],
-                    additions=1,
                 )
 
             async def fake_text(path, current=None, author=None):
@@ -227,7 +226,7 @@ def test_diff_info_includes_text_for_path_requests(tmp_path) -> None:
                 return DiffInfo(files=[DiffFileInfo(
                     path="a.txt", additions=1, deletions=0, is_new=True,
                     kind="agent",
-                )], additions=1, deletions=0)
+                )])
 
             async def fake_text(path, current=None, author=None):
                 return f"diff for {path}"
@@ -356,7 +355,7 @@ def test_host_survives_client_disconnect(tmp_path) -> None:
             # A second client attaches afterwards and sees the result.
             async with _unix_http(host.unix_socket) as http:
                 snap = (await http.get(f"/v1/sessions/{name}")).json()
-                assert snap["messages"][-1]["content"] == "late answer"
+                assert snap["page"]["messages"][-1]["content"] == "late answer"
                 assert snap["status"]["state"] == "idle"
         finally:
             await host.request_shutdown()
@@ -474,7 +473,8 @@ def test_load_session_restores_saved_baseline(tmp_path) -> None:
         # Simulate a finished turn that changed the workspace (never accepted).
         session.workspace_state.baseline_tree = "b" * 40
         user = session.conversation.add(user_message("do things"))
-        session.conversation.begin_turn(user, "b" * 40)
+        session.conversation.begin_turn(
+            user, "b" * 40, baseline_tree="b" * 40)
         session.conversation.turns[user.id].after_tree = "c" * 40
         session._persist()
         await host.unload_session(name)
@@ -546,7 +546,7 @@ def test_load_session_finalizes_turn_left_open_by_a_crash(tmp_path) -> None:
         # The crashed turn is closed and stamped with the live tree (no
         # edits since the crash, so it has nothing to revert).
         (turn,) = loaded.conversation.turns.values()
-        assert turn.closed and turn.after_tree
+        assert turn.after_tree
         assert loaded.turn_checkpoints() == []
     asyncio.run(go())
 
@@ -589,18 +589,21 @@ def test_protocol_models_tolerate_unknown_fields() -> None:
     raw = {
         "seq": 7,
         "status": {"state": "idle"},
-        "messages": [
-            {
-                "role": "assistant",
-                "content": "hi",
-                "time_summary": "22m 45s | 8m 57s 11m 48s",
-                "some_future_field": {"nested": True},
-            },
-        ],
+        "page": {
+            "messages": [
+                {
+                    "role": "assistant",
+                    "content": "hi",
+                    "time_summary": "22m 45s | 8m 57s 11m 48s",
+                    "some_future_field": {"nested": True},
+                },
+            ],
+            "some_future_page_field": 1,
+        },
     }
     snap = protocol.Snapshot.model_validate(raw)
-    assert snap.messages[0].content == "hi"
-    assert not hasattr(snap.messages[0].timing, "summary")
+    assert snap.page.messages[0].content == "hi"
+    assert not hasattr(snap.page.messages[0].timing, "summary")
     # Events are equally tolerant.
     event = protocol.Notice.model_validate({"seq": 1, "text": "x", "new": 1})
     assert event.text == "x"
@@ -663,14 +666,14 @@ def test_attach_window_and_message_pages_cover_the_history(tmp_path) -> None:
                 first = await asyncio.wait_for(anext(stream), timeout=5)
                 await stream.aclose()
                 assert isinstance(first, Snapshot)
-                assert first.has_more and 0 < first.message_offset
-                assert first.messages == full[first.message_offset:]
-                assert first.message_total == len(full) > len(first.messages)
+                assert first.page.has_more and 0 < first.page.start
+                assert first.page.messages == full[first.page.start:]
+                assert first.page.total == len(full) > len(first.page.messages)
 
-                collected = list(first.messages)
+                collected = list(first.page.messages)
                 window: str | None = (
-                    f"[{max(0, first.message_offset - 8)}:{first.message_offset}]"
-                    if first.has_more else None
+                    f"[{max(0, first.page.start - 8)}:{first.page.start}]"
+                    if first.page.has_more else None
                 )
                 while window:
                     page = await client.message_page(name, window=window)
@@ -694,8 +697,8 @@ def test_attach_window_and_message_pages_cover_the_history(tmp_path) -> None:
                     f"/v1/sessions/{name}/messages/1", params={"content": "false"},
                 )
             window = Snapshot.model_validate(response.json())
-            assert window.has_more
-            assert window.messages == full[window.message_offset:]
+            assert window.page.has_more
+            assert window.page.messages == full[window.page.start:]
             assert page.json()["slim"] is True
             assert body.json()["messages"][0]["role"] == "assistant"
         finally:
@@ -890,11 +893,45 @@ def test_headless_turn_runs_like_any_other_and_reattach_sees_it_done(tmp_path) -
                 await client.aclose()
             assert isinstance(first, Snapshot)
             assert first.status.state == "idle"
-            assert [m.role for m in first.messages] == ["user", "assistant"]
-            assert first.messages[1].content == "headless answer"
+            assert [m.role for m in first.page.messages] == ["user", "assistant"]
+            assert first.page.messages[1].content == "headless answer"
         finally:
             await host.request_shutdown()
             await asyncio.wait_for(task, timeout=5)
+
+    asyncio.run(go())
+
+
+def test_config_carries_a_render_ready_draft_status(tmp_path) -> None:
+    """GET /v1/config's draft Status is the default preset's model, so a
+    client with no session renders one Status instead of re-deriving it."""
+    async def go():
+        host = make_host(tmp_path)
+        host.config_path.write_text(json.dumps({
+            "models": {
+                "local": {
+                    "base_url": "http://127.0.0.1:8080/v1",
+                    "api_key_env": None, "model_id": "qwen",
+                    "max_context": 200_000, "auto_compact": True,
+                    "auto_compact_threshold": 0.5, "supports_vision": True,
+                },
+            },
+            "presets": {"default": {"model": "local"}},
+        }))
+        task = await _serve(host)
+        try:
+            async with _unix_http(host.unix_socket) as http:
+                body = (await http.get("/v1/config")).json()
+        finally:
+            await host.request_shutdown()
+            await asyncio.wait_for(task, timeout=5)
+        draft = body["draft"]
+        assert draft["model_name"] == "local"
+        assert draft["model_label"] == "qwen:medium"
+        assert draft["max_context"] == 200_000
+        # The window a turn can fill: half of 200k, not the raw max.
+        assert draft["context_limit"] == 100_000
+        assert draft["supports_vision"] is True
 
     asyncio.run(go())
 
@@ -952,7 +989,7 @@ def test_tui_end_to_end_draft_flow(tmp_path) -> None:
                 assert app.session_name is not None
                 assert app.view_status.state == "idle"
                 # No local echo: the user message arrived via the stream.
-                from xarness.tui import flow as tflow
+                from xarness.tui import transcript as tflow
                 users = [e for e in app._flow_model.entries
                          if isinstance(e.item, tflow.UserItem)]
                 answers = [e for e in app._flow_model.entries
@@ -1609,7 +1646,7 @@ def test_session_listing_stats_fill_pending_diff_totals(tmp_path, monkeypatch) -
     and zero rather than an error when a stat cannot be computed."""
 
     from xarness import gitwork
-    from xarness.gitwork import DiffFile, DiffStat
+    from xarness.gitwork import DiffFile
     from xarness.workspace import WorkspaceState
 
     async def fake_observe():
@@ -1653,7 +1690,7 @@ def test_session_listing_stats_fill_pending_diff_totals(tmp_path, monkeypatch) -
             # No git info: totals stay zero, listing still works.
             session.workspace_state = None
             await host.refresh_stats()
-            rows = await host.list_sessions(stats=True)
+            rows = await host.list_sessions()
             row = next(r for r in rows if r.name == name)
             assert (row.additions, row.deletions, row.tracking) == (0, 0, False)
 
@@ -1669,16 +1706,12 @@ def test_session_listing_stats_fill_pending_diff_totals(tmp_path, monkeypatch) -
             ]
 
             async def fake_diff_stat(repo, base, other):
-                return DiffStat(
-                    files=list(files),
-                    additions=sum(f.additions for f in files),
-                    deletions=sum(f.deletions for f in files),
-                )
+                return list(files)
 
             monkeypatch.setattr(gitwork, "tree_diff_stat", fake_diff_stat)
             session.workspace_state = fake_state(name)
             await host.refresh_stats()
-            rows = await host.list_sessions(stats=True)
+            rows = await host.list_sessions()
             row = next(r for r in rows if r.name == name)
             assert (row.additions, row.deletions) == (10, 3)
             assert row.tracking is True
@@ -1690,7 +1723,7 @@ def test_session_listing_stats_fill_pending_diff_totals(tmp_path, monkeypatch) -
 
             monkeypatch.setattr(gitwork, "tree_diff_stat", broken_diff_stat)
             await host.refresh_stats()
-            rows = await host.list_sessions(stats=True)
+            rows = await host.list_sessions()
             row = next(r for r in rows if r.name == name)
             assert (row.additions, row.deletions) == (10, 3)
 
@@ -1701,7 +1734,7 @@ def test_session_listing_stats_fill_pending_diff_totals(tmp_path, monkeypatch) -
             session._persist()
             await host.unload_session(name)
             assert name not in host.sessions
-            rows = await host.list_sessions(stats=True)
+            rows = await host.list_sessions()
             row = next(r for r in rows if r.name == name)
             assert (row.additions, row.deletions) == (0, 0)
             # ...and load_state was never called for the listing.
@@ -1710,7 +1743,7 @@ def test_session_listing_stats_fill_pending_diff_totals(tmp_path, monkeypatch) -
                 lambda *a, **kw: (_ for _ in ()).throw(
                     AssertionError("full conversation parsed")),
             )
-            assert await host.list_sessions(stats=True)
+            assert await host.list_sessions()
         finally:
             await host.request_shutdown()
             if not task.done():
@@ -1782,7 +1815,7 @@ def test_the_listing_never_runs_git(tmp_path) -> None:
             session.workspace_state = state
             session.pending_additions, session.pending_deletions = 4, 2
 
-            rows = await host.list_sessions(stats=True)
+            rows = await host.list_sessions()
             row = next(r for r in rows if r.name == name)
             assert row.tracking is True
             assert (row.additions, row.deletions) == (4, 2)
@@ -2063,6 +2096,45 @@ def test_tracking_failure_does_not_block_session_start(tmp_path) -> None:
         assert session.status().enable_tracking is False
 
     asyncio.run(go())
+
+
+def test_draft_rebaseline_totals_come_from_the_rows(tmp_path, monkeypatch) -> None:
+    """A draft /accept or /reject has no session: its notice sums the diff
+    rows, the same number a session's command reports."""
+    class FakeState:
+        root = tmp_path / "ws"
+
+        async def diff(self, viewer, **kwargs):
+            return protocol.DiffInfo(files=[protocol.DiffFileInfo(
+                path="a.txt", additions=2, deletions=1, kind="agent",
+            )])
+
+        async def accept(self):
+            return "tree"
+
+        async def reject(self):
+            return ()
+
+    async def go():
+        host = make_host(tmp_path)
+        (tmp_path / "ws").mkdir()
+        monkeypatch.setattr(host, "open_workspace",
+                            lambda workspace: _resolved(FakeState()))
+        monkeypatch.setattr(host, "notify_workspace", lambda state: None)
+        accepted = await host.workspace_rebaseline(
+            str(tmp_path / "ws"), accept=True)
+        rejected = await host.workspace_rebaseline(
+            str(tmp_path / "ws"), accept=False)
+        assert "+2 -1" in accepted.notice
+        assert "+2 -1" in rejected.notice
+
+    asyncio.run(go())
+
+
+def _resolved(value):
+    async def ready():
+        return value
+    return ready()
 
 
 def test_unexpected_errors_name_themselves() -> None:

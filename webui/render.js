@@ -69,35 +69,6 @@ function textLines(text) {
 }
 const lineCount = (text) => textLines(text).length;
 
-function diffCounts(oldText, newText) {
-  const a = textLines(oldText),
-    b = textLines(newText);
-  let start = 0;
-  while (start < a.length && start < b.length && a[start] === b[start]) start += 1;
-  let endA = a.length,
-    endB = b.length;
-  while (endA > start && endB > start && a[endA - 1] === b[endB - 1]) {
-    endA -= 1;
-    endB -= 1;
-  }
-  const midA = a.slice(start, endA),
-    midB = b.slice(start, endB);
-  if (!midA.length) return [midB.length, 0];
-  if (!midB.length) return [0, midA.length];
-  if (midA.length * midB.length > 250000) return [midB.length, midA.length];
-  let prev = new Uint32Array(midB.length + 1),
-    cur = new Uint32Array(midB.length + 1);
-  for (let i = 1; i <= midA.length; i += 1) {
-    for (let j = 1; j <= midB.length; j += 1) {
-      cur[j] = midA[i - 1] === midB[j - 1] ? prev[j - 1] + 1 : Math.max(prev[j], cur[j - 1]);
-    }
-    [prev, cur] = [cur, prev];
-    cur.fill(0);
-  }
-  const common = prev[midB.length];
-  return [midB.length - common, midA.length - common];
-}
-
 function editPairs(argsText) {
   const args = parseArgs(argsText);
   if (args) {
@@ -120,19 +91,6 @@ function editPairs(argsText) {
   return olds.map((old, i) => ({ old_string: old, new_string: news[i] || '' }));
 }
 
-function editTotals(argsText) {
-  let adds = 0,
-    dels = 0,
-    found = false;
-  for (const pair of editPairs(argsText)) {
-    const [a, d] = diffCounts(pair.old_string, pair.new_string);
-    adds += a;
-    dels += d;
-    found = true;
-  }
-  return found ? [adds, dels] : null;
-}
-
 function editDiffText(argsText) {
   const pairs = editPairs(argsText);
   if (!pairs.length) return '';
@@ -151,54 +109,20 @@ export function displayName(name) {
   return tool ? `${server} · ${tool}` : server;
 }
 
-export function toolDetail(name, argsText, outputText = '') {
-  const args = parseArgs(argsText);
-  const path = args && typeof args.path === 'string' ? args.path : partialString(argsText, 'path');
+/** The one-line argument a tool row shows. A settled call carries it from the
+ * host (`item.detail`); while its arguments are still streaming, only the
+ * cheap partial reads are available — the counts arrive with the call. */
+function liveDetail(name, argsText) {
+  const target = partialString(argsText, 'path');
   if (name === 'write_file') {
-    if (args && typeof args.content === 'string') return `+${lineCount(args.content)} ${args.path || ''}`.trim();
-    const partial = partialString(argsText, 'content', true);
-    if (partial) return `+${lineCount(partial)} ${path}`.trim();
-    return (args ? args.path : path) || '';
+    const content = partialString(argsText, 'content', true);
+    return content ? `+${lineCount(content)}` : target;
   }
-  if (name === 'edit_file') {
-    const totals = editTotals(argsText);
-    return `${totals && (totals[0] || totals[1]) ? `+${totals[0]} -${totals[1]}` : ''} ${path}`.trim();
-  }
-  if (name === 'read_file') {
-    const start = args?.start_line,
-      end = args?.end_line;
-    const range =
-      start !== undefined && start !== null
-        ? ` [${start}, ${end ?? '…'}]`
-        : end !== undefined && end !== null
-          ? ` […, ${end}]`
-          : '';
-    return `${path}${range}`.trim();
-  }
-  if (args) {
-    for (const key of [
-      'path',
-      'file_path',
-      'filename',
-      'command',
-      'query',
-      'url',
-      'pattern',
-      'name',
-      'prompt',
-      'message',
-    ]) {
-      if (typeof args[key] === 'string' && args[key]) return shorten(args[key], 80);
-    }
-    if (name.startsWith('mcp__') && Object.keys(args).length) return shorten(JSON.stringify(args), 72);
-    return '';
-  }
-  for (const key of ['path', 'file_path', 'command', 'query', 'url', 'pattern']) {
-    const value = partialString(argsText, key);
-    if (value) return shorten(value, 80);
-  }
+  if (name === 'run_bash' || name === 'bash') return partialString(argsText, 'command', true);
+  if (name === 'read_file' || name === 'edit_file') return target;
   return '';
 }
+const detailOf = (item) => shorten(item.detail ?? liveDetail(item.name, item.args), 80);
 
 // ------------------------------------------------------------ activity shapes
 // Every thought/tool call gets a shape. Thinking is a triangle in the theme's
@@ -356,7 +280,7 @@ function activitySummary(items) {
     const name = displayName(sole.name);
     const failed = !live && toolFailed(sole);
     const verb = live ? 'Running' : failed ? 'Failed' : 'Ran';
-    let detail = failed ? '' : toolDetail(sole.name, sole.args, sole.output);
+    let detail = failed ? '' : detailOf(sole);
     // The block's right cluster already carries the edit counts, the way a
     // row's did: the header only needs the path beside the tool's name.
     if (detail && (sole.name === 'edit_file' || sole.name === 'write_file')) {
@@ -381,7 +305,7 @@ function activityCurrent(item) {
   if (item.kind === 'thinking') return { name: thinkingText(item), detail: '' };
   return {
     name: `${STATUS_VERB[item.status] || ''}${displayName(item.name)}`,
-    detail: toolFailed(item) ? '' : toolDetail(item.name, item.args, item.output),
+    detail: toolFailed(item) ? '' : detailOf(item),
   };
 }
 
@@ -390,7 +314,7 @@ function shapeTitle(item) {
     if (!item.done) return 'thinking';
     return item.duration !== null ? `thought · ${formatDuration(item.duration)}` : 'thought';
   }
-  const detail = toolFailed(item) ? '' : toolDetail(item.name, item.args, item.output);
+  const detail = toolFailed(item) ? '' : detailOf(item);
   return `${displayName(item.name)}${detail ? ` · ${detail}` : ''}`;
 }
 
@@ -415,26 +339,17 @@ function activityPreviewText(item) {
 }
 
 // Line totals for every edit made inside one activity block: `+12 -3`, or null
-// when the block did not touch a file.
+// when the block did not touch a file. The counts are the host's (see
+// `withDerived`); a call still streaming its arguments has none yet.
 function activityLocStats(items) {
   let adds = 0,
     dels = 0,
     touched = false;
   for (const item of items) {
-    if (item.kind !== 'tool' || toolFailed(item)) continue;
-    if (item.name === 'edit_file') {
-      const totals = editTotals(item.args);
-      if (!totals) continue;
-      adds += totals[0];
-      dels += totals[1];
-      touched = true;
-    } else if (item.name === 'write_file') {
-      const args = parseArgs(item.args);
-      const content = args && typeof args.content === 'string' ? args.content : partialString(item.args, 'content', true);
-      if (!content) continue;
-      adds += lineCount(content);
-      touched = true;
-    }
+    if (item.kind !== 'tool' || toolFailed(item) || item.additions === undefined) continue;
+    adds += item.additions;
+    dels += item.deletions || 0;
+    if (item.additions || item.deletions) touched = true;
   }
   return touched ? { adds, dels } : null;
 }
@@ -1142,7 +1057,7 @@ class ActivityBlock {
       const failed = toolFailed(item);
       row.name.textContent = displayName(item.name);
       row.name.classList.toggle('failed', failed);
-      setRowDetail(row, failed ? '' : toolDetail(item.name, item.args, item.output), item.name, failed);
+      setRowDetail(row, failed ? '' : detailOf(item), item.name, failed);
       let text = item.status === STATUS.MAKING ? 'running' : failed ? 'failed' : item.usage ? formatUsage(item.usage) : '';
       const timer = this.toolTime(item);
       if (timer) text = text ? `${text} · ${timer}` : timer;

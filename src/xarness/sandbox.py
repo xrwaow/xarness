@@ -543,14 +543,9 @@ class SandboxConfig:
         if norm == CACHE_ANCHOR or norm.startswith(CACHE_ANCHOR + "/"):
             # The cache anchors _cache_binds_and_env mounts; a bind added
             # there belongs here too (tests check they agree).
-            home = Path.home()
             mounts += [
-                (f"{CACHE_ANCHOR}/uv", home / ".cache/uv"),
-                (f"{CACHE_ANCHOR}/uv-python", home / ".local/share/uv/python"),
-                (f"{CACHE_ANCHOR}/rustup", home / ".rustup"),
-                (f"{CACHE_ANCHOR}/cargo-bin", home / ".cargo/bin"),
-                (f"{CACHE_ANCHOR}/local-bin", home / ".local/bin"),
-                (CACHE_ANCHOR, sandbox_cache_root()),
+                (container, host)
+                for container, host, _read_only in self._cache_mounts()
             ]
         # Most specific first: a ref mounted inside the workspace, a cache
         # anchor over the cache root, or .venv over the workspace wins.
@@ -631,6 +626,21 @@ class SandboxConfig:
                 args += ["--ro-bind", link, link]
         return args
 
+    def _cache_mounts(self) -> tuple[tuple[str, Path, bool], ...]:
+        """The ``/cache`` binds: ``(container path, host path, read_only)``.
+
+        The one table ``_cache_binds_and_env`` and :meth:`host_path` both
+        read, so a mount added in one cannot go missing from the other."""
+        home = Path.home()
+        return (
+            (CACHE_ANCHOR, sandbox_cache_root(), False),
+            (f"{CACHE_ANCHOR}/uv", home / ".cache/uv", False),
+            (f"{CACHE_ANCHOR}/uv-python", home / ".local/share/uv/python", True),
+            (f"{CACHE_ANCHOR}/rustup", home / ".rustup", True),
+            (f"{CACHE_ANCHOR}/cargo-bin", home / ".cargo/bin", True),
+            (f"{CACHE_ANCHOR}/local-bin", home / ".local/bin", True),
+        )
+
     def _cache_binds_and_env(self) -> list[str]:
         """Shared toolchain state, bound under the neutral CACHE_ANCHOR (see
         the CACHE_ANCHOR note for why never at a host path). Sources are the
@@ -642,7 +652,20 @@ class SandboxConfig:
         installs therefore lands in the writable caches."""
         root = sandbox_cache_root()
         anchor = CACHE_ANCHOR
-        argv = ["--bind", str(root), anchor]
+        mounts = {
+            container: (host, read_only)
+            for container, host, read_only in self._cache_mounts()
+        }
+        argv: list[str] = []
+        for container, (host, read_only) in mounts.items():
+            if read_only:
+                if not host.is_dir():
+                    continue
+            else:
+                host.mkdir(parents=True, exist_ok=True)
+            argv += [
+                "--ro-bind" if read_only else "--bind", str(host), container,
+            ]
         for var, sub in (
             ("PIP_CACHE_DIR", "pip"),
             ("CARGO_HOME", "cargo"),
@@ -661,9 +684,6 @@ class SandboxConfig:
         # CACHE_ANCHOR); /tmp is the container's own writable tmpfs.
         argv += ["--setenv", "HOME", "/tmp"]
         # uv's cache is the host's own (~/.cache/uv), bound read-write.
-        host_uv_cache = Path.home() / ".cache" / "uv"
-        host_uv_cache.mkdir(parents=True, exist_ok=True)
-        argv += ["--bind", str(host_uv_cache), f"{anchor}/uv"]
         argv += ["--setenv", "UV_CACHE_DIR", f"{anchor}/uv"]
         # uv's project env lives outside the workspace, keyed by the
         # workspace path: the project's own .venv has absolute paths baked
@@ -684,9 +704,8 @@ class SandboxConfig:
         # read-only: discovery works, installs of new interpreters would
         # need write access and fail — the writable UV_CACHE_DIR and
         # UV_PROJECT_ENVIRONMENT cover everything uv must write.
-        host_python_dir = Path.home() / ".local" / "share" / "uv" / "python"
+        host_python_dir = mounts[f"{anchor}/uv-python"][0]
         if host_python_dir.is_dir():
-            argv += ["--ro-bind", str(host_python_dir), f"{anchor}/uv-python"]
             argv += ["--setenv", "UV_PYTHON_INSTALL_DIR", f"{anchor}/uv-python"]
         # Pin the interpreter to the host venv's so the wheels already in the
         # host cache fit (e.g. host on 3.13 while the sandbox's default
@@ -715,10 +734,8 @@ class SandboxConfig:
         # themselves and other user-installed tools (uv, pip) come from the
         # host bin dirs, bound read-only and prepended to PATH — the
         # inherited PATH names host paths that do not exist in here.
-        home = Path.home()
-        host_rustup = home / ".rustup"
+        host_rustup = mounts[f"{anchor}/rustup"][0]
         if host_rustup.is_dir():
-            argv += ["--ro-bind", str(host_rustup), f"{anchor}/rustup"]
             argv += ["--setenv", "RUSTUP_HOME", f"{anchor}/rustup"]
         path_prepend: list[str] = []
         # The shim goes FIRST, ahead of every real bin dir (including the
@@ -728,14 +745,12 @@ class SandboxConfig:
         # PATH-stripping lookup found itself again and exec'd in a loop.
         if self.git_shim:
             path_prepend.append(f"{anchor}/{GIT_SHIM_DIR}")
-            _write_git_shim(sandbox_cache_root() / GIT_SHIM_DIR)
-        cargo_bin = home / ".cargo" / "bin"
+            _write_git_shim(root / GIT_SHIM_DIR)
+        cargo_bin = mounts[f"{anchor}/cargo-bin"][0]
         if cargo_bin.is_dir():
-            argv += ["--ro-bind", str(cargo_bin), f"{anchor}/cargo-bin"]
             path_prepend.append(f"{anchor}/cargo-bin")
-        local_bin = home / ".local" / "bin"
+        local_bin = mounts[f"{anchor}/local-bin"][0]
         if local_bin.is_dir():
-            argv += ["--ro-bind", str(local_bin), f"{anchor}/local-bin"]
             path_prepend.append(f"{anchor}/local-bin")
         # PATH is always set: --clearenv left none, and the inherited one
         # names host paths that do not exist in here. /usr is bound
@@ -1025,8 +1040,9 @@ class SandboxSession:
 
     async def _ensure_started(self) -> None:
         argv = self._config.build_argv(["/bin/sh"])
-        # The shim only affects the unsandboxed shell's env, not its argv.
-        key = (argv, self._config.use_sandbox and self._config.git_shim)
+        # The shim only affects the unsandboxed shell's env, not its argv;
+        # in a container the argv already names it on PATH.
+        key = (argv, not self._config.use_sandbox and self._config.git_shim)
         if self._proc is not None and self._proc.returncode is None:
             if self._argv == key:
                 return
@@ -1036,7 +1052,7 @@ class SandboxSession:
             # close() drops the empty mountpoint dirs it created in the
             # worktree, so the argv has to be rebuilt after it.
             argv = self._config.build_argv(["/bin/sh"])
-            key = (argv, self._config.use_sandbox and self._config.git_shim)
+            key = (argv, not self._config.use_sandbox and self._config.git_shim)
         self._argv = key
         # Container mode sets PYTHONUNBUFFERED via --setenv (--clearenv drops
         # an inherited value); unsandboxed mode has no bwrap, so hand it to

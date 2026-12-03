@@ -237,7 +237,7 @@ class TestPersistence(unittest.TestCase):
         att = _attachment("shot.png", b"hi")
         message = _user_message("see attached", [att])
         payload = Snapshot(
-            messages=[message], status={"state": "idle"},
+            page={"messages": [message]}, status={"state": "idle"},
         ).model_dump_json()
         self.assertNotIn(att.data_b64, payload)
         self.assertIn(att.id, payload)

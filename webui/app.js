@@ -42,7 +42,6 @@ const THEMES = {
   'ayu-darker': { mode: 'dark', swatches: ['#121212', '#bfbdb6', '#d2a6fe', '#aad84c', '#ef7177'] },
   'one-light': { mode: 'light', swatches: ['#fafafa', '#000000', '#7c4dff', '#50a14f', '#e45649'] },
 };
-const DIFF_BADGE = { mine: 'agent', agent: 'agent', auto: 'auto', drift: 'drift' };
 /** A `<button>` row with one `<span>` per class, built on first sight. */
 const diffRowNode = (node, cls, parts) =>
   node ?? el('button', { class: cls, type: 'button' }, ...parts.map((part) => el('span', { class: part })));
@@ -62,14 +61,6 @@ const commandRow = (command) => ({
 // ---------------------------------------------------------------- /tools
 const MCP_SCOPE_NEXT = { off: 'global', global: 'workspace', workspace: 'off' };
 const MCP_SCOPE_WORD = { off: 'off', global: 'on (global)', workspace: 'on (workspace)' };
-
-/** The name shown for a model: the tail of its id plus the reasoning
- * effort, e.g. `deepseek-v4.1-flash-1017:medium`. */
-function modelLabel(status) {
-  const id = String(status.model_id || status.model_name || '').split('/').pop(),
-    effort = status.cot_strength || 'medium';
-  return id ? `${id}:${effort}` : '';
-}
 
 function shorten(text, limit = 60) {
   const clean = String(text ?? '')
@@ -281,7 +272,6 @@ class App {
       // One DOM node per diff row, keyed by what it shows (see renderDiffBar).
       diffNodes: new Map(),
       diffScope: 'all',
-      diffScopePending: null,
       ask: null,
       faviconCanvas: null,
       faviconBase: null,
@@ -294,7 +284,6 @@ class App {
       draining: false,
       pendingItem: null,
       pendingSeq: 0,
-      phase: 'idle',
       historyOffset: 0,
       hasEarlier: false,
       loadingEarlier: false,
@@ -1121,10 +1110,8 @@ class App {
     this.setHash(name);
     // The pushed listing row paints the header until the snapshot lands.
     this.status = null;
-    this.pending = this.sessions.find((entry) => entry.name === name) || null;
     this.renderChrome();
     this.resetDiff();
-    this.diffScopePending = null;
     this.renderDiffBar();
     this.setHistory();
     this.setConn('connecting');
@@ -1221,11 +1208,9 @@ class App {
     this.session = null;
     this.view.session = '';
     this.status = null;
-    this.pending = null;
     this.setHash(null);
     this.resetDiff();
     this.ask = null;
-    this.phase = 'idle';
     this.setHistory();
     this.pendingItem = null;
     this.hintItems = [];
@@ -1508,11 +1493,9 @@ class App {
 
   loadSnapshot(snapshot, keepStatus = false) {
     this.status = snapshot.status || (keepStatus ? this.status : null);
-    this.pending = null;
-    // A snapshot is the newest window (an older host sends no fields: all of it).
-    this.setHistory(snapshot.message_offset || 0, !!snapshot.has_more);
+    // A snapshot is the newest window (an older host sends no page: all of it).
+    this.setHistory(snapshot.page?.start || 0, !!snapshot.page?.has_more);
     this.view.renderAll(this.transcript.load(snapshot));
-    this.phase = 'idle';
     this.pendingItem = null;
     this.hintItems = [];
     this.syncCompacting(this.status?.state || 'idle');
@@ -1596,9 +1579,6 @@ class App {
     const type = event?.type;
     if (type === 'status_changed') {
       this.status = event.status;
-      const pending = this.diffScopePending;
-      if (pending && event.status.view?.diff_scope === pending) this.diffScopePending = null;
-      else if (pending) this.status.view = { ...event.status.view, diff_scope: pending };
       this.renderStatus();
       this.renderBars();
       this.renderInfo();
@@ -1617,10 +1597,6 @@ class App {
     if (type === 'history_replaced') {
       this.loadSnapshot(event.snapshot, true);
       this.addLine(this.historyText(event));
-      return;
-    }
-    if (type === 'checkpoints_changed') {
-      this.refreshDiff();
       return;
     }
     if (type === 'ask_resolved') {
@@ -1691,7 +1667,6 @@ class App {
       const label = phase === 'compacting' ? 'Compacting' : 'Processing';
       if (this.pendingItem && this.pendingItem.label === label) return;
       this.dropPending();
-      this.phase = phase;
       this.pendingSeq += 1;
       this.pendingItem = {
         id: -this.pendingSeq,
@@ -1705,13 +1680,14 @@ class App {
       this.scheduleScroll();
       return;
     }
-    this.phase = phase === 'streaming' ? 'streaming' : 'idle';
     this.dropPending();
   }
 
   syncCompacting(state) {
-    if (state === 'compacting') this.setPhase('compacting');
-    else if (this.phase === 'compacting') this.setPhase('idle');
+    // The strip itself is the state: no separate flag to keep in step.
+    if (state === 'compacting') {
+      if (this.pendingItem?.label !== 'Compacting') this.setPhase('compacting');
+    } else if (this.pendingItem?.label === 'Compacting') this.setPhase('idle');
   }
 
   removeItem(item) {
@@ -1881,31 +1857,17 @@ class App {
   // -------------------------------------------------------------- status
   get viewStatus() {
     if (this.status) return this.status;
-    // Between a tap and its snapshot, the pushed listing row stands in: the
-    // title, model, folder and state are known before the transcript is.
-    const config = this.config,
-      pending = this.pending,
-      target = pending?.model || this.draftModel || config?.default_model || null;
-    const entry = (config?.models || []).find((model) => model.name === target);
+    // The host's draft status: the client only overlays what it owns
+    // (pre-session mode and workspace) and the pushed listing row, so the
+    // model/context fields are the server's numbers either way.
+    const pending = this.sessions.find((entry) => entry.name === this.session) || null,
+      draft = this.config?.draft || {};
     return {
+      ...draft,
       state: pending?.state === 'compacting' ? 'compacting' : pending && !['idle', 'saved'].includes(pending.state) ? 'running' : 'idle',
       mode: this.draftMode,
-      model_name: target || '',
-      model_id: entry?.model_id || '',
-      cot_strength: entry?.cot_strength || 'medium',
-      max_context: entry?.max_context || 128000,
-      context_limit: entry?.context_limit || entry?.max_context || 128000,
-      supports_vision: entry?.supports_vision || false,
-      sandbox_name: config?.default_sandbox || null,
       workspace: pending?.workspace || this.startWorkspace(),
-      usage_total: { input_tokens: 0, output_tokens: 0 },
-      last_usage: { input_tokens: 0, output_tokens: 0, reasoning_tokens: 0 },
-      queued: [],
-      pending_ask: null,
       clients_attached: pending?.clients_attached || 0,
-      filter_list: [],
-      refs: [],
-      tools: [],
       view: { diff_scope: this.diffScope },
     };
   }
@@ -1922,8 +1884,8 @@ class App {
     const status = this.viewStatus;
     this.syncFavicon();
     const used = (status.last_usage?.input_tokens || 0) + (status.last_usage?.output_tokens || 0);
-    const max = status.context_limit || status.max_context || 0,
-      label = modelLabel(status);
+    const max = status.context_limit || 0,
+      label = status.model_label || '';
     const totalIn = status.usage_total?.input_tokens || 0,
       totalOut = status.usage_total?.output_tokens || 0;
     const bar = byId('statusbar');
@@ -1973,7 +1935,7 @@ class App {
 
   renderInfo() {
     const status = this.viewStatus;
-    const label = modelLabel(status);
+    const label = status.model_label || '';
     const rows = [
       ['session', shortName(this.session) || 'new (not started)'],
       ['workspace', status.workspace || 'host cwd'],
@@ -2254,7 +2216,7 @@ class App {
         (info.files || []).some((file) => file.path === path) || (info.groups || []).some((group) => group.prefix === path);
       if (!listed) this.diffPatch = null;
     }
-    if (this.status?.view?.diff_scope && !this.diffScopePending) this.diffScope = this.status.view.diff_scope;
+    if (this.status?.view?.diff_scope) this.diffScope = this.status.view.diff_scope;
     if (!this.diffPatch) this.renderDiffView();
     this.renderDiffBar();
   }
@@ -2352,7 +2314,8 @@ class App {
     this.diffHead.setAttribute('aria-expanded', String(this.diffOpen));
     this.diffHead.title = this.diffOpen ? 'Hide the pending file list' : 'Show the pending file list';
     this.diffLabel.textContent = label;
-    this.diffIgnored.textContent = info.ignored_files ? ` · ${info.ignored_files} ignored` : '';
+    const ignored = (info.groups || []).reduce((total, group) => total + (group.files || 0), 0);
+    this.diffIgnored.textContent = ignored ? ` · ${ignored} ignored` : '';
     if (this.diffScopeSig !== scope) {
       this.diffScopeSig = scope;
       const chip = scope === 'all' ? [['hi', 'age'], ['dim', 'nt']] : [['hi', 'agent']];
@@ -2364,11 +2327,10 @@ class App {
       this.setChildren(this.diffList, []);
       return;
     }
-    const sectionOf = (kind) => (kind === 'mine' || kind === 'agent' ? 'agent' : kind);
     const sections = scope === 'all' ? ['auto', 'drift'] : ['agent', 'auto', 'drift'];
-    const sectionFiles = (section) => files.filter((file) => sectionOf(file.kind) === section && !isInline(file));
+    const sectionFiles = (section) => files.filter((file) => file.section === section && !isInline(file));
     const sectionGroups = (section) =>
-      groups.filter((group) => sectionOf(group.kind) === section && !isInline(group));
+      groups.filter((group) => group.section === section && !isInline(group));
     const leadingFiles = files.filter(isInline),
       leadingGroups = groups.filter(isInline);
     const columnWidth = (field, sign) => {
@@ -2418,8 +2380,7 @@ class App {
   diffRow(file, node = null) {
     node = diffRowNode(node, 'diff-row', ['path', 'new', 'shared', 'badge', 'adds', 'dels']);
     const [path, isNew, shared, badge, adds, dels] = node.children,
-      kind = file.kind === 'mine' ? 'mine' : file.kind,
-      share = file.author === null && file.authors?.length > 1;
+      kind = file.kind;
     node.title = file.path;
     node.onclick = () => this.openPatch(file.path, file.author ?? null);
     if (this.diffPatch?.path === file.path) node.setAttribute('aria-current', 'true');
@@ -2427,10 +2388,10 @@ class App {
     path.textContent = file.path;
     isNew.textContent = 'new';
     isNew.hidden = !file.is_new;
-    shared.hidden = !share;
-    if (share) shared.textContent = String(file.authors.length);
+    shared.hidden = !file.shared;
+    if (file.shared) shared.textContent = String(file.shared);
     badge.className = `badge ${kind}`;
-    badge.textContent = DIFF_BADGE[file.kind] || file.kind;
+    badge.textContent = file.section;
     adds.textContent = `+${file.additions || 0}`;
     dels.textContent = `-${file.deletions || 0}`;
     return node;
@@ -2445,7 +2406,7 @@ class App {
     else node.removeAttribute('aria-current');
     path.textContent = group.prefix;
     badge.className = `badge ${group.kind}`;
-    badge.textContent = DIFF_BADGE[group.kind] || group.kind;
+    badge.textContent = group.section;
     count.textContent = `${group.files} files`;
     return node;
   }
@@ -2559,11 +2520,14 @@ class App {
       // create request); the workspace endpoint builds its rows anyway.
       return this.refreshDiff();
     }
-    this.diffScopePending = scope;
     try {
-      await api.command(this.session, { type: 'set_view_state', view: { diff_scope: scope } });
+      const result = await api.command(
+        this.session, { type: 'set_view_state', view: { diff_scope: scope } });
+      this.diffScope = result?.view?.diff_scope || scope;
+      // Record the host's answer before refreshDiff reads status, or a
+      // status event still in flight would put the old scope back.
+      if (this.status) this.status.view = { ...(this.status.view || {}), diff_scope: this.diffScope };
     } catch (error) {
-      this.diffScopePending = null;
       this.diffScope = this.status?.view?.diff_scope || 'all';
       this.addLine(error.message, 'error');
       this.renderDiffBar();

@@ -13,13 +13,13 @@ from typing import Annotated, Literal, Union
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
-from ..conversation import Message, ToolStatus, TurnStats, Usage
+from ..conversation import Message, ToolDerived, ToolStatus, TurnStats, Usage
 from .views import DiffInfo, SessionSummary, Snapshot, Status
 
 # Bumped whenever a wire model changes shape incompatibly. The client's
 # connect-time check shuts down a stale host rather than sending it a
 # command its older command union would reject with a 422.
-PROTOCOL_VERSION = 25
+PROTOCOL_VERSION = 26
 
 # Error convention: every route fails with HTTP 4xx (400 bad request, 404
 # missing session/path), commands included — a rejected command raises
@@ -86,13 +86,15 @@ class ToolCallArgumentsDelta(EventBase):
     text: str
 
 
-class ToolCallArgumentsDone(EventBase):
-    """Arguments fully received for one call — safe to parse and execute."""
+class ToolCallArgumentsDone(ToolDerived, EventBase):
+    """Arguments fully received for one call — safe to parse and execute.
+
+    Carries the same derived ``detail``/``additions``/``deletions`` a stored
+    :class:`~xarness.conversation.ToolCall` does, so a client's live row shows
+    the host's numbers instead of counting the edit itself."""
 
     type: Literal["tool_call_arguments_done"] = "tool_call_arguments_done"
     call_id: str
-    name: str
-    arguments_json: str
 
 
 class RoundComplete(EventBase):
@@ -158,11 +160,10 @@ class ToolFinished(EventBase):
 
 
 class MessageAdded(EventBase):
-    """A message landed in the history. The only way a user message reaches
-    any client — there is no local echo, so the sender renders it exactly
-    like everyone else. Assistant/tool messages ride along so a client that
-    missed the stream deltas still gets the authoritative copy (id, timing,
-    usage) before the next snapshot."""
+    """A user message landed in the history: the only way it reaches any
+    client (there is no local echo, so the sender renders it exactly like
+    everyone else). Assistant/tool messages are built from the stream
+    deltas and the next snapshot, not from this event."""
 
     type: Literal["message_added"] = "message_added"
     message: Message
@@ -186,6 +187,11 @@ class HistoryReplaced(EventBase):
     """The conversation was rewritten (a compaction, a rollback, or a
     tracking rebaseline); clients re-render from the attached snapshot.
 
+    The snapshot carries the newest history *page*, not the whole
+    transcript: a client that renders in one shot (the TUI) fetches the
+    full history itself, one that pages (the webui) loads older turns on
+    demand.
+
     Carries the structured outcome of the rewrite so clients render it
     without parsing prose."""
 
@@ -203,16 +209,6 @@ class HistoryReplaced(EventBase):
     reverted: int = 0
     resend: bool = False
     note: Literal["reverted", "no_edits", "no_tracking"] = "reverted"
-
-
-class CheckpointsChanged(EventBase):
-    """The workspace was rebaselined (accept/reject) but NO message changed —
-    clients refresh the diff/pending view and status, not the transcript. A full ``HistoryReplaced`` (snapshot attached) is
-    reserved for rewrites that actually changed history: rollback and
-    compaction."""
-
-    type: Literal["checkpoints_changed"] = "checkpoints_changed"
-    reason: Literal["accept", "reject"] = "accept"
 
 
 class AskResolved(EventBase):
@@ -260,7 +256,6 @@ HostEvent = (
     | StatusChanged
     | Notice
     | HistoryReplaced
-    | CheckpointsChanged
     | AskResolved
     | DiffChanged
     | TurnEnded

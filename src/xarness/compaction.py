@@ -22,6 +22,7 @@ from typing import Any
 from .client import StreamClient
 from .conversation import (
     SUMMARY_PREFIX,
+    AssistantMessage,
     Conversation,
     Message,
     Usage,
@@ -58,8 +59,13 @@ def context_tokens(
     estimated_from = len(messages) - 1
     total = 0
     for index in range(len(messages) - 1, -1, -1):
-        if (usage := getattr(messages[index], "usage", None)) is not None:
-            total = usage.context_tokens(keep_reasoning)
+        message = messages[index]
+        # Only an assistant round's usage describes the prompt the provider
+        # counted. A ToolMessage also carries ``usage`` — a subagent's
+        # cumulative multi-round spend, not this conversation's context.
+        if (isinstance(message, AssistantMessage)
+                and message.usage is not None):
+            total = message.usage.context_tokens(keep_reasoning)
             estimated_from = index
             break
     return total + sum(

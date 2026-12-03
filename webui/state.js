@@ -13,6 +13,11 @@ export const STATUS = {
 export const MAX_LIVE_TOOL_OUTPUT = 65536;
 let nextId = 1;
 const item = (kind, props) => ({ id: nextId++, kind, ...props });
+// The per-turn footer: a live TurnEnded and a replayed last answer carry the
+// same stats, so both build the item here.
+const footerItem = (stats) => item('footer', {
+  total: stats.total, busy: stats.busy, idle: stats.idle, usage: stats.usage,
+});
 const userItem = (m) =>
   item('user', { text: messageText(m), images: imageRefs(m), messageId: m.id || null, armed: false });
 const thinkingItem = (text, props = {}) =>
@@ -20,6 +25,15 @@ const thinkingItem = (text, props = {}) =>
 const answerItem = (props = {}) => item('answer', { chunks: [], live: '', finalized: false, ...props });
 const toolItem = (callId, name, args = '') =>
   item('tool', { callId, name, args, output: '', status: STATUS.MAKING, expanded: false, usage: null });
+// The host derives a tool row's one-line detail and its +/− counts; a stored
+// call and the live arguments-done event carry the same figures, so neither
+// client counts an edit itself.
+const withDerived = (tool, call) => {
+  tool.detail = call.detail;
+  tool.additions = call.additions || 0;
+  tool.deletions = call.deletions || 0;
+  return tool;
+};
 
 export function formatDuration(seconds) {
   const v = Number(seconds) || 0;
@@ -71,7 +85,7 @@ function turnSummaries(messages) {
     const turn = messages.slice(start, n + 1 < starts.length ? starts[n + 1] : messages.length);
     const last = [...turn].reverse().find((m) => m.role === 'assistant');
     const stats = last?.timing?.stats;
-    if (stats) summaries.set(last, { total: stats.total, busy: stats.busy, idle: stats.idle, usage: stats.usage });
+    if (stats) summaries.set(last, stats);
   });
   return summaries;
 }
@@ -85,7 +99,7 @@ export class Transcript {
     this.cancelled = false;
   }
 
-  load(snapshot, lazy = snapshot?.slim === true) {
+  load(snapshot, lazy = snapshot?.page?.slim === true) {
     this.startRound();
     // A snapshot may be just the newest window; building it like any page and
     // filling this.toolBlocks keeps its indexes global (and the live round
@@ -93,7 +107,8 @@ export class Transcript {
     // and most reasoning are fetched per round on expand.
     const live = snapshot?.status?.state === 'running';
     this.items = this.buildMessages(
-      snapshot?.messages || [], live, this.toolBlocks, snapshot?.message_offset || 0, lazy,
+      snapshot?.page?.messages || [], live, this.toolBlocks,
+      snapshot?.page?.start || 0, lazy,
     );
     this.loadPartial(snapshot?.partial_round);
     return this.items;
@@ -136,6 +151,7 @@ export class Transcript {
       if (!call) continue;
       item.args = call.arguments_json || '';
       item.argsLoaded = true;
+      withDerived(item, call);
       if (result && content) {
         item.status = toolStatusOf(result.status);
         item.output = result.content || '';
@@ -176,6 +192,7 @@ export class Transcript {
     }
     for (const call of message.tool_calls || []) {
       const tool = toolItem(call.call_id, call.name, call.arguments_json || '');
+      if (!lazy) withDerived(tool, call);
       tool.msgIndex = index;
       tool.argsLoaded = !lazy;
       tool.outputLoaded = !lazy;
@@ -196,7 +213,7 @@ export class Transcript {
     // Same rule as the live reducer: the round's spend sits on its thought, or
     // on the last call it asked for when it thought nothing.
     if (roundOwner && !roundOwner.roundUsage) roundOwner.roundUsage = roundUsage;
-    if (summary) items.push(item('footer', { ...summary }));
+    if (summary) items.push(footerItem(summary));
   }
 
   loadPartial(partial) {
@@ -282,12 +299,7 @@ export class Transcript {
       if (this.cancelled) return [];
       const changed = this.cancel();
       if (event.stats) {
-        const footer = item('footer', {
-          total: event.stats.total,
-          busy: event.stats.busy,
-          idle: event.stats.idle,
-          usage: event.stats.usage,
-        });
+        const footer = footerItem(event.stats);
         this.items.push(footer);
         changed.push(footer);
       }
@@ -333,6 +345,7 @@ export class Transcript {
       if (!tool) return [];
       if (event.name) tool.name = event.name;
       tool.args = event.arguments_json || '';
+      withDerived(tool, event);
       return [tool];
     }
     if (type === 'tool_output_delta') {

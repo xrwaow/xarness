@@ -12,6 +12,7 @@ from typing import Annotated, Literal, Union
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from ..config import McpServerSpec
 from ..images import ImageRef
 from .views import McpScope, Mode, ViewState
 
@@ -126,20 +127,15 @@ class SetMcpToolEnabled(CommandBase):
     enabled: bool
 
 
-class AddMcpServer(CommandBase):
+class AddMcpServer(McpServerSpec):
     """Add and start one MCP server, persisted to the config.
 
-    A server is either a stdio command or a remote URL; exactly one of
-    ``command``/``url`` is set."""
+    The transport fields (and their validation) are the config's own
+    :class:`~xarness.config.McpServerSpec`: a command that parses is exactly
+    one :class:`McpServerSettings` accepts."""
 
     type: Literal["add_mcp_server"] = "add_mcp_server"
     name: str
-    command: str | None = None
-    args: list[str] = Field(default_factory=list)
-    url: str | None = None
-    env: dict[str, str] = Field(default_factory=dict)
-    cwd: str | None = None
-    timeout: float = 120.0
 
 
 Command = Annotated[
@@ -176,6 +172,9 @@ class CommandResult(BaseModel):
     # rollback: what the input box gets back
     user_text: str | None = None
     images: list[ImageRef] | None = None
+    # set_view_state: the state now saved, so the issuer need not wait for
+    # the broadcast or keep a pending copy of its click.
+    view: ViewState | None = None
 
 
 class DeleteResult(BaseModel):

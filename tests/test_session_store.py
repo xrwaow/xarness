@@ -288,8 +288,8 @@ def test_tool_calls_persist_in_internal_shape(tmp_path, monkeypatch) -> None:
     ]
 
 
-def test_schema_4_rows_are_imported(tmp_path, monkeypatch) -> None:
-    """Opening an old database once rewrites its rows in place: the git
+def test_schema_4_rows_are_migrated_on_load(tmp_path, monkeypatch) -> None:
+    """Loading an old row applies the stepwise migration in memory: the git
     block is dropped and parent_id appears."""
     import sqlite3
 
@@ -315,10 +315,6 @@ def test_schema_4_rows_are_imported(tmp_path, monkeypatch) -> None:
     loaded = session_store.load_state("old")
     assert loaded.schema_version == session_store.SCHEMA_VERSION
     assert loaded.parent_id is None
-    with session_store.connection() as db:
-        (schema,) = db.execute(
-            "SELECT schema FROM sessions WHERE name = 'old'").fetchone()
-    assert schema == session_store.SCHEMA_VERSION
 
 
 def test_unsupported_schemas_are_rejected(tmp_path, monkeypatch) -> None:
@@ -344,9 +340,10 @@ def test_unsupported_schemas_are_rejected(tmp_path, monkeypatch) -> None:
     with pytest.raises(ValueError, match="not supported"):
         session_store.load_state("future")
 
+    # A known older schema migrates instead of failing.
     plant("old", session_store.SCHEMA_VERSION - 1)
-    with pytest.raises(ValueError, match="not supported"):
-        session_store.load_state("old")
+    assert session_store.load_state("old").schema_version == (
+        session_store.SCHEMA_VERSION)
 
 
 def test_meta_written_and_removed(tmp_path, monkeypatch) -> None:
@@ -444,7 +441,7 @@ def test_turns_persist_in_the_state_row_not_the_messages(tmp_path, monkeypatch) 
     loaded = session_store.load_state("s")
     turn = loaded.conversation.turns[user.id]
     assert turn.before_tree == "abc"
-    assert turn.closed is False
+    assert turn.after_tree is None
 
 
 def test_reads_never_create_the_database(tmp_path, monkeypatch) -> None:
@@ -470,7 +467,7 @@ def test_reads_never_create_the_database(tmp_path, monkeypatch) -> None:
 
 def test_change_workspace_ref_adds_and_removes(tmp_path, monkeypatch) -> None:
     from xarness import workspace as workspace_mod
-    from xarness.errors import RefError
+    from xarness.errors import SessionError
 
     monkeypatch.setattr(session_store, "SESSIONS_DIR", tmp_path / "db")
     notes = tmp_path / "notes"
@@ -484,7 +481,119 @@ def test_change_workspace_ref_adds_and_removes(tmp_path, monkeypatch) -> None:
     assert specs == [str(notes.resolve())]
     specs, _ = workspace_mod.change_workspace_ref(tmp_path, "notes", add=False)
     assert specs == []
-    with pytest.raises(RefError):
+    with pytest.raises(SessionError):
         workspace_mod.change_workspace_ref(tmp_path, "missing", add=True)
-    with pytest.raises(RefError):
+    with pytest.raises(SessionError):
         workspace_mod.change_workspace_ref(tmp_path, "notes", add=False)
+
+
+def test_schema_5_checkpoints_drop_the_epoch_on_load(tmp_path, monkeypatch) -> None:
+    """A schema-5 checkpoint carried an epoch. It is dropped on load and no
+    baseline is invented, so old turns read as non-revertible (conservative:
+    their trees may be gone)."""
+    monkeypatch.setattr(session_store, "SESSIONS_DIR", tmp_path)
+    conversation = Conversation()
+    user = conversation.add(user_message("hi"))
+    conversation.begin_turn(user, "abc")
+    conversation.turns[user.id].after_tree = "def"
+    _save("s", session_store.StoredSession(conversation=conversation))
+    with session_store.connection() as db:
+        (state_json,) = db.execute(
+            "SELECT state FROM sessions WHERE name = 's'").fetchone()
+        state = json.loads(state_json)
+        state["turns"][user.id].update({"epoch": 3, "closed": True})
+        state["turns"][user.id].pop("baseline_tree", None)
+        db.execute(
+            "UPDATE sessions SET schema = 5, state = ? WHERE name = 's'",
+            (json.dumps(state),),
+        )
+
+    loaded = session_store.load_state("s").conversation
+    turn = loaded.turns[user.id]
+    assert (turn.before_tree, turn.after_tree) == ("abc", "def")
+    assert loaded.turn_checkpoints(baseline_tree="any") == []
+
+
+def test_migrate_upgrades_before_a_readonly_read(tmp_path, monkeypatch) -> None:
+    """Reads never migrate on their own, so a host calls ``migrate`` once at
+    startup; without it an old file's new columns would read as absent."""
+    import sqlite3
+
+    from xarness import workspace as workspace_mod
+
+    monkeypatch.setattr(session_store, "SESSIONS_DIR", tmp_path)
+    connection = sqlite3.connect(tmp_path / "sessions.db")
+    connection.executescript(
+        "CREATE TABLE workspaces (root TEXT PRIMARY KEY,"
+        " state TEXT NOT NULL, refs TEXT NOT NULL,"
+        " settings TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL);"
+    )
+    with connection:
+        connection.execute(
+            "INSERT INTO workspaces VALUES (?, ?, ?, ?, ?)",
+            ("/w", json.dumps({"baseline_tree": "b" * 40,
+                                "head_tree": "h" * 40}), "[]", "{}", ""),
+        )
+    connection.close()
+
+    assert workspace_mod._row(Path("/w")) is None  # old columns
+    session_store.migrate()
+    row = workspace_mod._row(Path("/w"))
+    assert row is not None and (row[0], row[1]) == ("b" * 40, "h" * 40)
+
+
+def test_old_workspace_blobs_migrate_to_columns_and_excludes(
+    tmp_path, monkeypatch,
+) -> None:
+    """An existing database's JSON workspace state and JSON event rows are
+    split into the new tables once, when the schema is created."""
+    import sqlite3
+
+    from xarness import workspace as workspace_mod
+
+    monkeypatch.setattr(session_store, "SESSIONS_DIR", tmp_path)
+    connection = sqlite3.connect(tmp_path / "sessions.db")
+    connection.executescript(
+        "CREATE TABLE workspaces (root TEXT PRIMARY KEY,"
+        " state TEXT NOT NULL, refs TEXT NOT NULL,"
+        " settings TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL);"
+        "CREATE TABLE workspace_events (root TEXT NOT NULL,"
+        " seq INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY (root, seq));"
+    )
+    with connection:
+        connection.execute(
+            "INSERT INTO workspaces VALUES (?, ?, ?, ?, ?)",
+            ("/w", json.dumps({
+                "baseline_tree": "b" * 40, "head_tree": "h" * 40, "epoch": 7,
+                "auto": ["dist"], "oversized": ["big.bin"],
+                "binary": {"img.png": [3, 4]},
+            }), '["/notes.md"]', "{}", ""),
+        )
+        connection.execute(
+            "INSERT INTO workspace_events VALUES (?, ?, ?)",
+            ("/w", 1, json.dumps({
+                "session": "s", "tool": "edit_file", "turn": "t",
+                "paths": ["a.py"], "auto": [], "writes": [["a.py", None, "x"]],
+            })),
+        )
+    connection.close()
+
+    with session_store.connection() as db:  # opens, migrating on the way
+        assert db.execute(
+            "SELECT baseline_tree, head_tree FROM workspaces").fetchone() == (
+                "b" * 40, "h" * 40)
+        assert sorted(db.execute(
+            "SELECT path, kind, size, mtime_ns FROM workspace_excludes"
+        ).fetchall()) == [
+            ("big.bin", "oversized", 0, 0),
+            ("dist", "auto", 0, 0),
+            ("img.png", "binary", 3, 4),
+        ]
+        assert "state" not in {
+            row[1] for row in db.execute("PRAGMA table_info(workspaces)")}
+
+    assert workspace_mod.load_workspace_refs("/w") == ["/notes.md"]
+    (event,) = workspace_mod._read_events(Path("/w"))
+    assert (event.session, event.tool, event.turn) == ("s", "edit_file", "t")
+    assert event.paths == ("a.py",)
+    assert event.writes == (("a.py", None, "x"),)

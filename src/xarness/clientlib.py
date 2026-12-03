@@ -280,15 +280,13 @@ class XarnessClient:
 
     async def sessions(
         self, *, active: bool | None = None, workspace: str | None = None,
-        stats: bool = False, window: str | None = None,
+        window: str | None = None,
     ) -> list[SessionSummary]:
         params: dict[str, Any] = {}
         if active is not None:
             params["active"] = str(active).lower()
         if workspace is not None:
             params["workspace"] = workspace
-        if stats:
-            params["stats"] = "true"
         if window is not None:
             params["range"] = window
         return await self._get(

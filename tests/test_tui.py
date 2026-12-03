@@ -29,7 +29,7 @@ from xarness.protocol import (
     Snapshot,
     Status,
 )
-from xarness.tui import flow as tflow
+from xarness.tui import transcript as tflow
 from xarness.tui.transcript import ToolStatus
 
 
@@ -91,12 +91,22 @@ class FakeClient:
 
     async def command(self, name: str, command) -> CommandResult:
         self.commands.append((name, command))
+        if command.type == "set_view_state":
+            # The host echoes the state it saved (see CommandResult.view).
+            return CommandResult(view=command.view)
         return self.command_results.get(
             command.type, CommandResult(user_text="put back"),
         )
 
     async def upload_image(self, name: str, data: bytes, image_id: str) -> None:
         self.uploads.append((name, data, image_id))
+
+    async def message_page(self, name: str, *, window=None, slim=False):
+        """The whole history for a full-window ask (a history-replaced frame
+        ships only the newest page; the TUI expands it)."""
+        return self.snapshot_data.page.model_copy(
+            update={"start": 0, "has_more": False},
+        )
 
     async def sessions(self, **kwargs):
         self.session_calls.append(kwargs)
@@ -190,7 +200,7 @@ def make_app(client=None, session_name="s1", **kwargs):
 
 def make_snapshot(state: str = "idle") -> Snapshot:
     return Snapshot(
-        messages=[],
+        page={"messages": []},
         status=Status(
             state=state,  # type: ignore[arg-type]
             session_name="s1", workspace="/tmp/ws", mode="write",
@@ -580,7 +590,7 @@ class FailedSendRestoresInputTest(unittest.IsolatedAsyncioTestCase):
 
     @staticmethod
     def _input(app):
-        from xarness.tui.chat_input import ChatInput
+        from xarness.tui.widgets import ChatInput
 
         return app.query_one("#chat-input", ChatInput)
 
@@ -675,7 +685,7 @@ class WordmarkTest(unittest.IsolatedAsyncioTestCase):
     async def test_new_session_brings_it_back(self) -> None:
 
         snap = make_snapshot()
-        snap.messages.append(UserMessage(
+        snap.page.messages.append(UserMessage(
             parts=[TextPart(text="hello")], id="m1",
             timing=Timing(send="2026-01-01T00:00:00+00:00"),
         ))
@@ -1037,7 +1047,7 @@ class AttachSeedsPumpTest(unittest.IsolatedAsyncioTestCase):
 
         client.attach = attach
         client.snapshot_data = Snapshot(
-            messages=[],
+            page={"messages": []},
             status=client.snapshot_data.status,
         )
         app = make_app(client)
@@ -1124,9 +1134,10 @@ class LiveToolDetailTest(unittest.IsolatedAsyncioTestCase):
     def test_partial_edit_arguments_already_count_lines(self) -> None:
         """A half-streamed edits array is not valid JSON yet; the live label
         must still grow the +adds -dels count instead of showing only a path."""
-        from xarness.tui.tool_view import _edit_live
+        from xarness.tui.tool_view import live_parts
 
-        _name, detail = _edit_live(
+        _name, detail = live_parts(
+            "edit_file",
             '{"path": "b.py", "edits": [{"old_string": "x", '
             '"new_string": "y'
         )
@@ -1137,7 +1148,8 @@ class LiveToolDetailTest(unittest.IsolatedAsyncioTestCase):
         """The live label must not depend on the command's first line being
         non-blank: leading newlines and multi-line scripts (heredocs) still
         have to say what is running, and agree with the settled label."""
-        from xarness.tui.tool_view import _bash_settled, live_parts
+        from xarness.tui.tool_view import ToolCallView, live_parts, summary_text
+        from xarness.tui.transcript import ToolStatus
 
         cases = {
             "\nls -la": "ls -la",
@@ -1148,7 +1160,13 @@ class LiveToolDetailTest(unittest.IsolatedAsyncioTestCase):
         for command, expected in cases.items():
             args = json.dumps({"command": command})
             self.assertEqual(live_parts("run_bash", args), ("run_bash", expected))
-            self.assertEqual(_bash_settled(args).plain.strip(), expected)
+            self.assertEqual(
+                summary_text(ToolCallView(
+                    name="run_bash", args=args,
+                    status=ToolStatus.CALL_SUCCEEDED,
+                )).plain,
+                f"run_bash {expected}",
+            )
 
     def test_tools_without_a_bespoke_view_name_themselves(self) -> None:
         """subagent/ask_user must not fall back to the anonymous "tool"."""
@@ -1969,7 +1987,6 @@ class InterruptSettleTest(unittest.IsolatedAsyncioTestCase):
             await pilot.pause()
             self.assertTrue([e for e in app._flow_model.entries
                              if isinstance(e.item, tflow.PendingItem)])
-            self.assertEqual(app._phase, "pending")
             q.put_nowait(protocol.ToolCallStarted(call_id="c1", name="read_file"))
             q.put_nowait(protocol.ToolCallArgumentsDelta(call_id="c1", text='{"f"'))
             await pilot.pause()
@@ -1978,13 +1995,13 @@ class InterruptSettleTest(unittest.IsolatedAsyncioTestCase):
                       if isinstance(e.item, tflow.ToolItem)]
             self.assertEqual(len(blocks), 1)
             self.assertEqual(blocks[0].item.args, '{"f"')
-            self.assertIsNone(app._pending_entry, "strip outlived the first content")
+            self.assertIsNone(app._transcript.pending,
+                              "strip outlived the first content")
             q.put_nowait(protocol.Notice(text="interrupted", level="error"))
             q.put_nowait(protocol.TurnEnded(outcome="cancelled"))
             await pilot.pause()
             # The half-streamed call settles as failed — no eternal shimmer.
             self.assertEqual(blocks[0].item.status, ToolStatus.CALL_FAILED)
-            self.assertEqual(app._phase, "idle")
             self.assertEqual(app._anim, {}, "repaint timer outlived the interrupt")
             self.assertFalse(
                 [e for e in app._flow_model.entries
@@ -2007,23 +2024,22 @@ class InterruptSettleTest(unittest.IsolatedAsyncioTestCase):
             q.put_nowait(protocol.RoundComplete(has_tool_calls=True))
             await pilot.pause()
             # Tools are about to run: no provider request is in flight.
-            self.assertEqual(app._phase, "idle")
+            self.assertIsNone(app._transcript.pending)
             self.assertFalse([e for e in app._flow_model.entries
                               if isinstance(e.item, tflow.PendingItem) and e.alive])
             # The next round (after the tools) waits on the provider again.
             q.put_nowait(protocol.ProcessingStarted())
             await pilot.pause()
-            self.assertEqual(app._phase, "pending")
             self.assertTrue([e for e in app._flow_model.entries
                              if isinstance(e.item, tflow.PendingItem) and e.alive])
             q.put_nowait(protocol.ContentDelta(text="again"))
             await pilot.pause()
-            self.assertEqual(app._phase, "streaming")
+            self.assertIsNotNone(app._transcript.assistant)
             self.assertFalse([e for e in app._flow_model.entries
                               if isinstance(e.item, tflow.PendingItem) and e.alive])
             q.put_nowait(protocol.RoundComplete(has_tool_calls=False))
             await pilot.pause()
-            self.assertEqual(app._phase, "idle")
+            self.assertIsNone(app._transcript.pending)
 
         client = FakeClient(make_snapshot(state="running"))
         app = make_app(client)
@@ -2080,7 +2096,7 @@ class UndoTrimTest(unittest.IsolatedAsyncioTestCase):
             _msg("assistant", "a2", "answer two"),
         ]
         snap = make_snapshot()
-        object.__setattr__(snap, "messages", messages)
+        snap.page.messages = messages
         client = FakeClient(snap)
         app = make_app(client)
         async with run_app(app) as pilot:
@@ -2094,12 +2110,38 @@ class UndoTrimTest(unittest.IsolatedAsyncioTestCase):
 
             # Undo-from-here on "second" (u2): u2, a2 and u3 are gone.
             trimmed = make_snapshot()
-            object.__setattr__(trimmed, "messages", messages[:2])
+            trimmed.page.messages = messages[:2]
             client.queue.put_nowait(protocol.HistoryReplaced(snapshot=trimmed, reason="rollback"))
             await pilot.pause()
             users = [e.item.message_id for e in app._flow_model.entries
                      if isinstance(e.item, tflow.UserItem)]
             self.assertEqual(users, ["u1"])
+
+    async def test_history_replaced_window_is_expanded_before_rebuild(self) -> None:
+        """The host ships only the newest page; the TUI has no paging, so it
+        asks for the whole history instead of losing the older turns."""
+        messages = [
+            _msg("user", "u1", "first"),
+            _msg("assistant", "a1", "answer one"),
+        ]
+        snap = make_snapshot()
+        snap.page.messages = messages
+        client = FakeClient(snap)
+        app = make_app(client)
+        async with run_app(app) as pilot:
+            windowed = make_snapshot()
+            windowed.page.messages = messages[-1:]
+            windowed.page.start = 1
+            windowed.page.total = 2
+            windowed.page.has_more = True
+            client.queue.put_nowait(protocol.HistoryReplaced(
+                snapshot=windowed, reason="compaction"))
+            await pilot.pause()
+            self.assertEqual(
+                [e.item.message_id for e in app._flow_model.entries
+                 if isinstance(e.item, tflow.UserItem)],
+                ["u1"],
+            )
 
 
 class DiffClickMinimizeTest(unittest.IsolatedAsyncioTestCase):
@@ -2320,7 +2362,7 @@ class ReplayShimmerAndTimingTest(unittest.IsolatedAsyncioTestCase):
 
     def _snapshot_with_history(self) -> Snapshot:
         snap = make_snapshot()
-        snap.messages = [
+        snap.page.messages = [
             UserMessage(
                 parts=[TextPart(text="do it")], id="u1",
                 timing=Timing(send="2025-01-01T00:00:00+00:00"),
@@ -2352,7 +2394,7 @@ class ReplayShimmerAndTimingTest(unittest.IsolatedAsyncioTestCase):
         from xarness.tui.transcript import DividerItem, UserItem
 
         snap = make_snapshot()
-        snap.messages = [
+        snap.page.messages = [
             UserMessage(parts=[TextPart(text="first question")], id="u0"),
             UserMessage(
                 parts=[TextPart(text=f"{SUMMARY_PREFIX}\n\nthe handoff")],
@@ -2399,7 +2441,7 @@ class ReplayShimmerAndTimingTest(unittest.IsolatedAsyncioTestCase):
         stamped next to the timings — the client sums nothing."""
 
         snap = self._snapshot_with_history()
-        snap.messages[3].timing.stats.usage = Usage(
+        snap.page.messages[3].timing.stats.usage = Usage(
             input_tokens=3_234, output_tokens=456)
         app = make_app(FakeClient(snap))
         async with run_app(app) as pilot:
@@ -2416,7 +2458,7 @@ class ReplayShimmerAndTimingTest(unittest.IsolatedAsyncioTestCase):
 
         snap = self._snapshot_with_history()
         snap.status.state = "running"  # type: ignore[assignment]
-        snap.messages[-1].timing.stats = None  # not over: nothing stamped
+        snap.page.messages[-1].timing.stats = None  # not over: nothing stamped
         app = make_app(FakeClient(snap))
         async with run_app(app) as pilot:
             await pilot.pause()
@@ -2430,7 +2472,7 @@ class ReplayShimmerAndTimingTest(unittest.IsolatedAsyncioTestCase):
         calls yet: the live round in the snapshot must win over the history."""
 
         snap = make_snapshot("running")
-        snap.messages = [
+        snap.page.messages = [
             UserMessage(parts=[TextPart(text="do it")], id="u1"),
             AssistantMessage(
                 content="",
@@ -2465,7 +2507,7 @@ class ReplayShimmerAndTimingTest(unittest.IsolatedAsyncioTestCase):
         (an older host, or a gap in the bookkeeping)."""
 
         snap = make_snapshot("running")
-        snap.messages = [
+        snap.page.messages = [
             UserMessage(parts=[TextPart(text="do it")], id="u1"),
             AssistantMessage(
                 content="",
@@ -2494,7 +2536,7 @@ class FlowViewTest(unittest.IsolatedAsyncioTestCase):
     @staticmethod
     def _big_snapshot(count: int = 1200) -> Snapshot:
         snap = make_snapshot()
-        snap.messages = [
+        snap.page.messages = [
             _msg("user" if i % 2 == 0 else "assistant", f"m{i}", f"body {i}")
             for i in range(count)
         ]
@@ -2537,10 +2579,11 @@ class PresenterWidthTest(unittest.IsolatedAsyncioTestCase):
         def __init__(self, item) -> None:
             from types import SimpleNamespace
             self.item = item
+            self.id = id(self)
             self._model = SimpleNamespace(entries=[self])
 
     async def test_status_line_keeps_every_character(self) -> None:
-        from xarness.tui.flow import Presenter
+        from xarness.tui.transcript import Presenter
         from xarness.tui.transcript import LineItem
 
         width = 20
@@ -2556,7 +2599,7 @@ class PresenterWidthTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(strip.cell_length, width)
 
     async def test_assistant_paragraph_keeps_word_tails(self) -> None:
-        from xarness.tui.flow import Presenter
+        from xarness.tui.transcript import Presenter
         from xarness.tui.transcript import AssistantItem
 
         width = 16
@@ -2570,7 +2613,7 @@ class PresenterWidthTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(strip.cell_length, width)
 
     async def test_pending_strip_shows_its_running_time(self) -> None:
-        from xarness.tui.flow import Presenter
+        from xarness.tui.transcript import Presenter
         from xarness.tui.transcript import PendingItem
 
         item = PendingItem(label="Compacting", started=time.monotonic() - 3.0)
@@ -2584,7 +2627,7 @@ class PresenterWidthTest(unittest.IsolatedAsyncioTestCase):
         """Live args and running times are dimmed like a settled row's
         detail; only the label participates in the shimmer sweep."""
         from xarness import theme
-        from xarness.tui.flow import Presenter
+        from xarness.tui.transcript import Presenter
         from xarness.tui.transcript import PendingItem, ThinkingItem, ToolItem
 
         muted = theme.PALETTE["muted"]
@@ -2623,14 +2666,14 @@ class PresenterWidthTest(unittest.IsolatedAsyncioTestCase):
         from unittest.mock import patch
 
         from xarness import theme
-        from xarness.tui.flow import Presenter
+        from xarness.tui.transcript import Presenter
         from xarness.tui.transcript import ToolItem
 
         item = ToolItem(call_id="c", name="run_bash",
                         args='{"command": "echo hi"}')
         # Phase 0 parks the sweep band before the label: every name cell
         # renders at its base color.
-        with patch("xarness.tui.flow.shimmer_now", return_value=0.0):
+        with patch("xarness.tui.transcript.shimmer_now", return_value=0.0):
             presentation = await Presenter().present(self._Entry(item), 60)
         segments = [
             (seg.text, seg.style.color.get_truecolor().hex)
@@ -2658,7 +2701,7 @@ class TextSelectionTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_drag_selects_and_highlights_transcript_text(self) -> None:
         from xarness import theme
-        from xarness.tui.flow import UserItem
+        from xarness.tui.transcript import UserItem
 
         app = make_app()
         async with app.run_test(size=(80, 24)) as pilot:
@@ -2714,7 +2757,6 @@ class DiffSummaryListTest(unittest.IsolatedAsyncioTestCase):
                     DiffFileInfo(path="a.py", additions=9, deletions=3, kind="drift"),
                 ],
                 groups=[DiffGroup(prefix="build/", files=7, kind="auto")],
-                ignored_files=7,
             ))
             summary.add_class("expanded")
             await pilot.pause()
@@ -2909,7 +2951,6 @@ class DiffSummaryListTest(unittest.IsolatedAsyncioTestCase):
             summary = app.query_one("#diff-summary", DiffSummary)
             await summary.set_summary(DiffInfo(
                 groups=[DiffGroup(prefix="build/", files=7, kind="auto")],
-                ignored_files=7,
             ))
             summary.add_class("expanded")
             await summary.toggle_section("auto")
@@ -2939,7 +2980,6 @@ class DiffSummaryListTest(unittest.IsolatedAsyncioTestCase):
                     DiffFileInfo(path="own.py", additions=1, deletions=0, kind="mine"),
                 ],
                 groups=[DiffGroup(prefix="build/", files=7, kind="auto")],
-                ignored_files=7,
             ))
             summary.add_class("expanded")
             await pilot.pause()
@@ -3057,7 +3097,6 @@ class DiffSummaryListTest(unittest.IsolatedAsyncioTestCase):
                         kind="drift",
                     )],
                     groups=[DiffGroup(prefix="build/", files=ignored, kind="auto")],
-                    ignored_files=ignored,
                 )
 
             await summary.set_summary(stat(1, 2))
@@ -3097,7 +3136,6 @@ class DiffScopeChipTest(unittest.IsolatedAsyncioTestCase):
                 DiffFileInfo(path="yours.py", additions=3, deletions=1, kind="drift"),
             ],
             groups=[DiffGroup(prefix="build/", files=7, kind="auto")],
-            ignored_files=7,
             additions=6,
             deletions=3,
         )
@@ -3126,7 +3164,7 @@ class DiffScopeChipTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_the_chip_reads_agent_in_two_tones(self) -> None:
         from xarness import theme
-        from xarness.tui.diff_summary import _chip_text
+        from xarness.tui.widgets import _chip_text
 
         app = make_app()
         async with run_app(app, size=(120, 40)) as pilot:
@@ -3349,10 +3387,10 @@ class DiffScopeChipTest(unittest.IsolatedAsyncioTestCase):
                 [c for _, c in client.commands if c.type == "set_view_state"], []
             )
 
-    async def test_a_stale_status_does_not_revert_the_click(self) -> None:
-        """Clicking the chip updates the panel immediately; a StatusChanged
-        already in flight (with the pre-click value) must not undo it before
-        the host's own echo lands."""
+    async def test_the_command_result_sets_the_scope(self) -> None:
+        """Clicking the chip takes the scope from the command's own result;
+        from then on a status echo is authoritative (another client's choice
+        included)."""
 
         client = FakeClient(make_snapshot())
         app = make_app(client)
@@ -3363,14 +3401,7 @@ class DiffScopeChipTest(unittest.IsolatedAsyncioTestCase):
             chip = summary.query_one(".diff-filter")
             await pilot.click(chip)
             await pilot.pause()
-            # A status computed before the host applied the command.
-            client.queue.put_nowait(
-                protocol.StatusChanged(status=make_snapshot().status))
-            for _ in range(3):
-                await pilot.pause()
             self.assertEqual(summary.scope, "mine")
-            # The host's echo settles it; from then on status is authoritative
-            # (another client's choice included).
             status = make_snapshot().status
             status.view.diff_scope = "mine"
             client.queue.put_nowait(protocol.StatusChanged(status=status))
@@ -3402,7 +3433,7 @@ class CompactingStripTest(unittest.IsolatedAsyncioTestCase):
             self.assertFalse([e for e in app._flow_model.entries
                               if isinstance(e.item, tflow.PendingItem)
                               and e.alive])
-            self.assertEqual(app._phase, "idle")
+            self.assertIsNone(app._transcript.pending)
 
 
 class ShimmerDirectionTest(unittest.TestCase):
@@ -3410,10 +3441,10 @@ class ShimmerDirectionTest(unittest.TestCase):
 
     def test_peak_band_is_the_highlight_not_the_base(self) -> None:
         from xarness import theme
-        from xarness.tui import flow
+        from xarness.tui import transcript
 
         label = "x" * 40
-        text = flow.shimmer_text(
+        text = transcript.shimmer_text(
             label, "#101010", "#f0f0f0", phase=theme.SHIMMER_BAND_WIDTH,
         )
         colors = {
@@ -3450,7 +3481,7 @@ class UndoAffordanceClickTest(unittest.IsolatedAsyncioTestCase):
     a click anywhere else closes it."""
 
     async def _run(self, script) -> None:
-        from xarness.tui.flow import UserItem
+        from xarness.tui.transcript import UserItem
 
         client = FakeClient(make_snapshot())
         app = make_app(client)

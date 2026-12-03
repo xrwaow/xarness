@@ -7,12 +7,15 @@ tracked state is per workspace, not per session:
   - ``baseline_tree``: the tree /diff measures against, moved by accept
   - ``head_tree``: the last state a turn ended on, and the incremental base
     the next snapshot is built on
-  - ``epoch``: bumped on accept/reject, so turn checkpoints taken before a
-    rebaseline stop being revertible
   - ``auto``: the collapsed ignored-path listing as of the baseline
   - ``oversized``: paths over the size limit, which never enter a tree
   - ``binary``: content-detected binaries (path -> size, mtime_ns), which
     never enter a tree either and are not re-probed while unchanged
+
+The trees are columns of the row; the exclusion sets are rows of
+``workspace_excludes``, synced only when they change (the binary set is a
+stat cache with one row per binary file, not a JSON blob rewritten per
+snapshot).
 
 The same row carries the workspace's own choices: its ``refs`` (``/refs``)
 and ``settings`` (servers kept on only here).
@@ -34,13 +37,14 @@ import json
 import os
 import shutil
 import sqlite3
+from bisect import bisect_left
 from collections.abc import Collection, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from . import gitwork, session_store
-from .errors import RefError
+from .errors import SessionError
 from .protocol.views import DiffFileInfo, DiffGroup, DiffInfo, DiffScope
 from .util import utcnow_iso
 
@@ -91,7 +95,6 @@ class WorkspaceState:
     persist: bool = True
     baseline_tree: str = ""
     head_tree: str = ""
-    epoch: int = 0
     auto: tuple[str, ...] = ()
     oversized: tuple[str, ...] = ()
     # Content-detected binaries: path -> (size, mtime_ns), a stat cache so an
@@ -116,31 +119,26 @@ class WorkspaceState:
     # -- snapshots ------------------------------------------------------
 
     async def refresh(self) -> str:
-        """Observe the worktree now: snapshot it and make that the head
-        tree."""
+        """Observe the worktree now and make that the head tree."""
         async with self.lock:
-            tree = await self._snapshot()
-            self.head_tree = tree
+            self.head_tree = await self.observe(locked=True)
             self.save()
-            return tree
+            return self.head_tree
 
-    async def observe(self) -> str:
+    async def observe(self, *, locked: bool = False) -> str:
         """Snapshot the worktree now without moving the head tree. /diff is
-        always computed against the live worktree, not the head."""
-        async with self.lock:
-            return await self._snapshot()
-
-    async def snapshot(self) -> str:
-        """Snapshot the worktree (see :meth:`observe`); no locking, so a
-        caller that already holds the lock can snapshot."""
-        return await self._snapshot()
-
-    async def _snapshot(self) -> str:
-        """Snapshot the worktree (the caller holds the lock).
+        always computed against the live worktree, not the head.
 
         A changed file that has grown past the size limit is dropped from the
         snapshot AND added to the exclusion set, or the next ``git add -A``
-        would re-hash the same huge blob every time."""
+        would re-hash the same huge blob every time.
+
+        ``locked=True`` is for a caller that already holds :attr:`lock`
+        (``asyncio.Lock`` is not reentrant); everyone else lets this method
+        take it."""
+        if not locked:
+            async with self.lock:
+                return await self.observe(locked=True)
         grown: list[str] = []
         tree = await gitwork.snapshot_tree(
             self.root, exclude=self.oversized, env_base=self.git_env(),
@@ -264,24 +262,26 @@ class WorkspaceState:
         ``"mine"`` one row per author (the viewer's own delta leading, every
         other session's in the foldable ``agent`` section). Either way a
         row's counts are exactly the patch ``file_diff(path, author)``
-        returns for it; ``additions``/``deletions`` stay the workspace's
-        whole pending change.
+        returns for it; the workspace totals are the sum over ``files``.
 
         With ``path``, only that path's rows are built and no groups are
         listed: /diff <path> wants one row next to one diff, not the tree."""
-        current = current or await self.snapshot()
+        current = current or await self.observe()
         self._sync_events()
         stat = await gitwork.tree_diff_stat(self, self.baseline_tree, current)
-        # Pending path -> the sessions that wrote it explicitly. Only
+        # Pending path -> the sessions that wrote it explicitly, in event
+        # order so ``authors`` has one meaning everywhere. Only
         # write_file/edit_file count: bash changes and drift have no author.
-        explicit: dict[str, set[str]] = {}
+        explicit: dict[str, list[str]] = {}
         bash: set[str] = set()
         event_auto: set[str] = set()
         for event in self.events:
             event_auto.update(event.auto)
             if event.tool in _EXPLICIT_WRITES:
                 for written in event.paths:
-                    explicit.setdefault(written, set()).add(event.session)
+                    names = explicit.setdefault(written, [])
+                    if event.session not in names:
+                        names.append(event.session)
             else:
                 bash.update(event.paths)
 
@@ -300,8 +300,8 @@ class WorkspaceState:
 
         async def path_rows(
             path: str, is_new: bool, pending: tuple[int, int] | None,
-        ) -> tuple[list[DiffFileInfo], tuple[int, int]]:
-            """The rows one path contributes, and its whole pending delta.
+        ) -> list[DiffFileInfo]:
+            """The rows one path contributes.
 
             ``pending`` is its change against the baseline, None for a path no
             tree holds (an ignored one): then the span of the recorded writes
@@ -309,12 +309,13 @@ class WorkspaceState:
             by_session = chains.get(path)
             if by_session:
                 names = tuple(by_session)
-                whole = pending
-                if whole is None:
-                    whole = await gitwork.blob_diff_stat(
-                        self, by_session[names[0]][0], by_session[names[-1]][1],
-                    )
                 if scope == "all":
+                    whole = pending
+                    if whole is None:
+                        whole = await gitwork.blob_diff_stat(
+                            self, path, by_session[names[0]][0],
+                            by_session[names[-1]][1],
+                        )
                     # Every agent's edits (and anything else pending in the
                     # file) in one row: what git reports for the path. The
                     # badge names no single delta, so it follows the last
@@ -324,38 +325,34 @@ class WorkspaceState:
                         is_new=is_new,
                         kind=kind_of((last_writer[path],), path in bash),
                         authors=names,
-                    )], whole
+                    )]
                 rows = []
                 for name in names:
                     before, after = by_session[name]
                     additions, deletions = await gitwork.blob_diff_stat(
-                        self, before, after,
+                        self, path, before, after,
                     )
                     rows.append(DiffFileInfo(
                         path=path, additions=additions, deletions=deletions,
-                        # Only the write that created the path is "new".
-                        is_new=is_new and before is None,
+                        # "New" means no baseline copy for this span.
+                        is_new=before is None,
                         kind="mine" if is_mine((name,)) else "agent",
                         author=name, authors=names,
                     ))
-                return rows, whole
+                return rows
             editors = explicit.get(path)
             additions, deletions = pending or (0, 0)
             return [DiffFileInfo(
                 path=path, additions=additions, deletions=deletions,
                 is_new=is_new, kind=kind_of(editors, path in bash),
-                authors=tuple(sorted(editors or ())),
-            )], (additions, deletions)
+                authors=tuple(editors or ()),
+            )]
 
         built = await asyncio.gather(*(
             path_rows(f.path, f.is_new, (f.additions, f.deletions))
-            for f in stat.files if path is None or f.path == path
+            for f in stat if path is None or f.path == path
         ))
-        files = [row for rows, _ in built for row in rows]
-        # The header totals count the workspace, not the rows: per-author
-        # spans can overlap when agents interleave their writes.
-        additions = sum(whole[0] for _, whole in built)
-        deletions = sum(whole[1] for _, whole in built)
+        files = [row for rows in built for row in rows]
         current_ignored = await self.ignored()
         tracked = {f.path for f in files}
         for candidate in explicit:
@@ -367,25 +364,27 @@ class WorkspaceState:
             if candidate in tracked or (path is not None and candidate != path):
                 continue
             if _is_ignored(candidate, current_ignored):
-                rows, (adds, dels) = await path_rows(candidate, True, None)
-                files.extend(rows)
-                additions += adds
-                deletions += dels
+                files.extend(await path_rows(candidate, True, None))
         groups: list[DiffGroup] = []
-        ignored_files = 0
         known = set(self.auto)
         fresh = [
             group for group in current_ignored
             if path is None and group not in known
         ]
         if fresh:
-            # One uncollapsed listing buys every group's file count.
+            # One uncollapsed listing buys every group's file count, and
+            # one bucket per top-level segment keeps that scan from being
+            # O(groups × files).
             uncollapsed = await gitwork.ignored_listing(
                 self.root, self.git_env(), collapsed=False,
             )
+            buckets: dict[str, list[str]] = {}
+            for candidate in uncollapsed:
+                buckets.setdefault(candidate.split("/", 1)[0], []).append(
+                    candidate)
             for group in fresh:
                 under = [
-                    path for path in uncollapsed
+                    path for path in buckets.get(group.split("/", 1)[0], ())
                     if path == group or path.startswith(group + "/")
                 ]
                 editors = [explicit[p] for p in under if p in explicit]
@@ -396,14 +395,9 @@ class WorkspaceState:
                 else:
                     kind = "drift"
                 count = max(len(under), 1)
-                ignored_files += count
                 prefix = group + "/" if (self.root / group).is_dir() else group
                 groups.append(DiffGroup(prefix=prefix, files=count, kind=kind))
-        return DiffInfo(
-            files=files, groups=groups,
-            additions=additions, deletions=deletions,
-            ignored_files=ignored_files,
-        )
+        return DiffInfo(files=files, groups=groups)
 
     async def diff_info(
         self, viewer: str | Collection[str] | None = None, *,
@@ -461,7 +455,7 @@ class WorkspaceState:
         """Lock in the worktree as it stands: every pending change, drift
         included, becomes the new baseline. Returns the new baseline tree."""
         async with self.lock:
-            current = await self._snapshot()
+            current = await self.observe(locked=True)
             self.auto = await self.ignored()
             self.reset_to(current, current)
             self.clear_events()
@@ -480,7 +474,7 @@ class WorkspaceState:
                 if event.tool in _EXPLICIT_WRITES
                 for path in event.paths if _is_ignored(path, ignored)
             })
-            current = await self._snapshot()
+            current = await self.observe(locked=True)
             await gitwork.revert_to_tree(self, self.baseline_tree, current)
             known = set(self.auto)
             for group in sorted(
@@ -576,30 +570,24 @@ class WorkspaceState:
             return []
 
     def reset_to(self, baseline_tree: str, head_tree: str) -> None:
-        """Rebaseline after accept/reject: bump the epoch (turn checkpoints
-        from before it stop being revertible) and move both trees."""
+        """Rebaseline after accept/reject: set both trees. An accept moves
+        the baseline, so checkpoints taken against the old one stop being
+        revertible; a reject restores to the same baseline and keeps them."""
         self.baseline_tree = baseline_tree
         self.head_tree = head_tree
-        self.epoch += 1
 
     # -- persistence ----------------------------------------------------
 
     def save(self) -> None:
-        """Write the tracking columns of this workspace's row."""
+        """Write this workspace's row: the trees as columns, and only the
+        exclusion rows that changed."""
         if not self.persist:
             return
         with session_store.connection() as db:
-            _write(db, self.root, state=self._state_json())
-
-    def _state_json(self) -> str:
-        return json.dumps({
-            "baseline_tree": self.baseline_tree,
-            "head_tree": self.head_tree,
-            "epoch": self.epoch,
-            "auto": list(self.auto),
-            "oversized": list(self.oversized),
-            "binary": {path: list(key) for path, key in self.binary.items()},
-        }, separators=(",", ":"))
+            _write(db, self.root, baseline_tree=self.baseline_tree,
+                   head_tree=self.head_tree)
+            _sync_excludes(db, self.root, self.auto, self.oversized,
+                           self.binary)
 
     def enable_persistence(self) -> None:
         """A saved session joined a workspace a --no-session run created: turn
@@ -608,12 +596,86 @@ class WorkspaceState:
         if self.persist:
             return
         with session_store.connection() as db:
-            _write(db, self.root, state=self._state_json())
+            _write(db, self.root, baseline_tree=self.baseline_tree,
+                   head_tree=self.head_tree)
+            _sync_excludes(db, self.root, self.auto, self.oversized,
+                           self.binary)
             for event in self.events:
                 _write_event(db, self.root, event)
         # Only once the row is there: a failed flush stays in-memory-only (and
         # is retried by the next saved session that joins this workspace).
         self.persist = True
+
+
+@dataclass(slots=True)
+class RebaselineResult:
+    """What a rebaseline did, as the one notice both command paths show."""
+
+    notice: str
+    level: str = "info"
+    unrestorable: tuple[str, ...] = ()
+
+
+async def rebaseline(
+    state: "WorkspaceState", *, accept: bool, viewer: str | None = None,
+) -> "RebaselineResult":
+    """Lock in or discard a workspace's pending changes — the ONE
+    implementation behind a session's /accept and /reject and a draft's
+    workspace-level endpoints.
+
+    ``viewer`` names the session issuing the command (it only changes the
+    wording: the attribution breakdown is meaningless for a draft). Raises
+    :class:`xarness.gitwork.GitWorktreeError`/``OSError`` on a failed
+    snapshot; callers own the verb-specific error text."""
+    summary = await state.diff(viewer)
+    if accept:
+        await state.accept()
+        if not summary.files:
+            return RebaselineResult(
+                "accepted: no pending changes — baseline reset; /diff now "
+                "measures from here"
+            )
+        detail = ""
+        if viewer is not None:
+            foreign = [row for row in summary.files if row.kind != "mine"]
+            shared = [row for row in summary.files if len(row.authors) > 1]
+            if foreign:
+                detail = (
+                    f"; {len(foreign)} of {len(summary.files)} pending "
+                    "files weren't made by this agent"
+                )
+            if shared:
+                detail += (
+                    f"; {len(shared)} of the pending files were written by "
+                    "more than one agent, so the totals count each author's "
+                    "own delta"
+                )
+        adds, dels = summary.totals()
+        notice = (
+            f"accepted: {len(summary.files)} file(s) +{adds} -{dels} "
+            f"locked in{detail}; /diff is reset"
+        )
+        if viewer is not None:
+            notice += " and /undo can no longer revert them"
+        return RebaselineResult(notice)
+    unrestorable = tuple(await state.reject())
+    if not summary.files and not summary.groups:
+        return RebaselineResult("rejected: nothing to discard")
+    drift = sum(1 for row in summary.files if row.kind == "drift")
+    detail = f" (including {drift} drift file(s))" if drift else ""
+    adds, dels = summary.totals()
+    notice = (
+        f"rejected: {len(summary.files)} file(s) "
+        f"+{adds} -{dels} since the last accept were reverted{detail}"
+    )
+    level = "info"
+    if unrestorable:
+        notice += (
+            f"; {len(unrestorable)} ignored file(s) edited by agents "
+            "were not restored: " + ", ".join(unrestorable[:5])
+        )
+        level = "warn"
+    return RebaselineResult(notice, level=level, unrestorable=unrestorable)
 
 
 def _parse_writes(
@@ -633,18 +695,6 @@ def _parse_writes(
     return tuple(writes)
 
 
-def _parse_binary(raw: Any) -> dict[str, tuple[int, int]]:
-    """The persisted binary cache (path -> size, mtime_ns); bad entries drop."""
-    if not isinstance(raw, dict):
-        return {}
-    return {
-        path: (key[0], key[1]) for path, key in raw.items()
-        if isinstance(path, str) and path
-        and isinstance(key, (list, tuple)) and len(key) == 2
-        and all(isinstance(value, int) for value in key)
-    }
-
-
 def _collapse_ignored(paths: Iterable[str]) -> tuple[str, ...]:
     """Drop entries already covered by a parent entry. Walks each path's
     ancestors against the kept set: a sibling (``a/b!x``) can sort between a
@@ -661,21 +711,73 @@ def _collapse_ignored(paths: Iterable[str]) -> tuple[str, ...]:
 
 def _write(
     db: sqlite3.Connection, root: Path, *,
-    state: str | None = None, refs: str | None = None,
-    settings: str | None = None,
+    baseline_tree: str | None = None, head_tree: str | None = None,
+    refs: str | None = None, settings: str | None = None,
 ) -> None:
-    """Upsert one row's columns on ``db``. State, refs and settings share a
-    row but are written independently, so none can clobber another."""
+    """Upsert one row's columns on ``db``. Trees, refs and settings share
+    a row but are written independently, so none can clobber another."""
     # COALESCE keeps the column this call does not set (the INSERT's own
     # value only matters for the row it creates).
     db.execute(
-        "INSERT INTO workspaces (root, state, refs, settings, updated_at) "
-        "VALUES (?, ?, ?, ?, ?) "
-        "ON CONFLICT(root) DO UPDATE SET state = COALESCE(?, state), "
-        "refs = COALESCE(?, refs), settings = COALESCE(?, settings), "
-        "updated_at = excluded.updated_at",
-        (str(root), state or "", refs or "", settings or "", utcnow_iso(),
-         state, refs, settings),
+        "INSERT INTO workspaces "
+        "(root, baseline_tree, head_tree, refs, settings, updated_at) "
+        "VALUES (?, ?, ?, ?, ?, ?) "
+        "ON CONFLICT(root) DO UPDATE SET "
+        "baseline_tree = COALESCE(?, baseline_tree), "
+        "head_tree = COALESCE(?, head_tree), refs = COALESCE(?, refs), "
+        "settings = COALESCE(?, settings), updated_at = excluded.updated_at",
+        (str(root), baseline_tree or "", head_tree or "", refs or "",
+         settings or "", utcnow_iso(),
+         baseline_tree, head_tree, refs, settings),
+    )
+
+
+def _sync_excludes(
+    db: sqlite3.Connection, root: Path, auto: Collection[str],
+    oversized: Collection[str], binary: dict[str, tuple[int, int]],
+) -> None:
+    """Make ``workspace_excludes`` match the in-memory sets: insert or update
+    only the rows that changed, delete only the ones that went away. The
+    binary stat cache is one row per file here, not a blob rewritten on every
+    snapshot."""
+    desired = {(path, "auto"): (0, 0) for path in auto}
+    desired.update({(path, "oversized"): (0, 0) for path in oversized})
+    desired.update({(path, "binary"): key for path, key in binary.items()})
+    stored = {(path, kind): (size, mtime) for path, kind, size, mtime in
+              db.execute(
+                  "SELECT path, kind, size, mtime_ns FROM workspace_excludes "
+                  "WHERE root = ?", (str(root),),
+              )}
+    db.executemany(
+        "INSERT INTO workspace_excludes (root, path, kind, size, mtime_ns) "
+        "VALUES (?, ?, ?, ?, ?) ON CONFLICT(root, path, kind) DO UPDATE SET "
+        "size = excluded.size, mtime_ns = excluded.mtime_ns",
+        [(str(root), path, kind, *values)
+         for (path, kind), values in desired.items()
+         if stored.get((path, kind)) != values],
+    )
+    db.executemany(
+        "DELETE FROM workspace_excludes "
+        "WHERE root = ? AND path = ? AND kind = ?",
+        [(str(root), *key) for key in stored.keys() - desired.keys()],
+    )
+
+
+def _load_excludes(
+    root: Path,
+) -> tuple[tuple[str, ...], tuple[str, ...], dict[str, tuple[int, int]]]:
+    """A workspace's exclusion sets from the table (empty when no row)."""
+    with session_store.read_connection() as db:
+        rows = [] if db is None else db.execute(
+            "SELECT path, kind, size, mtime_ns FROM workspace_excludes "
+            "WHERE root = ?", (str(root),),
+        ).fetchall()
+    return (
+        tuple(sorted(path for path, kind, _, _ in rows if kind == "auto")),
+        tuple(sorted(
+            path for path, kind, _, _ in rows if kind == "oversized")),
+        {path: (size, mtime) for path, kind, size, mtime in rows
+         if kind == "binary"},
     )
 
 
@@ -705,21 +807,32 @@ def _read_path(root: Path, path: str) -> bytes | None:
 def _is_ignored(path: str, listing: tuple[str, ...]) -> bool:
     """Whether ``path`` is covered by the collapsed ignored-path listing (a
     directory entry covers everything beneath it; a file inside a mixed
-    directory appears verbatim)."""
-    return any(
-        path == entry or path.startswith(entry + "/") for entry in listing
-    )
+    directory appears verbatim).
+
+    ``listing`` is sorted (see :func:`_collapse_ignored`), so each ancestor
+    of ``path`` is one binary search instead of a linear scan per candidate."""
+    if not listing:
+        return False
+    parts = path.split("/")
+    for end in range(1, len(parts) + 1):
+        prefix = "/".join(parts[:end])
+        index = bisect_left(listing, prefix)
+        if index < len(listing) and listing[index] == prefix:
+            return True
+    return False
 
 
-def _row(root: Path) -> tuple[str, str, str] | None:
-    """The (state, refs, settings) JSON columns for ``root``, or None — also
-    when there is no database yet, since reading must not create one."""
+def _row(root: Path) -> tuple[str, str, str, str] | None:
+    """The (baseline_tree, head_tree, refs, settings) columns for ``root``,
+    or None — also when there is no database yet, since reading must not
+    create one."""
     try:
         with session_store.read_connection() as db:
             if db is None:
                 return None
             return db.execute(
-                "SELECT state, refs, settings FROM workspaces WHERE root = ?",
+                "SELECT baseline_tree, head_tree, refs, settings "
+                "FROM workspaces WHERE root = ?",
                 (str(root),),
             ).fetchone()
     except sqlite3.Error:
@@ -734,40 +847,39 @@ def _read_events(root: Path) -> list[Event] | None:
     try:
         with session_store.read_connection() as db:
             rows = [] if db is None else db.execute(
-                "SELECT data FROM workspace_events WHERE root = ? "
-                "ORDER BY seq", (str(root),),
+                "SELECT session, tool, turn, paths, auto, writes "
+                "FROM workspace_events WHERE root = ? ORDER BY seq",
+                (str(root),),
             ).fetchall()
     except sqlite3.Error:
         return None
     events = []
-    for (data,) in rows:
+    for session, tool, turn, paths, auto, writes in rows:
         try:
-            raw = json.loads(data)
             events.append(Event(
-                session=raw["session"], tool=raw["tool"],
-                turn=raw.get("turn"),
-                changed=tuple(raw.get("paths", ())),
-                auto=tuple(raw.get("auto", ())),
-                writes=_parse_writes(raw.get("writes")),
+                session=session, tool=tool, turn=turn,
+                changed=tuple(json.loads(paths)),
+                auto=tuple(json.loads(auto)),
+                writes=_parse_writes(json.loads(writes)),
             ))
-        except (json.JSONDecodeError, KeyError, TypeError):
+        except (json.JSONDecodeError, TypeError):
             continue
     return events
 
 
 def _write_event(db: sqlite3.Connection, root: Path, event: Event) -> None:
-    """Append one event row. The sequence number comes from the table, not
-    from this process: two hosts would both claim ``seq=1`` and the primary
-    key would let the second write replace the first."""
+    """Append one event row. ``seq`` comes from the table, not from this
+    process: two hosts would both claim ``seq=1`` and the primary key would
+    let the second write replace the first."""
     db.execute(
-        "INSERT INTO workspace_events (root, seq, data) VALUES (?, "
-        "(SELECT COALESCE(MAX(seq), 0) + 1 FROM workspace_events "
-        "WHERE root = ?), ?)",
-        (str(root), str(root), json.dumps({
-            "session": event.session, "tool": event.tool, "turn": event.turn,
-            "paths": list(event.changed), "auto": list(event.auto),
-            "writes": [list(write) for write in event.writes],
-        }, separators=(",", ":"))),
+        "INSERT INTO workspace_events "
+        "(root, session, tool, turn, paths, auto, writes) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (str(root), event.session, event.tool, event.turn,
+         json.dumps(list(event.changed), separators=(",", ":")),
+         json.dumps(list(event.auto), separators=(",", ":")),
+         json.dumps([list(write) for write in event.writes],
+                    separators=(",", ":"))),
     )
 
 
@@ -775,17 +887,16 @@ def _delete_events(
     db: sqlite3.Connection, root: Path, *,
     session: str | None = None, turns: set[str] | None = None,
 ) -> None:
-    """Clear a workspace's events, or one session's events for ``turns``. Both
-    live inside the row's JSON, so sqlite's JSON functions match them."""
+    """Clear a workspace's events, or one session's events for ``turns``.
+    Session and turn are columns, so the match is plain SQL."""
     sql = "DELETE FROM workspace_events WHERE root = ?"
     params: list[Any] = [str(root)]
     if session is not None:
+        keys = sorted(turns or ())
         sql += (
-            " AND json_extract(data, '$.session') = ?"
-            " AND json_extract(data, '$.turn')"
-            " IN (SELECT value FROM json_each(?))"
+            f" AND session = ? AND turn IN ({', '.join('?' * len(keys))})"
         )
-        params += [session, json.dumps(sorted(turns or ()))]
+        params += [session, *keys]
     db.execute(sql, params)
 
 
@@ -831,26 +942,20 @@ async def open_workspace(
         root=repo.root, git_dir=repo.git_common_dir,
         external=repo.external, persist=persist,
     )
+    if persist:
+        # Reads are side-effect free, so migrate before the first one.
+        session_store.migrate()
     row = _row(state.root) if persist else None
     if persist:
         state._sync_events()
-    saved = {}
-    if row is not None:
-        try:
-            saved = json.loads(row[0] or "{}")
-        except json.JSONDecodeError:
-            saved = {}
-    if saved.get("baseline_tree"):
-        state.baseline_tree = saved["baseline_tree"]
-        state.head_tree = saved.get("head_tree") or state.baseline_tree
-        state.epoch = int(saved.get("epoch", 0))
-        state.auto = tuple(saved.get("auto", ()))
-        state.oversized = tuple(saved.get("oversized", ()))
-        state.binary = _parse_binary(saved.get("binary"))
+    if row is not None and row[0]:
+        state.baseline_tree, state.head_tree = row[0], row[1] or row[0]
+        state.auto, state.oversized, state.binary = _load_excludes(state.root)
         return state
-    state.oversized = gitwork.oversized_paths(state.root)
     async with state.lock:
-        state.baseline_tree = state.head_tree = await state._snapshot()
+        # The first snapshot also discovers oversized/binary paths (its
+        # one-pass scan over changed files); no separate tree walk.
+        state.baseline_tree = state.head_tree = await state.observe(locked=True)
     state.auto = await state.ignored()
     state.save()
     return state
@@ -879,7 +984,7 @@ def load_workspace_refs(workspace: Path | str) -> list[str]:
     if row is None:
         return []
     try:
-        refs = json.loads(row[1] or "[]")
+        refs = json.loads(row[2] or "[]")
     except json.JSONDecodeError:
         return []
     if not isinstance(refs, list):
@@ -903,7 +1008,7 @@ def load_workspace_mcp_servers(workspace: Path | str) -> set[str]:
     """Servers whose global setting is off but which are on here."""
     row = _row(Path(workspace).expanduser().resolve())
     try:
-        saved = json.loads(row[2] or "{}") if row is not None else {}
+        saved = json.loads(row[3] or "{}") if row is not None else {}
     except json.JSONDecodeError:
         return set()
     servers = saved.get("mcp") if isinstance(saved, dict) else None
@@ -923,7 +1028,7 @@ def save_workspace_mcp_servers(
     row = _row(root)
     if row is not None:
         try:
-            loaded = json.loads(row[2] or "{}")
+            loaded = json.loads(row[3] or "{}")
             settings = loaded if isinstance(loaded, dict) else {}
         except json.JSONDecodeError:
             pass
@@ -944,24 +1049,24 @@ def change_workspace_ref(
     Returns the canonical (saved) list and the resolved host path. With
     ``save=False`` the caller persists the returned list itself (the session
     tolerates a read-only data dir; the host does not). Raises
-    :class:`RefError` when the path does not exist (a typo must never mkdir a
-    reference) or is not a known reference."""
+    :class:`SessionError` when the path does not exist (a typo must never
+    mkdir a reference) or is not a known reference."""
     workspace = Path(workspace).expanduser().resolve()
     raw = raw.strip()
     if not raw:
-        raise RefError("references need a path")
+        raise SessionError("references need a path")
     path = Path(raw).expanduser()
     host = (path if path.is_absolute() else workspace / path).resolve()
     specs = load_workspace_refs(workspace)
     if add:
         if not host.exists():
-            raise RefError(f"no such path: {raw}")
+            raise SessionError(f"no such path: {raw}")
         if str(host) not in specs:
             specs.append(str(host))
     else:
         kept = [ref for ref in specs if Path(ref).expanduser().resolve() != host]
         if len(kept) == len(specs):
-            raise RefError(f"no such reference: {raw}")
+            raise SessionError(f"no such reference: {raw}")
         specs = kept
     if save:
         save_workspace_refs(workspace, specs)

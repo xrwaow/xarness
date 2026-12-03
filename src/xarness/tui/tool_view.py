@@ -1,15 +1,16 @@
 """Per-tool presentation: live label, settled detail and body.
 
-Each tool name needing special display is described once in ``TOOL_VIEWS``;
+Each tool name needing a special body is described once in ``TOOL_VIEWS``;
 the transcript item and the live labels look the result up instead of
-branching on the tool name in several places.
+branching on the tool name in several places. The plain-text half (parsing
+the arguments, counting an edit) lives in :mod:`xarness.tool_text`, which has
+no Rich/Textual dependency so the protocol can carry the same numbers; this
+module only styles them.
 """
 
 from __future__ import annotations
 
-import difflib
 import json
-import re
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -17,6 +18,16 @@ from rich.console import RenderableType
 from rich.text import Text
 
 from .. import theme
+from ..tool_text import (
+    Derived,
+    command_arg as _command,
+    derived,
+    display_name,
+    json_tool_args,
+    mcp_parts,
+    path_arg as _path,
+    shorten as _shorten,
+)
 from .widgets import (
     _render_diff,
     _render_read_file,
@@ -31,76 +42,12 @@ from .widgets import (
 HEADER_MAX = 100
 
 
-def _shorten(text: str, limit: int = 60) -> str:
-    text = " ".join(text.split())
-    return text if len(text) <= limit else text[: limit - 1] + "…"
-
-
-def json_tool_args(args_text: str) -> dict:
-    """Best-effort parse of a tool call's streamed arguments JSON."""
-    try:
-        parsed = json.loads(args_text)
-    except (ValueError, TypeError):
-        return {}
-    return parsed if isinstance(parsed, dict) else {}
-
-
-def _partial_strings(args_text: str, key: str, unescape: bool = False) -> list[str]:
-    """Best-effort extraction of every still-streaming ``key`` string value.
-
-    Used for the live edit summary: a partially streamed ``edits`` array is
-    not valid JSON yet, but its old/new strings can already be counted."""
-    values: list[str] = []
-    for match in re.finditer(rf'"{re.escape(key)}"\s*:\s*"', args_text):
-        rest, i = args_text[match.end():], 0
-        while i < len(rest):
-            if rest[i] == "\\":
-                i += 2
-                continue
-            if rest[i] == '"':
-                rest = rest[:i]
-                break
-            i += 1
-        rest = rest.rstrip("\\")
-        if unescape:
-            rest = rest.replace('\\"', '"').replace("\\\\", "\\").replace("\\n", "\n")
-        values.append(rest)
-    return values
-
-
-def _partial_string(args_text: str, key: str, unescape: bool = False) -> str | None:
-    """Best-effort extraction of a still-streaming string argument."""
-    values = _partial_strings(args_text, key, unescape=unescape)
-    return values[0] if values else None
-
-
-def _lines(text: str) -> int:
-    return text.count("\n") + (0 if text.endswith("\n") else 1) if text else 0
-
-
-def _path(args_text: str) -> str:
-    value = json_tool_args(args_text).get("path")
-    if isinstance(value, str):
-        return value
-    return _partial_string(args_text, "path") or ""
-
-
-def _command(args_text: str, unescape: bool = True) -> str:
-    args = json_tool_args(args_text)
-    value = args.get("command")
-    if isinstance(value, str):
-        return value
-    return _partial_string(args_text, "command", unescape=unescape) or ""
-
-
 def _muted(value: str) -> Text:
     return Text(value, style=theme.PALETTE["muted"])
 
 
-def _counts_detail(
-    adds: int, dels: int | None, path: str,
-) -> Text:
-    """The settled '+N [-M] path' detail, styled like the live label."""
+def _counts_detail(adds: int, dels: int | None, path: str) -> Text:
+    """The '+N [-M] path' detail, styled like the live label."""
     detail = Text()
     detail.append(f"+{adds}", style=theme.PALETTE["diff_add"])
     if dels is not None:
@@ -110,59 +57,6 @@ def _counts_detail(
         detail.append(" ")
         detail.append(path, style=theme.PALETTE["muted"])
     return detail
-
-
-def _write_loc(args_text: str) -> int | None:
-    content = json_tool_args(args_text).get("content")
-    if isinstance(content, str):
-        return _lines(content)
-    raw = _partial_string(args_text, "content")
-    return None if raw is None else _lines(raw.replace("\\\\", "").replace("\\n", "\n"))
-
-
-def _edit_totals(args_text: str) -> tuple[int, int] | None:
-    args = json_tool_args(args_text)
-    edits = args.get("edits")
-    if not isinstance(edits, list):
-        old, new = args.get("old_string"), args.get("new_string")
-        if not isinstance(old, str) or not old:
-            # Still streaming: JSON.parse can't see the array yet. Salvage
-            # every old/new string so the live label counts as it grows.
-            olds = _partial_strings(args_text, "old_string", unescape=True)
-            if not olds:
-                return None
-            news = _partial_strings(args_text, "new_string", unescape=True)
-            edits = [
-                {"old_string": old, "new_string": news[i] if i < len(news) else ""}
-                for i, old in enumerate(olds)
-            ]
-        else:
-            edits = [{
-                "old_string": old,
-                "new_string": new if isinstance(new, str) else "",
-            }]
-    adds = dels = 0
-    for edit in edits:
-        if not isinstance(edit, dict) or not isinstance(edit.get("old_string"), str):
-            continue
-        old, new = edit["old_string"], edit.get("new_string", "")
-        if not old:
-            continue
-        diff = list(difflib.unified_diff(
-            old.splitlines(), new.splitlines() if isinstance(new, str) else [],
-            n=0, lineterm="",
-        ))
-        adds += sum(1 for line in diff if line.startswith("+") and not line.startswith("+++"))
-        dels += sum(1 for line in diff if line.startswith("-") and not line.startswith("---"))
-    return adds, dels
-
-
-def _edit_counts(args_text: str) -> str | None:
-    totals = _edit_totals(args_text)
-    if totals is None:
-        return None
-    adds, dels = totals
-    return f"+{adds} -{dels}" if adds or dels else None
 
 
 @dataclass(frozen=True)
@@ -176,21 +70,7 @@ class ToolCallView:
     expanded: bool = False
 
 
-# live(args) -> (tool name, static detail); settled(args) -> dimmed detail
-# Text; body(call) -> expanded renderable.
-ToolView = tuple[
-    Callable[[str], tuple[str, str]],
-    Callable[[str], Text | None],
-    Callable[[ToolCallView], RenderableType],
-]
-
-
 # -- shared pieces ---------------------------------------------------------
-
-
-def _path_settled(args_text: str) -> Text | None:
-    path = _path(args_text)
-    return None if not path else _muted(path)
 
 
 def _with_output(body: str, output: str) -> RenderableType:
@@ -207,39 +87,7 @@ def _with_output(body: str, output: str) -> RenderableType:
     return rendered
 
 
-# -- per-tool views --------------------------------------------------------
-
-def _write_live(args_text: str) -> tuple[str, str]:
-    loc = _write_loc(args_text)
-    return "write_file", " ".join(
-        p for p in (f"+{loc}" if loc is not None else "", _path(args_text)) if p
-    )
-
-
-def _edit_live(args_text: str) -> tuple[str, str]:
-    return "edit_file", " ".join(
-        p for p in (_edit_counts(args_text) or "", _path(args_text)) if p
-    )
-
-
-def _read_live(args_text: str) -> tuple[str, str]:
-    return "read_file", _path(args_text)
-
-
-def _read_settled(args_text: str) -> Text | None:
-    path = _path(args_text)
-    if not path:
-        return None
-    args, detail = json_tool_args(args_text), Text()
-    detail.append(path, style=theme.PALETTE["muted"])
-    ranges = [
-        f"{key}={args[key]}" for key in ("start_line", "end_line")
-        if args.get(key) is not None
-    ]
-    if ranges:
-        detail.append(f" [{', '.join(ranges)}]", style=theme.PALETTE["muted"])
-    return detail
-
+# -- per-tool bodies -------------------------------------------------------
 
 def _read_body(call: ToolCallView) -> RenderableType:
     path = _path(call.args)
@@ -273,80 +121,6 @@ def _plain_body(call: ToolCallView) -> RenderableType:
     return _with_output(body, call.output)
 
 
-def _bash_line(args_text: str) -> str:
-    """The command as one line, shared by the live and settled labels.
-
-    Not ``splitlines()[0]``: a command that opens with a blank line or spans
-    several lines would otherwise render as a bare "Running run_bash" while
-    it executes, only naming the command after it settled."""
-    return " ".join(_command(args_text).split())
-
-
-def _bash_settled(args_text: str) -> Text | None:
-    command = _bash_line(args_text)
-    return _muted(command) if command else None
-
-
-def _bash_live(args_text: str) -> tuple[str, str]:
-    return "run_bash", _bash_line(args_text)
-
-
-# -- MCP tools -------------------------------------------------------------
-#
-# A server's tools are namespaced ``mcp__<server>__<tool>`` for the provider,
-# which reads as noise in a transcript row; the display is ``server · tool``.
-
-MCP_PREFIX = "mcp__"
-
-
-def mcp_parts(tool_name: str) -> tuple[str, str] | None:
-    """``mcp__<server>__<tool>`` -> (server, tool), or None for a built-in.
-
-    Names are sanitized for the provider (dots/spaces become ``_``), so the
-    display is the sanitized spelling rather than the server's original
-    identifier; the server and tool are still legible, and the expanded body
-    carries the exact call."""
-    if not tool_name.startswith(MCP_PREFIX):
-        return None
-    server, _, tool = tool_name[len(MCP_PREFIX):].partition("__")
-    return server, tool
-
-
-def display_name(tool_name: str) -> str:
-    """The name a tool row shows (an MCP tool reads ``server · tool``)."""
-    parts = mcp_parts(tool_name)
-    if parts is None:
-        return tool_name or "tool"
-    server, tool = parts
-    return f"{server} · {tool}" if tool else server
-
-
-def _mcp_detail(args_text: str) -> str:
-    """A short, human argument for the one-line row.
-
-    Common MCP tools name a file/query/url first; otherwise fall back to the
-    compact JSON. Still-streaming JSON is salvaged for those same keys so the
-    live row fills in as the model types."""
-    args = json_tool_args(args_text)
-    for key in (
-        "path", "file_path", "filename", "query", "url", "pattern",
-        "command", "name", "prompt", "message",
-    ):
-        value = args.get(key) or _partial_string(args_text, key, unescape=True)
-        if isinstance(value, str) and value:
-            return " ".join(value.split())
-    try:
-        return json.dumps(args, ensure_ascii=False) if args else ""
-    except (TypeError, ValueError):
-        return ""
-
-
-def _mcp_settled(args_text: str) -> Text | None:
-    """The dimmed argument of a settled MCP row."""
-    detail = _mcp_detail(args_text)
-    return _muted(detail) if detail else None
-
-
 def _mcp_body(call: ToolCallView) -> RenderableType:
     """The expanded MCP call: its arguments, then its result."""
     args = json_tool_args(call.args)
@@ -357,48 +131,60 @@ def _mcp_body(call: ToolCallView) -> RenderableType:
     return _with_output(text, call.output)
 
 
-def _write_settled(args_text: str) -> Text | None:
-    loc, path = _write_loc(args_text), _path(args_text)
-    if loc is None:
-        return _path_settled(args_text)
-    return _counts_detail(loc, None, path)
-
-
-def _edit_settled(args_text: str) -> Text | None:
-    totals = _edit_totals(args_text)
-    if totals is None:
-        return _path_settled(args_text)
-    adds, dels = totals
-    return _counts_detail(adds, dels, _path(args_text))
-
-
-_DEFAULT: ToolView = (lambda a: ("tool", ""), lambda a: None, _plain_body)
-TOOL_VIEWS: dict[str, ToolView] = {
-    "write_file": (_write_live, _write_settled, _write_body),
-    "edit_file": (_edit_live, _edit_settled, _edit_body),
-    "read_file": (_read_live, _read_settled, _read_body),
-    "run_bash": (_bash_live, _bash_settled, _bash_body),
+TOOL_VIEWS: dict[str, Callable[[ToolCallView], RenderableType]] = {
+    "write_file": _write_body,
+    "edit_file": _edit_body,
+    "read_file": _read_body,
+    "run_bash": _bash_body,
 }
+
+
+# -- the two labels --------------------------------------------------------
+
+
+def _has_view(tool_name: str) -> bool:
+    """Whether this tool has a bespoke row; the others (subagent, ask_user…)
+    named themselves and showed no argument."""
+    return tool_name in TOOL_VIEWS or mcp_parts(tool_name) is not None
 
 
 def live_parts(tool_name: str, args_text: str) -> tuple[str, str]:
     """The shimmering tool name and the static argument-derived detail.
 
-    The detail is budgeted so the whole header (dot + space + name + detail)
-    never exceeds ``HEADER_MAX`` cells, so every tool's header has the same
-    max size and the live label does not shrink when the call finishes. A
-    tool without a bespoke view (subagent, ask_user, …) names itself, not
-    the anonymous "tool"."""
-    view = TOOL_VIEWS.get(tool_name)
-    if view is None:
-        name = display_name(tool_name)
-        detail = _mcp_detail(args_text) if mcp_parts(tool_name) else ""
-    else:
-        name, detail = view[0](args_text)
+    The detail is budgeted so the whole header (dot + space + verb + name +
+    detail) never exceeds ``HEADER_MAX`` cells, so every tool's header has the
+    same max size and the live label does not shrink when the call finishes.
+    A tool without a bespoke view names itself, not the anonymous "tool".
+
+    Streaming arguments are read by the same :func:`tool_text.derived` the
+    settled row uses, which salvages the still-partial JSON, so the count
+    grows as the model types and then stops moving."""
+    name = display_name(tool_name)
+    detail = ""
+    if _has_view(tool_name):
+        reads = derived(tool_name, args_text)
+        # A read names only its file while streaming: its window is not
+        # final until the call settles.
+        detail = reads.path if tool_name == "read_file" else reads.detail
     budget = HEADER_MAX - len(name) - 1
     if budget < 1:
         return name, ""
     return name, _shorten(detail, budget) if detail else detail
+
+
+def _settled_detail(tool_name: str, reads: Derived) -> Text | None:
+    """The dimmed detail: a write or an edit shows its counts in the diff
+    colours, everything else is muted."""
+    if not reads.detail:
+        return None
+    if tool_name in ("write_file", "edit_file") and reads.path \
+            and reads.detail != reads.path:
+        return _counts_detail(
+            reads.additions,
+            None if tool_name == "write_file" else reads.deletions,
+            reads.path,
+        )
+    return _muted(reads.detail)
 
 
 def summary_text(call: ToolCallView) -> Text:
@@ -407,8 +193,8 @@ def summary_text(call: ToolCallView) -> Text:
         return Text(call.name)
     text = Text(display_name(call.name))
     detail = (
-        _mcp_settled(call.args) if mcp_parts(call.name)
-        else TOOL_VIEWS.get(call.name, _DEFAULT)[1](call.args)
+        _settled_detail(call.name, derived(call.name, call.args))
+        if _has_view(call.name) else None
     )
     if detail is not None:
         budget = HEADER_MAX - len(text.plain) - 1
@@ -424,4 +210,4 @@ def summary_text(call: ToolCallView) -> Text:
 def body_renderable(call: ToolCallView) -> RenderableType:
     if mcp_parts(call.name):
         return _mcp_body(call)
-    return TOOL_VIEWS.get(call.name, _DEFAULT)[2](call)
+    return TOOL_VIEWS.get(call.name, _plain_body)(call)
