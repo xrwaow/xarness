@@ -9,16 +9,26 @@ import json
 import time
 import unittest
 from contextlib import asynccontextmanager
+from datetime import UTC
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from textual.app import App
 from textual.pilot import Pilot
 
+if TYPE_CHECKING:
+    from xarness.images import ImageAttachment
+
 from xarness import protocol
 from xarness.clientlib import ClientError
 from xarness.conversation import (
-    AssistantMessage, TextPart, Timing, ToolMessage, TurnStats, UserMessage,
+    AssistantMessage,
+    TextPart,
+    Timing,
+    ToolMessage,
+    TurnStats,
     Usage,
+    UserMessage,
 )
 from xarness.protocol import (
     CommandResult,
@@ -1225,8 +1235,8 @@ class LiveToolDetailTest(unittest.IsolatedAsyncioTestCase):
             ("w1", "write_file",
              '{"path": "a.py", "content": "a\\nb\\nc\\n"}', "+3 a.py"),
             ("e1", "edit_file",
-             '{"path": "b.py", "edits": [{"old_string": "x", '
-             '"new_string": "y\\nz"}]}', "+2 -1 b.py"),
+             ('{"path": "b.py", "edits": [{"old_string": "x", '
+             '"new_string": "y\\nz"}]}'), "+2 -1 b.py"),
             ("b1", "run_bash", '{"command": "grep -rn foo"}',
              "grep -rn foo"),
             # Leading newline: the command must still name itself live.
@@ -1298,8 +1308,8 @@ class LiveToolDetailTest(unittest.IsolatedAsyncioTestCase):
                 protocol.ToolOutputDelta(call_id="b1", text="first\n"))
             await pilot.pause()
             await pilot.pause()
-            entry = [e for e in app._flow_model.entries
-                     if isinstance(e.item, tflow.ToolItem)][0]
+            entry = next(e for e in app._flow_model.entries
+                     if isinstance(e.item, tflow.ToolItem))
             self.assertIs(entry.item.status, ToolStatus.MAKING_CALL)
             # No auto-expand: a running call stays collapsed until clicked.
             self.assertFalse(entry.item.expanded)
@@ -1347,8 +1357,8 @@ class LiveToolDetailTest(unittest.IsolatedAsyncioTestCase):
             ))
             await pilot.pause()
             await pilot.pause()
-            entry = [e for e in app._flow_model.entries
-                     if isinstance(e.item, tflow.ToolItem)][0]
+            entry = next(e for e in app._flow_model.entries
+                     if isinstance(e.item, tflow.ToolItem))
             self.assertIn("diff --git", entry.item.output)
             entry.item.expanded = True
             presentation = await app._presenter.present(entry, 80)
@@ -1392,7 +1402,10 @@ class SessionPopupRowTest(unittest.IsolatedAsyncioTestCase):
         lined up on the right of the name."""
         from xarness import theme
         from xarness.tui.list_picker import (
-            SESSION_ROW_WIDTH, SWATCH, THEME_SWATCH_KEYS, theme_options,
+            SESSION_ROW_WIDTH,
+            SWATCH,
+            THEME_SWATCH_KEYS,
+            theme_options,
         )
 
         options = theme_options(list(theme.THEMES), current=theme.CURRENT_THEME)
@@ -1413,8 +1426,8 @@ class SessionPopupRowTest(unittest.IsolatedAsyncioTestCase):
     def test_ask_state_gets_its_own_word(self) -> None:
         """A session blocked on its ask tool reads "ask", not "waiting"."""
         from xarness.tui.list_picker import (
-            STATE_WIDTH as _STATE_WIDTH,
             SPACER_ID,
+            STATE_WIDTH as _STATE_WIDTH,
             session_options,
         )
 
@@ -1746,7 +1759,7 @@ class SessionPopupRowTest(unittest.IsolatedAsyncioTestCase):
 
     def test_subagents_only_show_under_the_session_they_ran_from(self) -> None:
         """A draft chat lists top-level sessions alone; a subagent appears
-        only from its parent (or from the subagent itself)."""
+        with its whole group (parent and siblings included)."""
         from xarness.tui.list_picker import session_options
 
         def summary(name: str, parent: str | None = None) -> SessionSummary:
@@ -1757,13 +1770,16 @@ class SessionPopupRowTest(unittest.IsolatedAsyncioTestCase):
 
         entries = [summary("sess1"), summary("sess1/sub1", "sess1"),
                    summary("sess1/sub2", "sess1"), summary("sess2")]
-        names = lambda current: [str(o.id)  # noqa: E731
+        names = lambda current: [str(o.id)
                                  for o in session_options(entries, None, current)]
         assert names(None) == ["sess1", "sess2"]
         assert names("sess1") == ["sess1", "sess1/sub1", "sess1/sub2",
                                   "sess2"]
         assert names("sess2") == ["sess1", "sess2"]
-        assert names("sess1/sub1") == ["sess1", "sess1/sub1", "sess2"]
+        # From a subagent the whole group stays visible: parent, the
+        # subagent itself and its siblings.
+        assert names("sess1/sub1") == ["sess1", "sess1/sub1", "sess1/sub2",
+                                       "sess2"]
 
     def test_an_active_member_promotes_its_whole_group(self) -> None:
         """Attaching to an idle subagent keeps its parent and siblings in
@@ -1800,7 +1816,7 @@ class SessionPopupRowTest(unittest.IsolatedAsyncioTestCase):
     def test_idle_child_of_an_active_parent_stays_live(self) -> None:
         """A released subagent reads ``saved``, but while its parent is
         active it belongs above the gap, not with the old sessions."""
-        from xarness.tui.list_picker import STATE_WIDTH, SPACER_ID, session_options
+        from xarness.tui.list_picker import SPACER_ID, STATE_WIDTH, session_options
 
         def summary(name, state, active, parent=None, at="00:00:00"):
             return SessionSummary(
@@ -1969,8 +1985,8 @@ class InterruptSettleTest(unittest.IsolatedAsyncioTestCase):
             q.put_nowait(protocol.TurnEnded(outcome="cancelled"))
             await pilot.pause()
             self.assertTrue(
-                [e for e in app._flow_model.entries
-                 if isinstance(e.item, tflow.ThinkingItem)][0].item.done)
+                next(e for e in app._flow_model.entries
+                 if isinstance(e.item, tflow.ThinkingItem)).item.done)
 
         client = FakeClient(make_snapshot(state="running"))
         app = make_app(client)
@@ -2583,8 +2599,7 @@ class PresenterWidthTest(unittest.IsolatedAsyncioTestCase):
             self._model = SimpleNamespace(entries=[self])
 
     async def test_status_line_keeps_every_character(self) -> None:
-        from xarness.tui.transcript import Presenter
-        from xarness.tui.transcript import LineItem
+        from xarness.tui.transcript import LineItem, Presenter
 
         width = 20
         presentation = await Presenter().present(
@@ -2599,8 +2614,7 @@ class PresenterWidthTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(strip.cell_length, width)
 
     async def test_assistant_paragraph_keeps_word_tails(self) -> None:
-        from xarness.tui.transcript import Presenter
-        from xarness.tui.transcript import AssistantItem
+        from xarness.tui.transcript import AssistantItem, Presenter
 
         width = 16
         item = AssistantItem(chunks=["aaaaaa bbbb cc"])
@@ -2613,8 +2627,7 @@ class PresenterWidthTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(strip.cell_length, width)
 
     async def test_pending_strip_shows_its_running_time(self) -> None:
-        from xarness.tui.transcript import Presenter
-        from xarness.tui.transcript import PendingItem
+        from xarness.tui.transcript import PendingItem, Presenter
 
         item = PendingItem(label="Compacting", started=time.monotonic() - 3.0)
         presentation = await Presenter().present(self._Entry(item), 60)
@@ -2627,8 +2640,12 @@ class PresenterWidthTest(unittest.IsolatedAsyncioTestCase):
         """Live args and running times are dimmed like a settled row's
         detail; only the label participates in the shimmer sweep."""
         from xarness import theme
-        from xarness.tui.transcript import Presenter
-        from xarness.tui.transcript import PendingItem, ThinkingItem, ToolItem
+        from xarness.tui.transcript import (
+            PendingItem,
+            Presenter,
+            ThinkingItem,
+            ToolItem,
+        )
 
         muted = theme.PALETTE["muted"]
 
@@ -2666,8 +2683,7 @@ class PresenterWidthTest(unittest.IsolatedAsyncioTestCase):
         from unittest.mock import patch
 
         from xarness import theme
-        from xarness.tui.transcript import Presenter
-        from xarness.tui.transcript import ToolItem
+        from xarness.tui.transcript import Presenter, ToolItem
 
         item = ToolItem(call_id="c", name="run_bash",
                         args='{"command": "echo hi"}')
@@ -2735,6 +2751,126 @@ class TextSelectionTest(unittest.IsolatedAsyncioTestCase):
             )
 
 
+class WrappedCopyTest(unittest.IsolatedAsyncioTestCase):
+    """Copying a line the terminal wrapped into two rows copies one line."""
+
+    async def _copy_drag(self, item, down_rows: int = 1, size=(80, 24)):
+        """Drag from mid-row across ``down_rows`` rows over ``item``; return
+        ``(selected text, rows)`` where ``rows[i]`` is the content text of
+        the drag's start row ``+ i`` (read before the app closes)."""
+        app = make_app()
+        async with app.run_test(size=size) as pilot:
+            for _ in range(5):
+                await pilot.pause()
+            app._flow_model.append(item)
+            for _ in range(10):
+                await pilot.pause()
+            view = app.query_one("#chat-log")
+            row = next(
+                y for y in range(view.row_count)
+                if len(view.row_text(y).rstrip()) > 40
+            )
+            await pilot.mouse_down(offset=(30, row))
+            await pilot.mouse_up(offset=(30, row + down_rows))
+            for _ in range(5):
+                await pilot.pause()
+            rows = [view.row_text(row + i) for i in range(down_rows + 1)]
+            return app.screen.get_selected_text() or "", rows
+
+    async def test_a_wrapped_line_copies_as_one(self) -> None:
+        """User text and assistant prose alike: a line the terminal wrapped
+        into two rows copies as one, the seam rejoining without a newline."""
+        from xarness.tui.transcript import AssistantItem, UserItem
+
+        text = (
+            "one two three four five six seven eight nine ten eleven twelve "
+            "thirteen fourteen fifteen sixteen seventeen eighteen nineteen "
+            "twenty twentyone twentytwo twentythree twentyfour"
+        )
+        for item in (UserItem(text=text), AssistantItem(chunks=[text])):
+            with self.subTest(item=type(item).__name__):
+                selected, (a, b) = await self._copy_drag(item)
+                self.assertNotIn("\n", selected, repr(selected))
+                self.assertRegex(
+                    selected,
+                    rf"{a.rstrip().split()[-1]}[^\S\n]*{b.lstrip().split()[0]}",
+                )
+
+    async def _select_all(self, item) -> str:
+        """Present ``item`` and yank the whole transcript (select-all)."""
+        from textual.selection import Selection
+
+        app = make_app()
+        async with app.run_test(size=(80, 24)) as pilot:
+            for _ in range(5):
+                await pilot.pause()
+            app._flow_model.append(item)
+            for _ in range(10):
+                await pilot.pause()
+            return app.query_one("#chat-log").get_selection(
+                Selection(None, None),
+            )[0]
+
+    async def test_lists_copy_as_markdown_with_single_newlines(self) -> None:
+        """A yank gets markdown markers and one newline per item."""
+        from xarness.tui.transcript import AssistantItem
+
+        selected = await self._select_all(AssistantItem(
+            chunks=["1. First\n2. Second\n\n- alpha\n- beta"],
+        ))
+        lines = [line.rstrip() for line in selected.split("\n")]
+        start = lines.index("1. First")
+        self.assertEqual(
+            lines[start:start + 4],
+            ["1. First", "2. Second", "- alpha", "- beta"],
+            repr(selected),
+        )
+
+    async def test_a_wrapped_list_item_still_copies_as_one_line(self) -> None:
+        """A wrapped item is one line, and the next item is one newline away."""
+        from xarness.tui.transcript import AssistantItem
+
+        selected = await self._select_all(AssistantItem(
+            chunks=["1. " + "word " * 20 + "\n2. second item"],
+        ))
+        lines = [line.rstrip() for line in selected.split("\n")]
+        first = next(i for i, line in enumerate(lines)
+                     if line.startswith("1. word"))
+        self.assertTrue(lines[first].endswith("word"), repr(selected))
+        self.assertEqual(lines[first + 1], "2. second item", repr(selected))
+
+    async def test_copied_lines_have_no_presenter_inset(self) -> None:
+        """The presenter's one-cell gutter is layout, not copied text."""
+        from xarness.tui.transcript import AssistantItem
+
+        selected = await self._select_all(
+            AssistantItem(chunks=["plain markdown line"]),
+        )
+        lines = [line.rstrip() for line in selected.split("\n")]
+        self.assertIn("plain markdown line", lines, repr(selected))
+        self.assertNotIn(" plain markdown line", lines, repr(selected))
+
+    async def test_two_source_lines_copy_as_two(self) -> None:
+        """Undoing soft wraps must not merge lines the model broke itself:
+        each line wraps, and the break between them survives the copy."""
+        from xarness.tui.transcript import AssistantItem
+
+        first = (
+            "first line of the answer, long enough to wrap for sure at this "
+            "width because it goes on well past the eighty columns a test "
+            "terminal has, and then some more words after that, still more"
+        )
+        second = (
+            "second line of the answer, also long enough to wrap for sure at "
+            "this width because it goes on well past the eighty columns a "
+            "test terminal has, and then some more words after that too, ok"
+        )
+        item = AssistantItem(chunks=[first, second])
+        selected, (_, wrapped, _, _start) = await self._copy_drag(item, down_rows=3)
+        joined, restarted = selected.split("\n")
+        # Rows of one source line rejoin; the model's own break stays.
+        self.assertIn(wrapped.lstrip().split()[0], joined)
+        self.assertTrue(restarted.lstrip().startswith("second line"), repr(selected))
 
 
 class DiffSummaryListTest(unittest.IsolatedAsyncioTestCase):
@@ -3518,7 +3654,7 @@ class UndoAffordanceClickTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_the_whole_message_box_is_the_click_target(self) -> None:
         async def script(pilot, client, app):
-            x, y = self._located(app, "hello there")
+            _x, y = self._located(app, "hello there")
             # Every cell of the box arms it: the far right of the text row and
             # the blank padding rows above and below the text. Clicking the
             # message again closes it.
@@ -3581,11 +3717,11 @@ class UndoAffordanceClickTest(unittest.IsolatedAsyncioTestCase):
 
 class RelativeTimeFormatTest(unittest.TestCase):
     def test_days_are_not_rendered_as_hours(self) -> None:
-        from datetime import datetime, timedelta, timezone
+        from datetime import datetime, timedelta
 
         from xarness.tui.list_picker import relative_time
 
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         self.assertEqual(relative_time((now - timedelta(days=2)).isoformat()), "2d")
         self.assertEqual(relative_time((now - timedelta(hours=3)).isoformat()), "3h00m")
         self.assertEqual(relative_time(None), "?")
@@ -3783,3 +3919,98 @@ class AskFlowTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(
                 [c for _, c in client.commands if c.type == "answer_ask"], [],
             )
+
+
+class EffortMenuTest(unittest.IsolatedAsyncioTestCase):
+    """The footer's :effort chip opens the inline menu; a pick posts
+    SetEffort (live session) or updates the draft request."""
+
+    @staticmethod
+    def _status(**extra) -> Status:
+        return Status(
+            state="idle", session_name="s1", workspace="/tmp/ws", mode="write",
+            model_name="m", model_id="vendor/mx", cot_strength="medium",
+            effort_options=["high", "medium", "low"], **extra,
+        )
+
+    async def test_chip_click_opens_the_menu_and_a_pick_posts_the_command(self) -> None:
+        from xarness.tui.widgets import EffortMenu, StatusBar
+
+        client = FakeClient(Snapshot(page={"messages": []}, status=self._status()))
+        app = make_app(client)
+        async with run_app(app) as pilot:
+            bar = app.query_one("#status-bar", StatusBar)
+            self.assertEqual(bar.effort_col, len("mx"))  # chip after the model name
+            # Clicking the chip opens the menu (the meta styles round-trip).
+            await pilot.click("#status-bar", offset=(bar.effort_col + 1, 0))
+            await pilot.pause()
+            menu = app.query_one(EffortMenu)
+            self.assertTrue(menu.menu_open)
+            # It hugs the status bar: its bottom edge is the bar's top.
+            self.assertEqual(menu.region.y + menu.size.height, bar.region.y)
+            self.assertEqual(app._effort_menu(), ["off", "low", "medium", "high", "auto"])
+            # Down from the highlighted current level ("medium") to "high".
+            await pilot.press("down", "enter")
+            await pilot.pause()
+            self.assertEqual([(n, c.type, c.effort) for n, c in client.commands],
+                             [("s1", "set_effort", "high")])
+            self.assertFalse(menu.menu_open)
+
+    async def test_menu_orders_the_provider_levels_naturally(self) -> None:
+        """minimal/xhigh (OpenRouter) land in their natural order, not
+        alphabetically."""
+        status = Status(
+            state="idle", session_name="s1", workspace="/tmp/ws", mode="write",
+            model_name="m", model_id="vendor/mx", cot_strength="auto",
+            effort_options=["xhigh", "minimal", "high"],
+        )
+        app = make_app(FakeClient(Snapshot(page={"messages": []}, status=status)))
+        async with run_app(app):
+            self.assertEqual(
+                app._effort_menu(), ["off", "minimal", "high", "xhigh", "auto"],
+            )
+
+    async def test_escape_and_blur_dismiss_without_a_command(self) -> None:
+        from xarness.tui.widgets import EffortMenu
+
+        client = FakeClient(Snapshot(page={"messages": []}, status=self._status()))
+        app = make_app(client)
+        async with run_app(app) as pilot:
+            app._pick_effort()
+            await pilot.pause()
+            menu = app.query_one(EffortMenu)
+            await pilot.press("escape")
+            await pilot.pause()
+            self.assertFalse(menu.menu_open)
+            self.assertEqual(client.commands, [])
+
+    async def test_draft_pick_updates_the_request_and_the_label(self) -> None:
+        client = FakeClient(make_snapshot())
+        app = make_app(client, session_name=None)
+        async with run_app(app) as pilot:
+            app._set_effort("high")
+            await pilot.pause()
+            self.assertEqual(app.draft_request.cot_strength, "high")
+            self.assertEqual(app.view_status.cot_strength, "high")
+            self.assertEqual(client.commands, [])
+
+
+class SettingsIdleOnlyTest(unittest.IsolatedAsyncioTestCase):
+    """Mode, effort and model are idle-only (the host refuses them mid-turn
+    too): the TUI refuses them itself, in the host's own words."""
+
+    async def test_settings_are_refused_while_running(self) -> None:
+        client = FakeClient(make_snapshot("running"))
+        app = make_app(client)
+        async with run_app(app) as pilot:
+            app._switch_mode()
+            app._pick_effort()
+            app._pick_model()
+            await pilot.pause()
+            self.assertEqual(client.commands, [])
+            self.assertEqual(app.view_status.mode, "write")
+            lines = [e.item.text for e in app._flow_model.entries
+                     if isinstance(e.item, tflow.LineItem)]
+            self.assertEqual(lines, [
+                "wait for the current turn or compaction to finish first",
+            ] * 3)

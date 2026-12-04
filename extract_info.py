@@ -24,25 +24,24 @@ import json
 import sys
 from pathlib import Path
 
-
 # Running from a checkout: use the local package even if it is not installed.
 _SRC = Path(__file__).resolve().parent / "src"
 if _SRC.is_dir():
     sys.path.insert(0, str(_SRC))
 
-from xarness import gitwork  # noqa: E402
-from xarness.cli import build_parser  # noqa: E402
-from xarness.config import (  # noqa: E402
+from xarness import gitwork
+from xarness.cli import build_parser
+from xarness.config import (
     DEFAULT_CONFIG_PATH,
     ConfigError,
     ensure_config,
     load_sectioned,
 )
-from xarness.prompts import system_prompt  # noqa: E402
-from xarness.sandbox import SandboxRuntime, SandboxUnavailable  # noqa: E402
-from xarness.session_store import load_metas  # noqa: E402
-from xarness.tools import build_registry  # noqa: E402
-from xarness.workspace import WorkspaceState, load_workspace_refs  # noqa: E402
+from xarness.prompts import system_prompt
+from xarness.sandbox import SandboxRuntime, SandboxUnavailable
+from xarness.session_store import load_metas
+from xarness.tools import build_registry
+from xarness.workspace import WorkspaceState, load_workspace_refs
 
 
 async def _ask_user(questions: list[str]) -> list[str] | None:

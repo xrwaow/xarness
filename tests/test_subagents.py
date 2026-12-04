@@ -10,9 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from xarness import host as host_mod
-from xarness import session as session_mod
-from xarness import protocol, session_store
+from xarness import host as host_mod, protocol, session as session_mod, session_store
 from xarness.config import ConfigError, load_sectioned
 from xarness.errors import SessionError
 from xarness.host import Host

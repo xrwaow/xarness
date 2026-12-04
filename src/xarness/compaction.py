@@ -90,7 +90,7 @@ async def summarize(
         if isinstance(event, ContentDelta):
             parts.append(event.text)
         elif isinstance(event, StreamError):
-            raise RuntimeError(event.message)
+            raise RuntimeError(event.message)  # noqa: TRY004 - stream failure, not a type error
         elif isinstance(event, RoundComplete):
             usage = event.usage
             break

@@ -57,8 +57,8 @@ from .sandbox import (
 class Tool:
     name: str
     description: str
-    args_model: "type[BaseModel]"
-    handler: "Callable[[BaseModel], Awaitable[ToolResult]]"
+    args_model: type[BaseModel]
+    handler: Callable[[BaseModel], Awaitable[ToolResult]]
     # The provider-facing JSON schema, computed once at construction (it is
     # immutable; regenerating it per tool per round was pure waste).
     schema: dict[str, Any] = field(default_factory=dict)
@@ -75,7 +75,7 @@ class Tool:
             self.schema = ToolRegistry._schema_of(self)
 
 
-def tool(name: str, description: str, args_model: "type[BaseModel]") -> Callable:
+def tool(name: str, description: str, args_model: type[BaseModel]) -> Callable:
     """Decorator: pair an async handler with its pydantic args model.
 
     The provider-facing JSON schema is generated from the model, and the
@@ -439,7 +439,7 @@ class ToolRegistry:
                 _usage_sink.reset(usage_token)
                 _output_limit.reset(limit_token)
                 _output_sink.reset(token)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - a failed tool call is a result, not a crash
             result = _denied(f"{type(exc).__name__}: {exc}")
         result = result._replace(
             content=_truncate_output(result.content, self.max_output_chars),
@@ -574,8 +574,8 @@ def _make_read_tool(sandbox: SandboxConfig, default_timeout: float) -> Tool:
             # trailing newline) followed by the slice.
             command = [
                 "sh", "-c",
-                'n=$(awk \'END{print NR}\' "$1"); printf "%d\\n" "$n"; '
-                'sed -n "${2},${3}p" -- "$1"',
+                ('n=$(awk \'END{print NR}\' "$1"); printf "%d\\n" "$n"; '
+                'sed -n "${2},${3}p" -- "$1"'),
                 "read", target, str(start), str(end if end is not None else 10**9),
             ]
         else:
@@ -622,21 +622,21 @@ def _make_read_tool(sandbox: SandboxConfig, default_timeout: float) -> Tool:
 def _outline_result(path: str, total_lines: int, contents: str, truncated: bool) -> ToolResult:
     """Outline (Python) or preview (anything else) of a large file."""
     if truncated:
-        return _ok((
+        return _ok(
             f"[this file is larger than {READ_CAP // (1024 * 1024)} MiB, so only "
             "its first part was read; pass start_line/end_line to read specific "
             "sections]\n"
             f"{_preview(contents)}"
-        ))
+        )
     outline = _python_outline(contents) if path.lower().endswith(".py") else None
     if outline is None:
-        return _ok((
+        return _ok(
             f"[showing lines 1-{min(PREVIEW_LINES, total_lines)} of {total_lines}; this "
             "file is too large to read all at once and has no outline — pass "
             "start_line/end_line to read specific sections]\n"
             f"{_preview(contents)}"
-        ))
-    return _ok((
+        )
+    return _ok(
         "File outline retrieved. This file is too large to read all at once, so "
         "the outline below shows the file's structure with line numbers.\n"
         "\n"
@@ -653,7 +653,7 @@ def _outline_result(path: str, total_lines: int, contents: str, truncated: bool)
         "with the same path plus start_line and end_line from the outline above.\n"
         "For example, to read a function shown as [L100-150], use start_line: 100 "
         "and end_line: 150."
-    ))
+    )
 
 
 def _preview(contents: str) -> str:
@@ -693,9 +693,9 @@ def _make_write_tool(sandbox: SandboxConfig, default_timeout: float) -> Tool:
         result = await run_in_sandbox(
             sandbox,
             ["sh", "-c",
-             'mkdir -p -- "$(dirname -- "$1")" && '
+             ('mkdir -p -- "$(dirname -- "$1")" && '
              '{ if [ -e "$1" ]; then echo existing; else echo new; fi; '
-             'tee -- "$1" >/dev/null; }',
+             'tee -- "$1" >/dev/null; }'),
              "write_file", target],
             timeout=default_timeout,
             input_bytes=content.encode(),
@@ -719,7 +719,7 @@ class _EditError(Exception):
     """One edit in a batch did not match; nothing was written."""
 
 
-def _apply_edits(current: str, edits: "list[EditSpec]") -> str:
+def _apply_edits(current: str, edits: list[EditSpec]) -> str:
     """Apply every edit in order, or raise: the batch is all-or-nothing.
 
     Each edit is matched against the text the previous ones produced (so a
@@ -1212,7 +1212,7 @@ def _mcp_schema(input_schema: dict[str, Any]) -> dict[str, Any]:
     defs = schema.pop("$defs", {}) or schema.pop("definitions", {})
     try:
         flat = ToolRegistry._flatten_schema(schema, defs)
-    except Exception:
+    except Exception:  # noqa: BLE001 - an un-flattenable schema degrades to an empty object schema
         return empty
     if not isinstance(flat, dict):
         return empty

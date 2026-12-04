@@ -4,12 +4,22 @@ from __future__ import annotations
 
 import unittest
 
-from xarness.conversation import SUMMARY_PREFIX, Timing, ToolCall, Usage
-from xarness.conversation import AssistantMessage, ToolMessage, TurnStats, user_message
+from xarness.conversation import (
+    SUMMARY_PREFIX,
+    AssistantMessage,
+    Timing,
+    ToolCall,
+    ToolMessage,
+    TurnStats,
+    Usage,
+    user_message,
+)
 from xarness.protocol import (
     ContentDelta,
+    MessageAdded,
     ProcessingStarted,
     ReasoningDelta,
+    RoundComplete,
     Snapshot,
     Status,
     StreamError,
@@ -18,8 +28,6 @@ from xarness.protocol import (
     ToolCallStarted,
     ToolFinished,
     ToolUsageChanged,
-    RoundComplete,
-    MessageAdded,
     TurnEnded,
 )
 from xarness.tui import transcript as tr

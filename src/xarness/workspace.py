@@ -41,7 +41,10 @@ from bisect import bisect_left
 from collections.abc import Collection, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from .gitwork import TurnCheckpoint
 
 from . import gitwork, session_store
 from .errors import SessionError
@@ -489,7 +492,7 @@ class WorkspaceState:
             return tuple(unrestorable)
 
     async def undo(
-        self, session: str, turns: list[tuple[str, "TurnCheckpoint"]],
+        self, session: str, turns: list[tuple[str, TurnCheckpoint]],
     ) -> list[str]:
         """Path-scoped undo of one session's turns (newest first).
 
@@ -617,8 +620,8 @@ class RebaselineResult:
 
 
 async def rebaseline(
-    state: "WorkspaceState", *, accept: bool, viewer: str | None = None,
-) -> "RebaselineResult":
+    state: WorkspaceState, *, accept: bool, viewer: str | None = None,
+) -> RebaselineResult:
     """Lock in or discard a workspace's pending changes — the ONE
     implementation behind a session's /accept and /reject and a draft's
     workspace-level endpoints.
@@ -924,7 +927,7 @@ def _prune_empty_parents(root: Path, target: Path) -> None:
 
 async def open_workspace(
     root: Path, *, persist: bool = True, allow_init: bool = True,
-) -> "WorkspaceState | None":
+) -> WorkspaceState | None:
     """Open the tracked state for ``root``'s repo (detecting, or when allowed
     initializing one). None when the directory cannot be tracked.
 

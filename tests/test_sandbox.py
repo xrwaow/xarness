@@ -14,13 +14,14 @@ import uuid
 from pathlib import Path
 from unittest import mock
 
+from pydantic import ValidationError
+
 from xarness.config import RefSpec, SandboxSettings
 from xarness.sandbox import (
     CACHE_ANCHOR,
     REFS_ANCHOR,
-    ContainerRef,
-    bind_ref,
     SANDBOX_CARGO_TARGET_DIR,
+    ContainerRef,
     SandboxConfig,
     SandboxResult,
     SandboxRuntime,
@@ -29,9 +30,9 @@ from xarness.sandbox import (
     _etc_skeleton,
     _host_venv_python,
     _shadow_placeholders,
+    bind_ref,
     sandbox_cache_root,
 )
-
 
 # ----------------------------------------------------------------------
 # Shared argv helpers: bwrap bind pairs are [flag, src, dest], so the
@@ -42,7 +43,7 @@ from xarness.sandbox import (
 
 def argv_binds(argv: list[str]) -> list[tuple[str, str, str]]:
     """(flag, source, destination) for every --ro-bind/--bind/--dev-bind."""
-    return [(argv[i], argv[i + 1], argv[i + 2]) for i, a in enumerate(argv)
+    return [(a, argv[i + 1], argv[i + 2]) for i, a in enumerate(argv)
             if a in ("--ro-bind", "--bind", "--dev-bind")]
 
 
@@ -456,7 +457,7 @@ class ContainerMountsTest(SandboxArgvTest):
         for path in ("/etc/ssl", "/etc/pki", "/etc/alternatives"):
             if Path(path).exists():
                 self.assertIn(path, argv_destinations(argv))
-                flag, src, dest = next(
+                flag, _src, _dest = next(
                     b for b in argv_binds(argv) if b[2] == path)
                 self.assertEqual(flag, "--ro-bind")
 
@@ -474,7 +475,7 @@ class ContainerMountsTest(SandboxArgvTest):
         i = argv.index("--hostname")
         self.assertEqual(argv[i + 1], "sandbox")
         # LANG is re-set after the clear.
-        self.assertGreater([j for j in setenvs if argv[j + 1] == "LANG"][0], clear)
+        self.assertGreater(next(j for j in setenvs if argv[j + 1] == "LANG"), clear)
 
     def test_caches_and_env_under_cache_anchor(self):
         for config in (self.config(), self.rich_config()):
@@ -500,7 +501,7 @@ class ContainerMountsTest(SandboxArgvTest):
             self.assertEqual(SANDBOX_CARGO_TARGET_DIR,
                              "/workspace/target-sandbox")
             binds = argv_binds(argv)
-            flag, src, dest = next(b for b in binds if b[2] == "/workspace")
+            flag, src, _dest = next(b for b in binds if b[2] == "/workspace")
             self.assertEqual(flag, "--bind")
             self.assertEqual(src, str(self.workspace))
 
@@ -730,7 +731,7 @@ class ContainerMountsTest(SandboxArgvTest):
         for sys_path in ("/proc/driver/nvidia", "/sys/bus/pci",
                          "/sys/class/drm", "/sys/devices"):
             if Path(sys_path).exists():
-                flag, src, dest = next(
+                flag, src, _dest = next(
                     b for b in argv_binds(argv) if b[2] == sys_path)
                 self.assertEqual(flag, "--ro-bind")
                 self.assertEqual(src, sys_path)
@@ -754,19 +755,19 @@ class ContainerMountsTest(SandboxArgvTest):
     # argv identity (Part 3, parametrized)
 
     def test_argv_changes_iff_a_mount_input_changes(self):
-        base = dict(
-            external_refs=SandboxConfig.resolve_auto_refs(
+        base = {
+            "external_refs": SandboxConfig.resolve_auto_refs(
                 self.workspace, ["docs/spec.md"]),
-        )
+        }
         (self.workspace / "docs").mkdir()
         (self.workspace / "docs" / "spec.md").write_text("x\n")
         (self.workspace / "x").write_text("x\n")
         cases = [
-            ("read_only", dict(read_only=True)),
-            ("allow_network", dict(allow_network=True)),
-            ("gpu_access", dict(gpu_access=True)),
-            ("use_sandbox", dict(use_sandbox=False)),
-            ("filter_list", dict(filter_list=["x"])),
+            ("read_only", {"read_only": True}),
+            ("allow_network", {"allow_network": True}),
+            ("gpu_access", {"gpu_access": True}),
+            ("use_sandbox", {"use_sandbox": False}),
+            ("filter_list", {"filter_list": ["x"]}),
         ]
         for name, change in cases:
             with self.subTest(field=name):
@@ -852,9 +853,11 @@ class ConfigFlagsTest(SandboxArgvTest):
                          str(self.workspace / "notes.txt"))
 
     def test_sandboxed_requires_bwrap(self):
-        with mock.patch("shutil.which", return_value=None):
-            with self.assertRaises(SandboxUnavailable):
-                SandboxConfig(workspace=self.workspace)
+        with (
+            mock.patch("shutil.which", return_value=None),
+            self.assertRaises(SandboxUnavailable),
+        ):
+            SandboxConfig(workspace=self.workspace)
 
     def test_isolation_settings_ignored_unsandboxed(self):
         config = self.config(use_sandbox=False, filter_list=["secret.txt"],
@@ -960,18 +963,18 @@ class ConfigFlagsTest(SandboxArgvTest):
         assert runtime.shell is not None
         self.assertEqual(runtime.shell.default_timeout, 0.5)
         # The validator requires > 0.
-        with self.assertRaises(Exception):
+        with self.assertRaises(ValidationError):
             SandboxSettings(default_timeout=0)
 
     # -- read_only (plan mode) -----------------------------------------
 
     def test_read_only_flips_workspace_bind_to_ro(self):
         argv = self.argv()
-        flag, src, dest = next(b for b in argv_binds(argv) if b[2] == "/workspace")
+        flag, src, _dest = next(b for b in argv_binds(argv) if b[2] == "/workspace")
         self.assertEqual(flag, "--bind")
         self.assertEqual(src, str(self.workspace))
         argv = self.argv(read_only=True)
-        flag, src, dest = next(b for b in argv_binds(argv) if b[2] == "/workspace")
+        flag, src, _dest = next(b for b in argv_binds(argv) if b[2] == "/workspace")
         self.assertEqual(flag, "--ro-bind")
 
     # -- from_settings equivalence --------------------------------------
@@ -1170,7 +1173,7 @@ class ContainerExecTest(unittest.TestCase):
         import subprocess
         before = subprocess.run(
             ["git", "-C", str(self.workspace), "status", "--porcelain"],
-            capture_output=True, text=True).stdout
+            capture_output=True, text=True, check=False).stdout
         config = self.session_config(git_dir=self.workspace / ".git")
         (r,) = self.run_session(
             SandboxSession(config),
@@ -1180,7 +1183,7 @@ class ContainerExecTest(unittest.TestCase):
         self.assertEqual(r.exit_code, 0, r.stdout)
         after = subprocess.run(
             ["git", "-C", str(self.workspace), "status", "--porcelain"],
-            capture_output=True, text=True).stdout
+            capture_output=True, text=True, check=False).stdout
         self.assertEqual(before, after)
 
     # 2. writes

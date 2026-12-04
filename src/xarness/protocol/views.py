@@ -138,11 +138,14 @@ class Status(BaseModel):
     mode: Mode = "write"
     model_name: str = ""
     model_id: str = ""
-    cot_strength: str = "medium"
+    cot_strength: str = "auto"
     max_context: int = 128_000
+    # The provider's advertised effort levels (None = unknown); drives the
+    # footer's effort picker.
+    effort_options: list[str] | None = None
     # Auto-compaction fires at ``auto_compact_threshold`` of ``max_context``,
     # so the window a turn can actually fill is smaller than the model's.
-    auto_compact: bool = False
+    auto_compact: bool = True
     auto_compact_threshold: float = 0.9
     # Whether reasoning is sent back on later rounds. It decides whether a
     # turn's reasoning tokens count toward the context the footer reports,
@@ -243,10 +246,9 @@ class PartialRound(BaseModel):
         elif kind == "tool_output_delta":
             if (call := self.find_call(event.call_id)) is not None:
                 call.content += event.text
-        elif kind == "tool_finished":
-            if (call := self.find_call(event.call_id)) is not None:
-                call.status = event.status
-                call.content = event.content
+        elif kind == "tool_finished" and (call := self.find_call(event.call_id)) is not None:
+            call.status = event.status
+            call.content = event.content
 
     def __bool__(self) -> bool:
         return bool(self.reasoning or self.content or self.tool_calls)
@@ -359,6 +361,9 @@ class SessionSummary(BaseModel):
     # "hosted" (the reaper releases warm idle sessions, hosted or not).
     active: bool = False
     clients_attached: int = 0
+    # The first user input's opening (see session_store.session_title); a
+    # session saved before it existed has none — display the id instead.
+    title: str | None = None
     model: str | None = None
     sandbox: str | None = None
     last_user_message_at: str | None = None

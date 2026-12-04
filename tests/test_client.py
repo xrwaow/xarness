@@ -13,13 +13,13 @@ from xarness.config import CotStrength, ProviderProfile
 from xarness.protocol import (
     ContentDelta,
     ProcessingStarted,
-    StreamError,
     RoundComplete,
+    StreamError,
     Usage,
 )
 
 PROFILE = ProviderProfile(
-    base_url="https://api.example.test/v1",
+    base_url="https://api.example.test/v1", api_key_env=None,
     model_id="test-model",
     max_context=1000,
     cot_strength=CotStrength.MEDIUM,
@@ -312,3 +312,24 @@ def test_validation_error_is_reported_as_readable_fields() -> None:
     assert "body.add_mcp_server.command: Input should be a valid string" in text
     assert "body.add_mcp_server.url: Extra inputs are not permitted" in text
     assert "[{" not in text
+
+
+def test_auto_effort_is_omitted() -> None:
+    for strength in (CotStrength.AUTO, CotStrength.OFF):
+        profile = PROFILE.model_copy(update={"cot_strength": strength})
+        payload = ChatClient(profile, "key", transport=FlakyTransport(0)).build_payload([])
+        assert "reasoning_effort" not in payload
+
+
+def test_allow_fallbacks_rides_on_provider_routing() -> None:
+    build = ChatClient(PROFILE, "key", transport=FlakyTransport(0)).build_payload
+    assert "provider" not in build([])  # no routing configured: nothing sent
+    profile = PROFILE.model_copy(update={
+        "provider": {"order": ["alpha"]}, "allow_fallbacks": True,
+    })
+    payload = ChatClient(profile, "key", transport=FlakyTransport(0)).build_payload([])
+    assert payload["provider"] == {"allow_fallbacks": True, "order": ["alpha"]}
+    # The config's own allow_fallbacks wins over the field default.
+    profile = profile.model_copy(update={"provider": {"allow_fallbacks": False}})
+    payload = ChatClient(profile, "key", transport=FlakyTransport(0)).build_payload([])
+    assert payload["provider"] == {"allow_fallbacks": False}

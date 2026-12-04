@@ -28,6 +28,25 @@ StatusBar {
     padding: 0;
 }
 
+/* The inline effort menu (EffortMenu): a small out-of-flow overlay
+   positioned in code right above the status bar's effort chip. */
+EffortMenu {
+    position: absolute;
+    layer: overlay;
+    width: auto;
+    height: auto;
+    background: $c-surface;
+    padding: 0;
+}
+
+EffortMenu > Static { width: 1fr; height: 1; padding: 0 1; color: $c-text; }
+
+EffortMenu > Static:hover,
+EffortMenu > Static.selected {
+    background: $c-border;
+    color: $c-accent;
+}
+
 GeneratingBar {
     display: none;
     width: auto;
@@ -157,11 +176,18 @@ DiffSummary.visible {
 
 /* Hovering the bar underlines what a click does: toggle the list (label and
    counts). The scope chip is a click target of its own, so it keeps its own
-   styling instead. */
+   styling instead. A hovered diff row underlines ALL of its text: the row
+   gets .hovered from DiffSummary.on_mouse_move (:hover only reaches one
+   cell), and text-style inherits into the cells. */
 DiffSummary:hover #diff-summary-text,
 DiffSummary:hover #diff-summary-add,
 DiffSummary:hover #diff-summary-del,
-.diff-row:hover {
+DiffSummary #diff-summary-text:hover,
+DiffSummary #diff-summary-add:hover,
+DiffSummary #diff-summary-del:hover,
+.diff-row:hover,
+.diff-row.hovered,
+.diff-row.hovered > Static {
     text-style: underline;
 }
 
@@ -261,7 +287,9 @@ DiffSummary.expanded #diff-body {
     height: auto;
 }
 
-.diff-section-row:hover {
+.diff-section-row:hover,
+.diff-section-row.hovered,
+.diff-section-row.hovered > Static {
     text-style: underline;
 }
 

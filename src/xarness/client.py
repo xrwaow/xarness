@@ -36,15 +36,6 @@ _TIMEOUT = httpx.Timeout(connect=15.0, read=300.0, write=30.0, pool=15.0)
 _RETRY_ATTEMPTS = 3
 _RETRY_BACKOFF = 0.3
 
-# cot_strength -> the reasoning-effort-style parameter this provider expects.
-# Kept isolated so per-provider adjustments never touch the rest of the code.
-def reasoning_effort_for(strength: CotStrength) -> str | None:
-    """Map config ``cot_strength`` to the provider's reasoning-effort param.
-
-    "off" omits the parameter entirely, which is the portable way to ask
-    for no deliberate reasoning across OpenAI-compatible APIs."""
-    return None if strength is CotStrength.OFF else strength.value
-
 
 class _ToolCallAccumulator:
     """Tracks in-progress tool calls by stream index across chunks.
@@ -150,11 +141,19 @@ class ChatClient:
             "stream": True,
             "stream_options": {"include_usage": True},
         }
-        effort = reasoning_effort_for(self._profile.cot_strength)
-        if effort is not None:
-            payload["reasoning_effort"] = effort
+        # "off" and "auto" omit the parameter entirely: "off" is the portable
+        # way to ask for no deliberate reasoning across OpenAI-compatible
+        # APIs, "auto" defers to the provider's own default.
+        strength = self._profile.cot_strength
+        if strength not in (CotStrength.OFF, CotStrength.AUTO):
+            payload["reasoning_effort"] = strength.value
         if self._profile.provider is not None:
-            payload["provider"] = self._profile.provider
+            # OpenRouter routing; the config's own keys (including an
+            # explicit allow_fallbacks) win over the field default.
+            payload["provider"] = {
+                "allow_fallbacks": self._profile.allow_fallbacks,
+                **self._profile.provider,
+            }
         if tools:
             payload["tools"] = tools
         return payload
@@ -181,10 +180,11 @@ class ChatClient:
         usage: Usage | None = None
         tool_calls = _ToolCallAccumulator()
         received_any = False
+        payload = self.build_payload(wire_messages, tools)
         for attempt in range(1, _RETRY_ATTEMPTS + 1):
             try:
                 async with self._client().stream(
-                    "POST", url, json=self.build_payload(wire_messages, tools), headers=headers
+                    "POST", url, json=payload, headers=headers
                 ) as response:
                     if response.status_code != 200:
                         detail = (await response.aread()).decode(errors="replace").strip()

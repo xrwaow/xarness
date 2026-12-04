@@ -35,6 +35,7 @@ const STORAGE = {
   token: 'xarness.token',
   theme: 'xarness.theme',
   model: 'xarness.model',
+  effort: 'xarness.effort',
   workspace: 'xarness.workspace',
   sidebar: 'xarness.sidebar',
 };
@@ -188,7 +189,18 @@ const shortName = (name) => (!name ? '' : name.includes('/') ? name.split('/').s
 const byRecent = (a, b) =>
   (Date.parse(b.last_user_message_at || b.updated_at || 0) || 0) -
   (Date.parse(a.last_user_message_at || a.updated_at || 0) || 0);
-const sessionLabel = (entry) => (entry.parent_id ? `↳ ${entry.name.split('/').pop()}` : entry.name);
+// A session's display name: the title generated from its first message,
+// falling back to the host's opaque session id.
+const sessionLabel = (entry) =>
+  entry.parent_id ? `↳ ${entry.name.split('/').pop()}` : (entry.title || entry.name);
+// The footer's model/effort pair: the same formula as the server's
+// model_label, but with the locally picked effort (a draft's override does
+// not reach the server-side label).
+const effortLabel = (status) => {
+  const effort = status.cot_strength || 'auto',
+    modelText = (status.model_id || '').split('/').pop() || status.model_name || '';
+  return { effort, modelText, label: modelText ? `${modelText}:${effort}` : '' };
+};
 const sessionWhen = (entry) => relativeTime(entry.last_user_message_at || entry.updated_at);
 const bySectionThenRecent = (a, b) => (a.active !== b.active ? (a.active ? -1 : 1) : byRecent(a, b));
 const startOfDay = (d, days = 0) => new Date(d.getFullYear(), d.getMonth(), d.getDate() - days).getTime();
@@ -264,6 +276,7 @@ class App {
       workspace: localStorage.getItem(STORAGE.workspace) || null,
       draftMode: 'write',
       draftModel: localStorage.getItem(STORAGE.model) || null,
+      draftEffort: localStorage.getItem(STORAGE.effort) || null,
       attachments: [],
       diff: null,
       diffOpen: false,
@@ -1329,10 +1342,11 @@ class App {
   }
 
   homeSessionRow(entry, depth = 0, childCount = 0) {
-    // The folder is what a person recognises a chat by; the host's opaque
-    // session name stays on the second line (with the model) rather than
-    // being the loudest thing on the page. Subagents sit under their parent
-    // and name their branch instead of repeating the parent's folder.
+    // A title (the first message's opening) is what a person recognises a
+    // chat by; without one the workspace folder stands in, and the host's
+    // opaque session name stays on the second line (with the model) rather
+    // than being the loudest thing on the page. Subagents sit under their
+    // parent and name their branch instead of repeating the parent's folder.
     const child = !!entry.parent_id,
       name = child ? entry.name.split('/').pop() : sessionLabel(entry),
       folder = innermostDir(entry.workspace);
@@ -1342,7 +1356,7 @@ class App {
       title: `${entry.name}${entry.parent_id ? `\nsubagent of ${entry.parent_id}` : entry.workspace ? `\n${entry.workspace}` : ''}`,
       run: () => this.attach(entry.name),
       mark: child ? '↳' : null,
-      name: child ? name : folder || name,
+      name: child ? name : entry.title || folder || name,
       sub: [child ? 'subagent' : name, entry.model].filter(Boolean).join(' · '),
       meta: el(
         'span',
@@ -1866,6 +1880,7 @@ class App {
       ...draft,
       state: pending?.state === 'compacting' ? 'compacting' : pending && !['idle', 'saved'].includes(pending.state) ? 'running' : 'idle',
       mode: this.draftMode,
+      cot_strength: this.draftEffort || draft.cot_strength || 'auto',
       workspace: pending?.workspace || this.startWorkspace(),
       clients_attached: pending?.clients_attached || 0,
       view: { diff_scope: this.diffScope },
@@ -1884,19 +1899,26 @@ class App {
     const status = this.viewStatus;
     this.syncFavicon();
     const used = (status.last_usage?.input_tokens || 0) + (status.last_usage?.output_tokens || 0);
-    const max = status.context_limit || 0,
-      label = status.model_label || '';
+    const max = status.context_limit || 0;
     const totalIn = status.usage_total?.input_tokens || 0,
       totalOut = status.usage_total?.output_tokens || 0;
     const bar = byId('statusbar');
+    const { effort, modelText, label } = effortLabel(status);
     replace(
       bar,
       el('button', {
         class: 'model',
         type: 'button',
-        text: label || '—',
+        text: modelText || '—',
         title: `${status.model_name ? `${label} (${status.model_name})` : label || 'model'} — switch model`,
         on: { click: () => this.pickModel() },
+      }),
+      el('button', {
+        class: 'effort',
+        type: 'button',
+        text: effort,
+        title: 'reasoning effort — click to change (off: never sent · auto: the provider default)',
+        on: { click: () => this.pickEffort() },
       }),
       el('button', {
         class: 'mode',
@@ -1934,12 +1956,13 @@ class App {
   }
 
   renderInfo() {
-    const status = this.viewStatus;
-    const label = status.model_label || '';
+    const status = this.viewStatus,
+      { effort, label } = effortLabel(status);
     const rows = [
       ['session', shortName(this.session) || 'new (not started)'],
       ['workspace', status.workspace || 'host cwd'],
       ['model', `${label || '—'}${status.model_name ? ` (${status.model_name})` : ''}`],
+      ['effort', effort],
       ['mode', status.mode],
       ['sandbox', status.use_sandbox === false ? 'off' : status.sandbox_name || '—'],
       [
@@ -2614,6 +2637,16 @@ class App {
     }
   }
   // ------------------------------------------------------------- commands
+  /** Settings (mode, effort, model, sandbox) are idle-only — the host refuses
+   * them mid-turn — so refuse here too: no dead picker, and no config write
+   * for a model that cannot be applied. */
+  busyRefusal() {
+    const state = this.viewStatus.state;
+    if (!this.session || (state !== 'running' && state !== 'compacting')) return false;
+    this.addLine('wait for the current turn or compaction to finish first', 'warn');
+    return true;
+  }
+
   postCommand(command) {
     this.commandQueue.push(command);
     void this.drainCommands();
@@ -2645,12 +2678,15 @@ class App {
     const request = {
       workspace: this.startWorkspace() || undefined,
       model: this.draftModel || undefined,
+      cot_strength: this.draftEffort || undefined,
       view: { diff_scope: this.diffScope },
     };
     try {
       const summary = await api.createSession(request);
       this.draftModel = null;
       localStorage.removeItem(STORAGE.model);
+      this.draftEffort = null;
+      localStorage.removeItem(STORAGE.effort);
       this.attach(summary.name);
       if (this.draftMode !== 'write') this.postCommand({ type: 'set_mode', mode: this.draftMode });
       this.draftMode = 'write';
@@ -2792,6 +2828,7 @@ class App {
   }
 
   toggleMode() {
+    if (this.busyRefusal()) return;
     if (!this.session) {
       this.draftMode = this.draftMode === 'write' ? 'plan' : 'write';
       this.renderStatus();
@@ -2822,6 +2859,7 @@ class App {
   }
 
   async pickModel() {
+    if (this.busyRefusal()) return;
     if (!this.config) {
       this.addLine('/model: no config from the host yet', 'warn');
       return;
@@ -2853,7 +2891,28 @@ class App {
     }
   }
 
+  async pickEffort() {
+    if (this.busyRefusal()) return;
+    const status = this.viewStatus;
+    const rows = ['off', ...(status.effort_options || ['low', 'medium', 'high']), 'auto'].map((effort) => ({
+      id: effort,
+      label: effort,
+      current: effort === status.cot_strength,
+      detail:
+        effort === 'off'
+          ? 'never send the parameter'
+          : effort === 'auto' ? 'omit it: the provider default applies' : '',
+    }));
+    const choice = await showPicker({ title: 'Reasoning effort', rows });
+    if (!choice) return;
+    if (this.session) return this.postCommand({ type: 'set_effort', effort: choice });
+    this.draftEffort = choice;
+    localStorage.setItem(STORAGE.effort, choice);
+    this.renderStatus();
+  }
+
   async pickSandbox() {
+    if (this.busyRefusal()) return;
     if (!this.config) {
       this.addLine('/sandbox: no config from the host yet', 'warn');
       return;

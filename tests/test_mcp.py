@@ -125,7 +125,7 @@ def test_parse_server_spec_errors(spec: str) -> None:
 def test_config_mcp_section_and_roundtrip(tmp_path: Path) -> None:
     path = tmp_path / "config.json"
     path.write_text(json.dumps({
-        "models": {"a": {"base_url": "http://x/v1", "model_id": "m"}},
+        "models": {"a": {"base_url": "http://x/v1", "api_key_env": "MY_KEY", "model_id": "m"}},
         "mcp": {"servers": {"fs": {
             "command": "npx", "args": ["pkg"], "env": {"A": "b"},
         }}},
@@ -192,13 +192,13 @@ def test_manager_starts_lists_calls_and_toggles(fake_server: Path) -> None:
         await manager.set_tool_enabled("fake", "echo", True)
         assert "echo" in [t.name for t in manager.tool_specs()]
 
-        await manager.set_server_enabled("fake", False)
+        await manager.set_server_scope("fake", "off")
         status = manager.statuses()[0]
         assert status.status == "disabled" and not status.available
         disabled_call = await manager.call("fake", "echo", {})
         assert not disabled_call.ok and "disabled" in disabled_call.content
 
-        await manager.set_server_enabled("fake", True)
+        await manager.set_server_scope("fake", "global")
         assert manager.statuses()[0].status == "connected"
         await manager.close()
         assert manager.statuses()[0].status == "disabled"
@@ -237,7 +237,7 @@ def test_server_scope_cycles_and_workspace_override_persists(
             name="scope-test",
             workspace=tmp_path,
             profile=ProviderProfile(
-                base_url="http://127.0.0.1:1/v1", model_id="test",
+                base_url="http://127.0.0.1:1/v1", api_key_env=None, model_id="test",
             ),
             profile_name="test",
             api_key=None,
@@ -328,7 +328,7 @@ def test_session_tools_info_and_toggles_persist(
             name="mcp-test",
             workspace=tmp_path,
             profile=ProviderProfile(
-                base_url="http://127.0.0.1:1/v1", model_id="test",
+                base_url="http://127.0.0.1:1/v1", api_key_env=None, model_id="test",
             ),
             profile_name="test",
             api_key=None,
@@ -482,7 +482,7 @@ def test_ensure_mcp_is_one_shared_background_task(
             name="mcp-test",
             workspace=tmp_path,
             profile=ProviderProfile(
-                base_url="http://127.0.0.1:1/v1", model_id="test",
+                base_url="http://127.0.0.1:1/v1", api_key_env=None, model_id="test",
             ),
             profile_name="test",
             api_key=None,
@@ -526,7 +526,7 @@ def test_a_session_without_servers_has_nothing_to_wait_for(tmp_path: Path) -> No
             name="no-mcp",
             workspace=tmp_path,
             profile=ProviderProfile(
-                base_url="http://127.0.0.1:1/v1", model_id="test",
+                base_url="http://127.0.0.1:1/v1", api_key_env=None, model_id="test",
             ),
             profile_name="test",
             api_key=None,
@@ -675,7 +675,7 @@ def test_session_adds_and_persists_an_http_server(
             name="http-test",
             workspace=tmp_path,
             profile=ProviderProfile(
-                base_url="http://127.0.0.1:1/v1", model_id="test",
+                base_url="http://127.0.0.1:1/v1", api_key_env=None, model_id="test",
             ),
             profile_name="test",
             api_key=None,

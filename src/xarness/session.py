@@ -43,7 +43,9 @@ from . import compaction, protocol, session_store
 from .client import ChatClient, StreamClient
 from .compaction import CHARS_PER_TOKEN
 from .config import (
+    EFFORT_LEVELS,
     ConfigError,
+    CotStrength,
     McpServerSettings,
     McpSettings,
     ProviderProfile,
@@ -53,7 +55,6 @@ from .config import (
     save_mcp_settings,
     validate_filter_path,
 )
-from .errors import SessionError
 from .conversation import (
     AssistantMessage,
     Conversation,
@@ -66,6 +67,7 @@ from .conversation import (
     Usage,
     user_message,
 )
+from .errors import SessionError
 from .gitwork import (
     GitWorktreeError,
     RevertConflict,
@@ -75,6 +77,7 @@ from .gitwork import (
 )
 from .images import ImageRef
 from .mcp import McpError, McpManager
+from .probe import ModelFacts, peek, probe_profile, resolve_max_context
 from .prompts import system_prompt
 from .protocol import (
     Command,
@@ -123,10 +126,12 @@ MUTATING_TOOLS = frozenset({"write_file", "edit_file", "run_bash"})
 # Trailing debounce for DiffChanged after a mutating tool (one in flight).
 DIFF_DEBOUNCE_SECONDS = 0.25
 
-# Commands that rewrite conversation/workspace state are rejected while a
-# turn or compaction is running.
+# Commands that rewrite conversation/workspace state — or change a setting
+# (mode, effort, model, sandbox) the running turn is already using — are
+# rejected while a turn or compaction is running.
 IDLE_ONLY = (
     protocol.Rollback, protocol.Compact, protocol.SwitchModel,
+    protocol.SetMode, protocol.SetEffort,
     protocol.SetSandbox, protocol.Filter, protocol.Ref,
     protocol.SetMcpServerScope, protocol.SetMcpToolEnabled,
     protocol.AddMcpServer,
@@ -245,10 +250,10 @@ class SessionParts:
     notify_workspace: Callable[[], None] | None = None
     # Called whenever this session's listing row could have changed; the
     # host fans it out on the session-list stream (None outside it).
-    notify_state: Callable[["Session"], None] | None = None
+    notify_state: Callable[[Session], None] | None = None
     # Starts one subagent session for this one and returns its final message;
     # injected by the host, and None for a subagent itself (no nesting).
-    spawn_subagent: Callable[["Session", str, str], Awaitable[str]] | None = None
+    spawn_subagent: Callable[[Session, str, str], Awaitable[str]] | None = None
     # Receives a child session's cumulative usage after each round, so the
     # parent's tool row can show it live.
     report_usage: Callable[[Usage], None] | None = None
@@ -281,9 +286,9 @@ class Session:
         parent_id: str | None = None,
         workspace_refs: list[str] | None = None,
         notify_workspace: Callable[[], None] | None = None,
-        notify_state: Callable[["Session"], None] | None = None,
+        notify_state: Callable[[Session], None] | None = None,
         subagent_model: str | None = None,
-        spawn_subagent: Callable[["Session", str, str], Awaitable[str]] | None = None,
+        spawn_subagent: Callable[[Session, str, str], Awaitable[str]] | None = None,
         report_usage: Callable[[Usage], None] | None = None,
         view: protocol.ViewState | None = None,
         mcp: McpSettings | None = None,
@@ -292,6 +297,9 @@ class Session:
         self.name = name
         # Set only for a subagent's session: the session that spawned it.
         self.parent_id = parent_id
+        # The listing's display title, generated once from the first user
+        # input (see session_store.session_title); None until then.
+        self.title: str | None = None
         self.workspace = workspace
         self.profile = profile
         self.profile_name = profile_name
@@ -405,6 +413,10 @@ class Session:
         # One shared MCP-startup task (see ensure_mcp): attaching and
         # loading must never wait on a server handshake.
         self._mcp_task: asyncio.Task[None] | None = None
+        # Provider facts (context length, effort levels), probed in the
+        # background when the profile says "auto"; see ensure_facts.
+        self._facts: ModelFacts | None = None
+        self._facts_task: asyncio.Task[None] | None = None
         # The tool call currently executing (if any). A session whose model
         # has handed off to a tool is waiting on it, not generating: /sessions
         # shows that as "waiting" (a subagent call can run for minutes).
@@ -429,8 +441,8 @@ class Session:
         name: str,
         *,
         parts: SessionParts,
-        state: "StoredSession",
-    ) -> "Session":
+        state: StoredSession,
+    ) -> Session:
         """Host a saved session: load its conversation and rebind tracking.
 
         ``state`` is the already-loaded StoredSession (the host loads it in a
@@ -442,6 +454,7 @@ class Session:
             parent_id=state.parent_id,
             view=state.view,
         )
+        session.title = state.title
         # Restore the persisted token counters so the client's footer shows
         # real in/out/ctx immediately instead of 0 until the next round.
         session.usage_total = state.usage_total
@@ -463,6 +476,14 @@ class Session:
     # ------------------------------------------------------------------
     # MCP
 
+    def _mcp_pending(self) -> bool:
+        """True when MCP still needs a startup (not started, not closed, and
+        at least one enabled server)."""
+        return (
+            not self.mcp.started and not self._closed
+            and self.mcp.has_enabled_servers
+        )
+
     async def prepare_mcp(self) -> None:
         """Connect the configured MCP servers once, then rebuild the tools.
 
@@ -474,10 +495,7 @@ class Session:
         # Nothing to connect: leave the registry alone. Rebuilding it would
         # only reproduce the current tool set, and a caller that replaced
         # ``tool_registry`` (tests, a custom host) would lose its tools.
-        if (
-            self.mcp.started or self._closed
-            or not self.mcp.has_enabled_servers
-        ):
+        if not self._mcp_pending():
             return
         await self.mcp.start()
         self._rebuild_tools()
@@ -494,7 +512,7 @@ class Session:
         Returning ``None`` rather than a finished task matters: awaiting a
         finished task still yields to the loop, and turn startup is
         synchronous on purpose (see ``_start_turn``)."""
-        if self.mcp.started or self._closed or not self.mcp.has_enabled_servers:
+        if not self._mcp_pending():
             return None
         task = self._mcp_task
         if task is not None and not task.done():
@@ -502,6 +520,67 @@ class Session:
         task = asyncio.get_running_loop().create_task(self._start_mcp())
         self._mcp_task = task
         return task
+
+    def ensure_facts(self, refresh: bool = False) -> None:
+        """Probe the provider for context/effort facts in the background.
+
+        Fired at create/load and on every model switch (``refresh`` re-fetches
+        rather than trusting probe's process cache); never awaited. When it
+        lands the status is re-emitted, so the footers show real numbers."""
+        if refresh and _alive(self._facts_task):
+            self._facts_task.cancel()  # a probe for the previous model
+        if refresh or not _alive(self._facts_task):
+            self._facts_task = asyncio.get_running_loop().create_task(
+                self._probe_facts(refresh),
+            )
+
+    async def _probe_facts(self, refresh: bool = False) -> None:
+        try:
+            self._facts = await probe_profile(self.profile, self.api_key, refresh=refresh)
+        except Exception as exc:  # noqa: BLE001 - a probe must never kill the session
+            LOG.warning("model facts probe failed: %s", exc)
+        self._check_effort()
+        self._emit_status()
+
+    def _efforts(self) -> list[str] | None:
+        """The provider's advertised effort levels, minus the ones this
+        client cannot send (None = the provider is silent)."""
+        efforts = self._facts.efforts if self._facts is not None else None
+        return None if efforts is None else [e for e in efforts if e in EFFORT_LEVELS]
+
+    def _check_effort(self, notice: bool = True) -> None:
+        """A level is kept only if the probe confirmed it; anything else
+        falls back to "auto" (the parameter is not sent, so the provider's
+        default applies)."""
+        strength, efforts = self.profile.cot_strength, self._efforts()
+        if strength in (CotStrength.OFF, CotStrength.AUTO) or (
+            efforts is not None and strength.value in efforts
+        ):
+            return
+        LOG.info(
+            "effort %r not offered by %s (%s); using provider default",
+            strength.value, self.profile.model_id, efforts,
+        )
+        self._apply_effort(CotStrength.AUTO)
+        if notice:
+            self._emit_notice(
+                f"reasoning effort '{strength.value}' is not offered by "
+                f"{self.profile.model_id} "
+                f"({', '.join(efforts) if efforts else 'none advertised'}); "
+                "using the provider's default",
+            )
+
+    def _apply_effort(self, strength: CotStrength) -> None:
+        """Swap the profile for one with ``strength`` (session-local)."""
+        profile = self.profile.model_copy(update={"cot_strength": strength})
+        if switch := getattr(self._client, "switch_profile", None):
+            switch(profile, self.api_key)
+        self.profile = profile
+
+    @property
+    def max_context(self) -> int:
+        """The resolved context window ("auto" = the probed provider value)."""
+        return resolve_max_context(self.profile, self._facts)
 
     async def _start_mcp(self) -> None:
         """Run :meth:`prepare_mcp` in the background, swallowing failures.
@@ -511,7 +590,7 @@ class Session:
         this task before it builds its request."""
         try:
             await self.prepare_mcp()
-        except Exception as exc:  # never kill the session over a server
+        except Exception as exc:  # noqa: BLE001 - never kill the session over a server failure
             LOG.warning("MCP startup failed for %s: %s", self.name, exc)
 
     async def tools_info(self) -> protocol.ToolsInfo:
@@ -670,7 +749,7 @@ class Session:
             self.unsubscribe(queue)
 
     @property
-    def state(self) -> "State":
+    def state(self) -> State:
         """The activity state, derived from the work that causes it: a
         session can never claim a turn nobody is running."""
         if self._compacting:
@@ -678,7 +757,7 @@ class Session:
         return "running" if _alive(self._turn_task) else "idle"
 
     @property
-    def pending_ask(self) -> "protocol.PendingAsk | None":
+    def pending_ask(self) -> protocol.PendingAsk | None:
         return self._pending_ask
 
     def summary(self) -> SessionSummary:
@@ -701,6 +780,7 @@ class Session:
             name=self.name, workspace=str(self.workspace),
             state=state, hosted=True,
             active=active, clients_attached=self.clients_attached,
+            title=self.title,
             model=self.profile_name, sandbox=self.sandbox.name,
             last_user_message_at=self.last_user_message_at(),
             # O(1): no copy of the visible slice. Called on every state
@@ -776,7 +856,8 @@ class Session:
             model_name=self.profile_name or "",
             model_id=self.profile.model_id,
             cot_strength=self.profile.cot_strength.value,
-            max_context=self.profile.max_context,
+            max_context=self.max_context,
+            effort_options=self._efforts(),
             auto_compact=self.profile.auto_compact,
             auto_compact_threshold=self.profile.auto_compact_threshold,
             keep_reasoning=self.profile.keep_reasoning,
@@ -913,15 +994,17 @@ class Session:
             case protocol.Compact():
                 return await self._cmd_compact()
             case protocol.Accept():
-                return await self._cmd_accept()
+                return await self._cmd_rebaseline(command, accept=True)
             case protocol.Reject():
-                return await self._cmd_reject()
+                return await self._cmd_rebaseline(command, accept=False)
             case protocol.SetMode():
                 return self._cmd_set_mode(command)
             case protocol.SetViewState():
                 return self._cmd_set_view_state(command)
             case protocol.SwitchModel():
                 return await self._cmd_switch_model(command)
+            case protocol.SetEffort():
+                return self._cmd_set_effort(command)
             case protocol.SetSandbox():
                 return await self._cmd_set_sandbox(command)
             case protocol.Filter():
@@ -1003,8 +1086,6 @@ class Session:
                 self._diff_dirty = False
                 await asyncio.sleep(DIFF_DEBOUNCE_SECONDS)
                 await self._emit_diff_changed()
-        except asyncio.CancelledError:
-            raise
         finally:
             self._diff_task = None
 
@@ -1079,7 +1160,7 @@ class Session:
         if _alive(task):
             try:
                 await task
-            except (asyncio.CancelledError, Exception):
+            except (asyncio.CancelledError, Exception):  # noqa: S110,BLE001 - cancellation must not escape
                 pass
 
     def _cancel_work(self) -> None:
@@ -1224,7 +1305,7 @@ class Session:
             self._set_compacting(False)
             await self._start_queued()
             raise
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - compaction failure is reported, not fatal
             self._set_compacting(False)
             self._emit_notice(f"compaction failed: {exc}", "error")
             await self._start_queued()
@@ -1235,11 +1316,7 @@ class Session:
             self._persist()
             self._emit_notice("nothing to compact yet")
         else:
-            self._commit_history(
-                "compaction", automatic=False,
-                before_tokens=result.before_tokens,
-                after_tokens=result.after_tokens,
-            )
+            self._commit_compaction(result, automatic=False)
         await self._start_queued()
 
     async def _start_queued(self) -> bool:
@@ -1253,47 +1330,28 @@ class Session:
         await self._start_turn(text, images)
         return True
 
-    async def _cmd_accept(self) -> CommandResult:
-        """Lock in every pending change, drift included (allowed mid-turn)."""
+    async def _cmd_rebaseline(
+        self, command: protocol.Accept | protocol.Reject, accept: bool,
+    ) -> CommandResult:
+        """Lock in (accept) or discard (reject) every pending change, drift
+        included (allowed mid-turn)."""
         ws = self.workspace_state
         if ws is None:
             raise SessionError(
-                "/accept: no change tracking for this session (the workspace "
+                f"/{command.type}: no change tracking for this session (the workspace "
                 "isn't a git repo, or tracking setup failed)"
             )
         mid_turn = self.state != "idle"
         try:
-            result = await rebaseline(ws, accept=True, viewer=self.name)
+            result = await rebaseline(ws, accept=accept, viewer=self.name)
         except (GitWorktreeError, OSError) as exc:
-            raise SessionError(f"/accept failed: {exc}") from exc
+            raise SessionError(f"/{command.type} failed: {exc}") from exc
         self._workspace_changed()
         if mid_turn:
+            word = "accepted" if accept else "reverted"
             self._emit_notice(
                 "note: the current turn is still generating — it may keep "
-                "editing files on top of the accepted state", "warn",
-            )
-        self._emit_notice(result.notice, result.level)
-        return CommandResult()
-
-    async def _cmd_reject(self) -> CommandResult:
-        """Discard every change made since the last /accept (allowed
-        mid-turn), including drift."""
-        ws = self.workspace_state
-        if ws is None:
-            raise SessionError(
-                "/reject: no change tracking for this session (the workspace "
-                "isn't a git repo, or tracking setup failed)"
-            )
-        mid_turn = self.state != "idle"
-        try:
-            result = await rebaseline(ws, accept=False, viewer=self.name)
-        except (GitWorktreeError, OSError) as exc:
-            raise SessionError(f"/reject failed: {exc}") from exc
-        self._workspace_changed()
-        if mid_turn:
-            self._emit_notice(
-                "note: the current turn is still generating — it may keep "
-                "editing files on top of the reverted state", "warn",
+                f"editing files on top of the {word} state", "warn",
             )
         self._emit_notice(result.notice, result.level)
         return CommandResult()
@@ -1325,6 +1383,24 @@ class Session:
         self.profile = profile
         self.api_key = api_key
         self.profile_name = command.name
+        self._facts = peek(profile)
+        self._persist()
+        self._emit_status()
+        self.ensure_facts(refresh=True)  # the new model's own levels
+        return CommandResult()
+
+    def _cmd_set_effort(self, command: protocol.SetEffort) -> CommandResult:
+        """Set the reasoning effort for this session (a profile copy: the
+        config file itself is never touched)."""
+        try:
+            strength = CotStrength(command.effort)
+        except ValueError:
+            raise SessionError(
+                f"unknown reasoning effort: {command.effort!r} "
+                f'(use one of: {", ".join(s.value for s in CotStrength)})'
+            ) from None
+        self._apply_effort(strength)
+        self._check_effort(notice=False)  # same rule as the probe
         self._persist()
         self._emit_status()
         return CommandResult()
@@ -1340,7 +1416,7 @@ class Session:
         )
         return CommandResult()
 
-    def _validate_model(self, name: str) -> "ProviderProfile":
+    def _validate_model(self, name: str) -> ProviderProfile:
         """Shared validation for /model: the resolved profile
         (with its API key already checked), or SessionError."""
         if self.config_path is None:
@@ -1545,6 +1621,10 @@ class Session:
         there is no tracking or the snapshot failed — so every turn has an
         entry and a rollback never guesses its scope."""
         message = user_message(text, images, self.images)
+        # The title is the first user input, generated once (never re-cut
+        # when the first turn is later rolled back away).
+        if self.title is None:
+            self.title = session_store.session_title(text, self.name)
         self.conversation.add(message)
         self.conversation.begin_turn(
             message, before_tree,
@@ -1668,7 +1748,12 @@ class Session:
         self.usage_total = self.usage_total + usage
         self.last_usage = usage.model_copy()
         if self._report_usage is not None:
-            self._report_usage(self.usage_total)
+            # A subagent's report carries its own +LOC/-LOC so the parent's
+            # tool row can show the diff next to the token spend.
+            self._report_usage(self.usage_total.model_copy(update={
+                "additions": self.pending_additions,
+                "deletions": self.pending_deletions,
+            }))
 
     def _estimate_usage(self, content: str) -> Usage:
         prompt_chars = sum(
@@ -1681,7 +1766,7 @@ class Session:
             approximate=True,
         )
 
-    async def compact(self) -> "compaction.CompactionResult | None":
+    async def compact(self) -> compaction.CompactionResult | None:
         """Summarize the conversation and shrink the visible slice to the
         summary message (old messages stay in the append-only list and come
         back if the summary is popped). Returns the
@@ -1799,7 +1884,7 @@ class Session:
                 self._persist()
             self._repair_tool_calls()
             self._emit_notice("interrupted", "error")
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - turn failure is reported, never crashes the app
             outcome = "failed"
             if self._save_interrupted_round():
                 self._persist()
@@ -2240,6 +2325,7 @@ class Session:
             conversation=self.conversation,
             mode=self.mode,
             profile=self.profile_name,
+            title=self.title,
             workspace=str(self.workspace),
             parent_id=self.parent_id,
             sandbox_name=self.sandbox.name,
@@ -2281,6 +2367,13 @@ class Session:
                 pass
             self._persist_task = None
 
+    def _commit_compaction(self, result, automatic: bool) -> None:
+        """Fold the compaction's usage into the totals and rewrite history."""
+        self._commit_history(
+            "compaction", automatic=automatic,
+            before_tokens=result.before_tokens, after_tokens=result.after_tokens,
+        )
+
     async def _maybe_auto_compact(self) -> None:
         """Compact when the context nears the window.
 
@@ -2297,7 +2390,7 @@ class Session:
         used = compaction.context_tokens(
             self.conversation.visible_messages(), self.profile.keep_reasoning,
         )
-        if used < self.profile.auto_compact_threshold * self.profile.max_context:
+        if used < self.profile.auto_compact_threshold * self.max_context:
             return
         # A send arriving during the compaction (or the teardown unwind) is
         # queued, never started mid-teardown.
@@ -2315,11 +2408,7 @@ class Session:
             # Nothing to compact (e.g. the threshold was crossed between the
             # estimate and the run, or the summarizer refused).
             return
-        self._commit_history(
-            "compaction", automatic=True,
-            before_tokens=result.before_tokens,
-            after_tokens=result.after_tokens,
-        )
+        self._commit_compaction(result, automatic=True)
         await self._flush_persist()
 
     # ------------------------------------------------------------------

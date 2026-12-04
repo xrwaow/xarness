@@ -88,7 +88,7 @@ def exposed_tool_name(server: str, tool: str) -> str:
     if len(clean) <= 64:
         return clean
     digest = hashlib.sha1(
-        f"{server}\x00{tool}".encode("utf-8")
+        f"{server}\x00{tool}".encode()
     ).hexdigest()[:8]
     return f"{clean[:55]}_{digest}"
 
@@ -141,7 +141,7 @@ def parse_server_spec(spec: str) -> tuple[str, McpServerSettings]:
             raise ValueError("JSON needs a \"name\" field")
         try:
             return name, McpServerSettings.model_validate(payload)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - any validation failure becomes a user-facing ValueError
             raise ValueError(str(exc)) from None
 
     if text.startswith(("http://", "https://")):
@@ -151,7 +151,7 @@ def parse_server_spec(spec: str) -> tuple[str, McpServerSettings]:
     rest = text
     # Only a single-word prefix counts as a name: ``npx -y https://...`` must
     # not split at the URL's colon.
-    match = re.match(r"^\s*([A-Za-z0-9][A-Za-z0-9_-]*)\s*[:=]\s*(.+)$", text, re.S)
+    match = re.match(r"^\s*([A-Za-z0-9][A-Za-z0-9_-]*)\s*[:=]\s*(.+)$", text, re.DOTALL)
     if match:
         name, rest = match.group(1), match.group(2).strip()
     elif text.rstrip().endswith((":", "=")):
@@ -168,7 +168,7 @@ def parse_server_spec(spec: str) -> tuple[str, McpServerSettings]:
         name = _slug(Path(parts[0]).name or parts[0], "mcp")
     try:
         return name, McpServerSettings(command=parts[0], args=parts[1:])
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - any validation failure becomes a user-facing ValueError
         raise ValueError(str(exc)) from None
 
 
@@ -194,7 +194,7 @@ class McpToolMeta:
 @dataclass
 class _Server:
     settings: McpServerSettings
-    client: "_Client | None" = None
+    client: _Client | None = None
     tools: list[McpToolMeta] = field(default_factory=list)
     error: str | None = None
     status: str = "disabled"
@@ -395,10 +395,6 @@ class McpManager:
         server.status = "connected"
         server.error = None
 
-    async def set_server_enabled(self, name: str, enabled: bool) -> None:
-        """Old binary toggle: global on, or off everywhere."""
-        await self.set_server_scope(name, "global" if enabled else "off")
-
     async def set_server_scope(self, name: str, scope: McpScope) -> None:
         """Move one server's choice: off, global on, or on only here.
 
@@ -491,7 +487,7 @@ class McpManager:
             result = await client.call_tool(
                 tool_name, arguments, timeout=server.settings.timeout,
             )
-        except asyncio.TimeoutError:
+        except TimeoutError:
             return ToolResult(
                 status="error",
                 content=(
@@ -578,6 +574,16 @@ class _Client:
         return result
 
 
+def _initialize_payload(version: str) -> dict[str, object]:
+    """The ``initialize`` request body both transports send (they differ
+    only in the protocol version offered)."""
+    return {
+        "protocolVersion": version,
+        "capabilities": {},
+        "clientInfo": {"name": "xarness", "version": "0.1.0"},
+    }
+
+
 class _StdioClient(_Client):
     """One MCP server process and its JSON-RPC channel."""
 
@@ -629,12 +635,7 @@ class _StdioClient(_Client):
         self._stderr_task = asyncio.create_task(self._read_stderr())
         try:
             await self.request(
-                "initialize",
-                {
-                    "protocolVersion": PROTOCOL_VERSION,
-                    "capabilities": {},
-                    "clientInfo": {"name": "xarness", "version": "0.1.0"},
-                },
+                "initialize", _initialize_payload(PROTOCOL_VERSION),
                 timeout=self.startup_timeout,
             )
             await self.notify("notifications/initialized", {})
@@ -655,7 +656,7 @@ class _StdioClient(_Client):
                 process.terminate()
             try:
                 await asyncio.wait_for(process.wait(), timeout=2.0)
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 with contextlib.suppress(ProcessLookupError):
                     process.kill()
                 with contextlib.suppress(Exception):
@@ -722,7 +723,7 @@ class _StdioClient(_Client):
                 )[-STDERR_TAIL:]
         except asyncio.CancelledError:
             raise
-        except Exception:
+        except Exception:  # noqa: BLE001 - stderr tail is best-effort; the exit reason comes from elsewhere
             return
 
     def exit_detail(self) -> str:
@@ -815,12 +816,7 @@ class _HttpClient(_Client):
         self._session_id = None
         try:
             result = await self._request_once(
-                "initialize",
-                {
-                    "protocolVersion": HTTP_PROTOCOL_VERSION,
-                    "capabilities": {},
-                    "clientInfo": {"name": "xarness", "version": "0.1.0"},
-                },
+                "initialize", _initialize_payload(HTTP_PROTOCOL_VERSION),
                 timeout=self.startup_timeout,
             )
         except McpError as exc:
@@ -900,7 +896,7 @@ class _HttpClient(_Client):
                 ),
                 timeout=timeout,
             )
-        except asyncio.TimeoutError:
+        except TimeoutError:
             self._last_error = f"timed out after {timeout:g}s"
             raise
         except httpx.HTTPError as exc:
@@ -999,7 +995,7 @@ def _rpc_error(response: httpx.Response) -> dict[str, Any] | None:
     """The JSON-RPC error object in an HTTP error response, if any."""
     try:
         body = response.json()
-    except Exception:
+    except Exception:  # noqa: BLE001 - non-JSON error bodies simply carry no RPC error object
         return None
     if not isinstance(body, dict):
         return None

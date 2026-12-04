@@ -29,7 +29,7 @@ import subprocess
 import sys
 import time
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -37,6 +37,7 @@ from . import __version__, protocol, session_store
 from .config import (
     DEFAULT_CONFIG_PATH,
     ConfigError,
+    CotStrength,
     SandboxSettings,
     SectionedConfig,
     ensure_config,
@@ -44,12 +45,14 @@ from .config import (
     resolve_api_key,
     save_preferences,
 )
+from .errors import SessionError
 from .gitwork import GitWorktreeError
+from .probe import peek, probe_profile, resolve_max_context
 from .protocol import ServerInfo, ServerStats, SessionSummary
 from .sandbox import SandboxConfig, SandboxRuntime, SandboxUnavailable, ref_infos
-from .errors import SessionError
 from .session import Session, SessionParts
 from .tools import report_tool_usage
+from .util import parse_range, same_path, utcnow_iso as _utcnow
 from .workspace import (
     WorkspaceState,
     change_workspace_ref,
@@ -58,7 +61,6 @@ from .workspace import (
     open_workspace,
     rebaseline,
 )
-from .util import parse_range, same_path, utcnow_iso as _utcnow
 
 LOG = logging.getLogger(__name__)
 
@@ -179,6 +181,8 @@ class Host:
         # The one background loop that evicts inactive sessions and decides
         # when a non-persistent host may exit (see _reap).
         self._reaper: asyncio.Task[None] | None = None
+        # The once-only background probe of "auto" config profiles.
+        self._config_probe_task: asyncio.Task[None] | None = None
         # GET /v1/events subscribers: one queue per connected client. The
         # session list is pushed, not polled, so another session's state
         # reaches the UI as it changes.
@@ -239,7 +243,7 @@ class Host:
         *,
         session_name: str,
         saved_sandbox_name: str | None = None,
-        saved_sandbox_settings: "SandboxSettings | None" = None,
+        saved_sandbox_settings: SandboxSettings | None = None,
     ) -> SessionParts:
         """Everything Session needs, from the sectioned config.
 
@@ -277,6 +281,16 @@ class Host:
             sandbox_key, settings = sectioned.resolve_sandbox(sandbox_name)
         except ConfigError as exc:
             raise SessionError(str(exc)) from exc
+        # The creating client's effort pick (the footer chip) shadows the
+        # profile's own value for this session.
+        if request.cot_strength:
+            try:
+                profile = profile.model_copy(
+                    update={"cot_strength": CotStrength(request.cot_strength)})
+            except ValueError:
+                raise SessionError(
+                    f"unknown reasoning effort: {request.cot_strength!r}"
+                ) from None
         # An existing session keeps the sandbox state it was saved with
         # (its /sandbox and /filter choices), not a fresh resolution.
         # Workspace refs are NEVER baked into the settings: they are per
@@ -382,6 +396,7 @@ class Host:
         # starts in the background: the create response and the first
         # snapshot must not wait for a handshake. A turn awaits it.
         session.ensure_mcp()
+        session.ensure_facts()
         if not request.no_session:
             # Durable from creation: the session shows up as saved in /sessions
             # and survives a host crash before the first turn.
@@ -476,13 +491,11 @@ class Host:
         )
         self.sessions[name] = child
         child.ensure_mcp()
+        child.ensure_facts()
         if not parent.no_save:
             child._persist()
         self._broadcast_session(child)
         self._schedule_stats(child.workspace_state)
-        parent._emit_notice(
-            f"subagent {session_store.display_name(name)} ({mode}) started, "
-            "/sessions to watch")
         try:
             await child.execute(protocol.SendMessage(text=prompt))
             await child.wait_idle()
@@ -541,6 +554,7 @@ class Host:
         # Background: a slow/broken MCP server must not delay the attach
         # snapshot (the first turn awaits the same task).
         session.ensure_mcp()
+        session.ensure_facts()
         self._broadcast_session(session)
         # Opening a saved row must not drop its totals to zero: the row the
         # client already shows was computed from the saved baseline, this
@@ -803,7 +817,7 @@ class Host:
         try:
             current = await state.observe()
             info = await state.diff(None, current=current, scope="mine")
-        except Exception as exc:  # a git failure must not break the list
+        except Exception as exc:  # noqa: BLE001 - a git failure must not break the session list
             LOG.warning("session stats refresh failed for %s: %s", state.root, exc)
             return
         # The same diff answers a saved session's hover in this repo.
@@ -827,7 +841,7 @@ class Host:
                     session.name, current=current,
                     scope=session.view.diff_scope,
                 )
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - a diff failure must not break the broadcast loop
                 LOG.warning(
                     "diff broadcast failed for %s: %s", session.name, exc,
                 )
@@ -860,7 +874,7 @@ class Host:
             if state is None:
                 return None
             info = await self._pending_diff(state)
-        except Exception as exc:  # a git failure must not break a hover
+        except Exception as exc:  # noqa: BLE001 - a git failure must not break a hover
             LOG.warning("saved-session stats failed for %s: %s", key, exc)
             return None
         self._saved_stats[key] = (now, info)
@@ -1027,6 +1041,26 @@ class Host:
             return
         save_preferences(self.config_path, default_profile=name)
 
+    def start_config_probes(self) -> None:
+        """Probe every "auto" config profile once, in the background, so the
+        pickers and the draft footer show resolved numbers before any session
+        exists (probe_profile caches process-wide)."""
+
+        async def probe_all() -> None:
+            try:
+                models = load_sectioned(self.config_path).models.values()
+            except ConfigError:
+                return
+            for profile in models:
+                if "auto" in (profile.max_context, profile.cot_strength.value):
+                    try:
+                        await probe_profile(profile, resolve_api_key(profile))
+                    except Exception as exc:  # noqa: BLE001 - probes are best-effort
+                        LOG.warning("model probe failed for %s: %s", profile.model_id, exc)
+
+        if self._config_probe_task is None:
+            self._config_probe_task = asyncio.get_running_loop().create_task(probe_all())
+
     def config_info(self) -> protocol.ConfigInfo:
         """Names and non-secret fields for the client's pickers (never API
         keys). A broken config falls back to an empty (default) config."""
@@ -1039,7 +1073,7 @@ class Host:
                 name=name,
                 model_id=p.model_id,
                 cot_strength=p.cot_strength.value,
-                max_context=p.max_context,
+                max_context=resolve_max_context(p, peek(p)),
                 supports_vision=p.supports_vision,
                 auto_compact=p.auto_compact,
                 auto_compact_threshold=p.auto_compact_threshold,
@@ -1155,7 +1189,7 @@ class Host:
         server.should_exit = True
         try:
             await asyncio.wait_for(task, timeout=5)
-        except (asyncio.TimeoutError, asyncio.CancelledError):
+        except (TimeoutError, asyncio.CancelledError):
             task.cancel()
 
     # ------------------------------------------------------------------
@@ -1163,7 +1197,7 @@ class Host:
 
     async def serve(
         self, stats_interval: float | None = None, *,
-        web: "WebListen | None" = None,
+        web: WebListen | None = None,
         on_ready=None,
     ) -> None:
         """Run until shutdown: bind the unix socket, arm the grace timer,
@@ -1189,7 +1223,7 @@ class Host:
                 if stats_interval is not None:
                     stats = self.stats()
                     print(
-                        f"[{datetime.now(timezone.utc).strftime('%H:%M:%S')}] "
+                        f"[{datetime.now(UTC).strftime('%H:%M:%S')}] "
                         f"{_format_stats(stats)}",
                         flush=True,
                     )
@@ -1225,7 +1259,7 @@ class Host:
         the listener was bound at startup or added later by ``--web``."""
         try:
             await asyncio.wait_for(self._shutdown_event.wait(), timeout)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             return False
         return True
 
@@ -1250,7 +1284,7 @@ class Host:
                     self._shutdown_event.wait(), timeout=REAP_INTERVAL_SECONDS,
                 )
                 return
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 pass
             now = time.monotonic()
             ttl = _idle_ttl()
@@ -1302,6 +1336,9 @@ async def _start_unix_server(host: Host):
     import uvicorn
 
     from .api import create_app
+    # Facts for "auto" config profiles (draft footer, pickers): probed
+    # once per host, in the background.
+    host.start_config_probes()
     app = create_app(host)
     if host.unix_socket.exists():
         if _socket_alive_at(host.unix_socket):
@@ -1432,7 +1469,8 @@ def connect_or_spawn(
     HOST_DIR.mkdir(parents=True, mode=0o700, exist_ok=True)
     if _socket_alive():
         return SOCKET_PATH
-    lock_handle = open(LOCK_PATH, "a")
+    # Intentionally kept open for the process lifetime so the lock survives.
+    lock_handle = open(LOCK_PATH, "a")  # noqa: SIM115 - held for process lifetime
     try:
         try:
             fcntl.flock(lock_handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1470,7 +1508,7 @@ def _socket_alive_at(path: Path) -> bool:
         sock.connect(str(path))
         sock.close()
         return True
-    except (OSError, socket.timeout):
+    except (TimeoutError, OSError):
         return False
 
 
@@ -1501,26 +1539,42 @@ def _wait_for_socket(timeout: float) -> None:
 def stop_host(
     pid: int, socket_path: Path = SOCKET_PATH, timeout: float = SPAWN_TIMEOUT,
 ) -> None:
-    """Terminate a stale host and wait for its socket to disappear.
+    """Terminate a stale host and make sure its socket is gone.
 
-    Used when a client finds a host speaking an older protocol: with no
-    active sessions, the old process is replaced so the next connect gets
-    the current command set."""
+    Used when a client finds a host speaking an older protocol: with no active
+    sessions, the old process is replaced so the next connect gets the current
+    command set. Graceful teardown (cancelled turns, closed sandboxes) can hang,
+    so the wait is bounded twice: most of ``timeout`` for SIGTERM, then SIGKILL,
+    and the socket file is removed either way (a SIGKILLed host cannot unlink it
+    itself)."""
     try:
         os.kill(pid, signal.SIGTERM)
     except ProcessLookupError:
         pass
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if not _socket_alive_at(socket_path):
-            socket_path.unlink(missing_ok=True)
-            return
+    deadline = time.monotonic() + max(timeout - 5.0, 5.0)
+    while time.monotonic() < deadline and _socket_alive_at(socket_path):
         time.sleep(SOCKET_POLL_SECONDS)
-    raise TimeoutError(f"stale host (pid {pid}) did not exit within {timeout}s")
+    if _socket_alive_at(socket_path):
+        # Graceful teardown did not finish in time: force it. TERM or KILL,
+        # the caller's invariant is the same: no socket, no host.
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        # SIGKILL is not instant: wait for the pid to be gone, so the caller
+        # (``--kill``) does not return while the host is still dying.
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)  # a live pid answers signal 0
+            except ProcessLookupError:
+                break
+            time.sleep(SOCKET_POLL_SECONDS)
+    socket_path.unlink(missing_ok=True)
 
 
 def run_host(
-    web: "WebListen | None" = None, *, replace: bool = False,
+    web: WebListen | None = None, *, replace: bool = False,
     headless: bool = False, workspace: Path | None = None,
 ) -> None:
     """``xarness --server`` / ``--web``: attach to a live host, or run one.
@@ -1539,7 +1593,7 @@ def run_host(
     run_foreground(web=web)
 
 
-def run_foreground(*, web: "WebListen | None" = None) -> None:
+def run_foreground(*, web: WebListen | None = None) -> None:
     """Run the persistent host in the foreground (a bare ``--server``).
 
     With a terminal attached the dashboard is the display; piped or under a
@@ -1550,7 +1604,8 @@ def run_foreground(*, web: "WebListen | None" = None) -> None:
     if _socket_alive():
         _print_live_stats()
         return
-    lock_handle = open(LOCK_PATH, "a")
+    # Intentionally kept open for the process lifetime so the lock survives.
+    lock_handle = open(LOCK_PATH, "a")  # noqa: SIM115 - held for process lifetime
     try:
         try:
             fcntl.flock(lock_handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1678,7 +1733,7 @@ def attach_web(
 
 
 def _run_dashboard(
-    host: Any, *, web: "WebListen | None" = None,
+    host: Any, *, web: WebListen | None = None,
 ) -> None:
     """Run the host (or a view of one) inside the dashboard, then report its
     exit.
@@ -1730,7 +1785,7 @@ def _print_live_stats() -> None:
             base_url="http://localhost", timeout=5.0,
         ) as http:
             stats = ServerStats.model_validate(http.get("/v1/server/stats").json())
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - any failure reaching the live host exits with a message
         print(f"error: could not read the live host's stats: {exc}", file=sys.stderr)
         raise SystemExit(2) from None
     print(

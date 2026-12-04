@@ -49,3 +49,8 @@ markers = [
     "slow: real containers or end-to-end host/TUI flows; skip with -m 'not slow'",
 ]
 
+
+[tool.ruff.lint.isort]
+# Keep "import x, y as z" on one import statement: isort's default splits
+# every aliased name into its own `from module import (...)` block.
+combine-as-imports = true

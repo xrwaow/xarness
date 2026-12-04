@@ -5,8 +5,8 @@ from __future__ import annotations
 import pytest
 
 from xarness.conversation import AssistantMessage, ToolMessage, user_message
-from xarness.util import RangeError, parse_range
 from xarness.session import history_page
+from xarness.util import RangeError, parse_range
 
 
 @pytest.mark.parametrize(

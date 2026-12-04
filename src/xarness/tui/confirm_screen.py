@@ -13,6 +13,8 @@ affirmative, so the primary action reads rightmost.
 
 from __future__ import annotations
 
+from typing import ClassVar
+
 from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical
 from textual.screen import ModalScreen
@@ -27,7 +29,7 @@ class ConfirmScreen(ModalScreen[bool | None]):
     ctrl+c prompt distinguishes "stay in the app" from "stop and quit".
     """
 
-    BINDINGS = [
+    BINDINGS: ClassVar = [
         ("escape", "cancel", "Cancel"),
         ("n", "no", "No"),
         ("y", "confirm", "Yes"),

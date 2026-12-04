@@ -52,7 +52,7 @@ def _git_candidates(root: Path) -> list[str] | None:
     try:
         proc = subprocess.run(
             ["git", "ls-files", "-co", "--exclude-standard", "-z"],
-            cwd=root, capture_output=True, timeout=_GIT_TIMEOUT,
+            cwd=root, capture_output=True, timeout=_GIT_TIMEOUT, check=False,
         )
     except (OSError, subprocess.TimeoutExpired):
         return None

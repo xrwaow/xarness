@@ -6,8 +6,14 @@ from pathlib import Path
 import pytest
 
 from xarness.config import (
-    ConfigError, CotStrength, RefSpec, SectionedConfig, SandboxSettings,
-    load_sectioned, resolve_api_key, save_preferences,
+    ConfigError,
+    CotStrength,
+    RefSpec,
+    SandboxSettings,
+    SectionedConfig,
+    load_sectioned,
+    resolve_api_key,
+    save_preferences,
 )
 
 
@@ -18,7 +24,24 @@ def write(tmp_path: Path, data: dict) -> Path:
 
 
 def minimal_model() -> dict:
-    return {"base_url": "https://api.openai.com/v1", "model_id": "gpt-4.1"}
+    return {"base_url": "https://api.openai.com/v1", "api_key_env": "MY_KEY",
+            "model_id": "gpt-4.1"}
+
+
+def test_defaults_are_auto(tmp_path: Path) -> None:
+    profile = load_sectioned(write(tmp_path, {"models": {"a": minimal_model()}})).models["a"]
+    assert profile.max_context == "auto"
+    assert profile.cot_strength is CotStrength.AUTO
+    assert profile.auto_compact is True
+    assert profile.auto_compact_threshold == 0.9
+    assert profile.allow_fallbacks is False
+
+
+@pytest.mark.parametrize("missing", ["base_url", "api_key_env", "model_id"])
+def test_required_model_fields(tmp_path: Path, missing: str) -> None:
+    entry = {k: v for k, v in minimal_model().items() if k != missing}
+    with pytest.raises(ConfigError, match=missing):
+        load_sectioned(write(tmp_path, {"models": {"a": entry}}))
 
 
 def test_profile_fields_parsed(tmp_path: Path) -> None:
@@ -76,8 +99,8 @@ def test_resolve_model_by_default_preset(tmp_path: Path) -> None:
         tmp_path,
         {
             "models": {
-                "a": {"base_url": "https://a.example/v1", "model_id": "model-a"},
-                "b": {"base_url": "https://b.example/v1", "model_id": "model-b"},
+                "a": {"base_url": "https://a.example/v1", "api_key_env": "MY_KEY", "model_id": "model-a"},
+                "b": {"base_url": "https://b.example/v1", "api_key_env": "MY_KEY", "model_id": "model-b"},
             },
             "presets": {"default": {"model": "b"}},
         },
@@ -89,7 +112,7 @@ def test_resolve_model_by_default_preset(tmp_path: Path) -> None:
 
 def test_resolve_model_errors_list_available(tmp_path: Path) -> None:
     path = write(tmp_path, {"models": {
-        "a": {"base_url": "https://a.example/v1", "model_id": "model-a"},
+        "a": {"base_url": "https://a.example/v1", "api_key_env": "MY_KEY", "model_id": "model-a"},
     }})
     with pytest.raises(ConfigError, match="available: a"):
         load_sectioned(path).resolve_model("nope")
@@ -113,8 +136,8 @@ def test_save_preferences(tmp_path: Path) -> None:
         tmp_path,
         {
             "models": {
-                "a": {"base_url": "https://x.test/v1", "model_id": "m"},
-                "b": {"base_url": "https://y.test/v1", "model_id": "m2"},
+                "a": {"base_url": "https://x.test/v1", "api_key_env": "MY_KEY", "model_id": "m"},
+                "b": {"base_url": "https://y.test/v1", "api_key_env": "MY_KEY", "model_id": "m2"},
             },
             "presets": {"default": {"model": "a"}},
         },
@@ -130,8 +153,8 @@ def test_save_preferences_prefers_matching_preset(tmp_path: Path) -> None:
         tmp_path,
         {
             "models": {
-                "a": {"base_url": "https://api.example.test/v1", "model_id": "a"},
-                "b": {"base_url": "https://api.example.test/v1", "model_id": "b"},
+                "a": {"base_url": "https://api.example.test/v1", "api_key_env": "MY_KEY", "model_id": "a"},
+                "b": {"base_url": "https://api.example.test/v1", "api_key_env": "MY_KEY", "model_id": "b"},
             },
             "presets": {"default": {"model": "a"}, "fast": {"model": "b"}},
             "defaults": {"preset": "default"},
@@ -182,13 +205,6 @@ def test_typo_field_is_reported(tmp_path: Path) -> None:
     }}})
     with pytest.raises(ConfigError, match="model"):
         load_sectioned(path)
-
-
-def test_auto_compact_defaults(tmp_path: Path) -> None:
-    path = write(tmp_path, {"models": {"a": minimal_model()}})
-    profile = load_sectioned(path).models["a"]
-    assert profile.auto_compact is False
-    assert profile.auto_compact_threshold == 0.9
 
 
 def test_auto_compact_options_honored(tmp_path: Path) -> None:
@@ -358,3 +374,29 @@ def test_unknown_server_section_is_ignored(tmp_path: Path) -> None:
     break config loading."""
     path = write(tmp_path, {"server": {"port": 8080}})
     assert load_sectioned(path).models == {}
+
+
+def test_auto_context_and_effort_parse(tmp_path: Path) -> None:
+    path = write(tmp_path, {"models": {"a": {
+        **minimal_model(), "max_context": "auto", "cot_strength": "auto",
+    }}})
+    profile = load_sectioned(path).resolve_model("a")[1]
+    assert profile.max_context == "auto"
+    assert profile.cot_strength is CotStrength.AUTO
+
+
+def test_bad_context_rejected(tmp_path: Path) -> None:
+    for bad in ("huge", -1, 0):
+        path = write(tmp_path, {"models": {"a": {
+            **minimal_model(), "max_context": bad,
+        }}})
+        with pytest.raises(ConfigError, match="max_context"):
+            load_sectioned(path)
+
+
+def test_bad_effort_rejected(tmp_path: Path) -> None:
+    path = write(tmp_path, {"models": {"a": {
+        **minimal_model(), "cot_strength": "maximum",
+    }}})
+    with pytest.raises(ConfigError, match="cot_strength"):
+        load_sectioned(path)

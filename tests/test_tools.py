@@ -6,6 +6,7 @@ import shutil
 from types import SimpleNamespace
 
 import pytest
+from pydantic import BaseModel
 
 from xarness.sandbox import SandboxConfig, bind_ref
 from xarness.tools import (
@@ -15,7 +16,6 @@ from xarness.tools import (
     _truncate_output,
     build_registry,
 )
-from pydantic import BaseModel
 
 
 class _EmptyArgs(BaseModel):

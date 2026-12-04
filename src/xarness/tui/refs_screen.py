@@ -8,6 +8,8 @@ is ever created there in the worktree.
 
 from __future__ import annotations
 
+from typing import ClassVar
+
 from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical
 from textual.message import Message
@@ -25,7 +27,7 @@ class RefsScreen(ModalScreen[None]):
     :class:`RefsChanged` message (the app never reaches into the widget).
     """
 
-    BINDINGS = [("escape", "dismiss_none", "Done")]
+    BINDINGS: ClassVar = [("escape", "dismiss_none", "Done")]
 
     class AddRef(Message):
         def __init__(self, path: str) -> None:

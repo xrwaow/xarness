@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -42,15 +42,23 @@ def format_tokens(count: int) -> str:
 
 
 def format_usage(usage: Usage) -> str:
-    """Compact ``~↑input ↓output`` spend (``~`` marks an estimate)."""
-    return (f"{'~' if usage.approximate else ''}↑"
+    """Compact ``~↑input ↓output`` spend (``~`` marks an estimate).
+
+    A session's own pending diff rides along when the reporter has one (a
+    subagent's ``+LOC -LOC``); blank for plain token usage."""
+    text = (f"{'~' if usage.approximate else ''}↑"
             f"{format_tokens(usage.input_tokens)} "
             f"↓{format_tokens(usage.output_tokens)}")
+    if usage.additions:
+        text += f" +{format_tokens(usage.additions)}"
+    if usage.deletions:
+        text += f" -{format_tokens(usage.deletions)}"
+    return text
 
 
 def utcnow_iso() -> str:
     """Wall-clock UTC timestamp (ISO 8601)."""
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(UTC).isoformat()
 
 
 def parse_iso(stamp: str | None) -> datetime | None:

@@ -8,7 +8,10 @@ from xarness.tui import transcript
 
 
 def _render(markdown: str, width: int = 60) -> list[str]:
-    return [strip.text.rstrip() for strip in transcript._settled_strips(markdown, width)]
+    return [
+        strip.text.rstrip()
+        for strip in transcript._settled_tagged(markdown, width)[0]
+    ]
 
 
 class MarkdownHeadingTest(unittest.TestCase):
@@ -26,9 +29,9 @@ class MarkdownHeadingTest(unittest.TestCase):
 
     def test_heading_opening_a_later_chunk_gets_top_padding(self) -> None:
         rows = [
-            strip.text.rstrip() for strip in transcript._settled_strips(
+            strip.text.rstrip() for strip in transcript._settled_tagged(
                 "# Title\n\nbody\n", 60, pad_leading=True,
-            )
+            )[0]
         ]
 
         self.assertEqual(rows[0], "")
@@ -76,10 +79,10 @@ class MarkdownTableTest(unittest.TestCase):
         border) when a row wraps."""
         width = 40
         rows = [
-            strip.text for strip in transcript._settled_strips(
+            strip.text for strip in transcript._settled_tagged(
                 "| A | B |\n|---|---|\n| a long value that wraps | 2 |\n",
                 width,
-            )
+            )[0]
         ]
         table_rows = [
             row for row in rows if row.startswith(("╭", "│", "├", "╰"))

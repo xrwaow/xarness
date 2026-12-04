@@ -8,6 +8,8 @@ is sufficient — no threading a theme object through every widget.
 
 from __future__ import annotations
 
+from typing import ClassVar
+
 from pygments.token import Token
 from textual.highlight import HighlightTheme, TokenType
 
@@ -86,7 +88,7 @@ SHIMMER_BAND_WIDTH: int = 6
 SHIMMER_SPEED: float = 8.0
 
 
-def rich_markdown_theme() -> "object":
+def rich_markdown_theme() -> object:
     """A rich Theme mapping rich.markdown's ``markdown.*`` style names onto
     the active palette.
 
@@ -165,7 +167,7 @@ class CodeHighlightTheme(HighlightTheme):
     /theme switches.
     """
 
-    STYLES: dict[TokenType, str] = {
+    STYLES: ClassVar[dict[TokenType, str]] = {
         **dict.fromkeys((Token.Error, Token.Generic.Error, Token.Name.Constant), "$c-error"),
         **dict.fromkeys((Token.Keyword, Token.Keyword.Namespace, Token.Name.Builtin), "$c-accent"),
         **dict.fromkeys((Token.Keyword.Constant, Token.Keyword.Type, Token.Name.Attribute,

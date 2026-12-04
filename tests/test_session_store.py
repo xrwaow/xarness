@@ -10,7 +10,6 @@ import pytest
 
 from xarness import session_store
 from xarness.config import CotStrength, ProviderProfile
-from xarness.session import Session
 from xarness.conversation import (
     SUMMARY_PREFIX,
     AssistantMessage,
@@ -21,9 +20,10 @@ from xarness.conversation import (
     user_message,
 )
 from xarness.protocol import ContentDelta, RoundComplete
+from xarness.session import Session
 
 PROFILE = ProviderProfile(
-    base_url="https://api.example.test/v1",
+    base_url="https://api.example.test/v1", api_key_env=None,
     model_id="test-model",
     max_context=1000,
     cot_strength=CotStrength.MEDIUM,
@@ -227,6 +227,31 @@ async def _send(session: Session, text: str) -> None:
     session._begin_turn(text, None, None)
     async for _ in session._stream_round():
         pass
+
+
+def test_session_title_comes_from_the_first_user_input(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(session_store, "SESSIONS_DIR", tmp_path)
+
+    class FakeClient:
+        async def stream(self, wire_messages, tools=None):
+            yield RoundComplete(usage=Usage())
+
+    long = "fix the login bug" + " x" * 60
+    session = _session(FakeClient())
+    asyncio.run(_send(session, f"  {long[:29]}\n  {long[29:]}  "))
+    # The first input, whitespace-collapsed and cut, kept across turns.
+    assert session.title == long[:64].rstrip() + "…"
+    asyncio.run(_send(session, "second message"))
+    assert session.title.startswith("fix the login")
+
+    _save("s", session_store.StoredSession(conversation=session.conversation, title=session.title))
+    assert session_store.load_state("s").title == session.title
+    assert session_store.load_meta("s").title == session.title
+
+    # A session saved before titles existed falls back to the id.
+    _save("old", session_store.StoredSession())
+    assert session_store.load_meta("old").title is None
+    assert session_store.session_title("  \n ", "abc") == "abc"
 
 
 def test_meta_block_written_and_read_without_parsing_conversation(tmp_path, monkeypatch) -> None:
@@ -472,7 +497,7 @@ def test_change_workspace_ref_adds_and_removes(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(session_store, "SESSIONS_DIR", tmp_path / "db")
     notes = tmp_path / "notes"
     notes.mkdir()
-    specs, host = workspace_mod.change_workspace_ref(
+    specs, _host = workspace_mod.change_workspace_ref(
         tmp_path, str(notes), add=True,
     )
     assert specs == [str(notes.resolve())]

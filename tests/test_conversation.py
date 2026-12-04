@@ -133,8 +133,8 @@ def test_a_tool_call_carries_its_derived_line() -> None:
 def test_a_finished_tool_call_event_carries_the_same_line() -> None:
     """The live arguments-done event carries the derived fields too, so a
     client's row is the host's number before the message is persisted."""
-    from xarness.protocol import ToolCallArgumentsDone
     from xarness.conversation import ToolCall
+    from xarness.protocol import ToolCallArgumentsDone
 
     args = '{"path": "a.py", "edits": [{"old_string": "x", "new_string": "y"}]}'
     event = ToolCallArgumentsDone(call_id="c1", name="edit_file", arguments_json=args)

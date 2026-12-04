@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Sequence
-from typing import Any, Protocol
+from typing import Any, ClassVar, Protocol
 
 from rich.text import Text
 from textual.app import App, ComposeResult
@@ -174,7 +174,7 @@ class ServerDashboard(App[None]):
     #footer Button:disabled { background: $c-surface; color: $c-muted; }
     """
 
-    BINDINGS = [
+    BINDINGS: ClassVar = [
         Binding("q", "leave", "Headless"),
         Binding("ctrl+c", "copy_or_exit", "Exit", priority=True),
         Binding("ctrl+q", "leave", "Leave", priority=True, system=True),
@@ -182,7 +182,7 @@ class ServerDashboard(App[None]):
 
     def __init__(
         self,
-        host: "_HostView",
+        host: _HostView,
         *,
         web: Any = None,
     ) -> None:
@@ -382,7 +382,7 @@ class ServerDashboard(App[None]):
             if summary.parent_id:  # a subagent, indented under its parent
                 return Text(_fit(f"↳ {summary.name.rsplit('/', 1)[-1]}", width),
                             style=p["muted"])
-            return Text(_fit(summary.name, width), style=p["text"])
+            return Text(_fit(summary.title or summary.name, width), style=p["text"])
         if key == "state":
             # The host's summary is the truth: a hosted session reads idle,
             # running, waiting, ask or compacting — never saved (that word

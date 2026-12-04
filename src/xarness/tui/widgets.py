@@ -21,6 +21,7 @@ from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.content import Content
 from textual.highlight import highlight
 from textual.message import Message
+from textual.widget import Widget
 from textual.widgets import OptionList, Static, TextArea
 from textual.widgets.option_list import Option
 from textual.widgets.text_area import Location, Selection, TextAreaTheme
@@ -66,7 +67,7 @@ def _content_to_rich_text(content: Content) -> Text:
     for span in content.spans:
         try:
             text.stylize(Style.parse(resolve(span.style)), span.start, span.end)
-        except Exception:
+        except Exception:  # noqa: BLE001,S110 - an unresolvable style is skipped per-span
             pass
     return text
 
@@ -401,7 +402,12 @@ def crop_path(path: str, max_len: int = 16) -> str:
 
 
 class StatusBar(Static):
-    """Persistent footer: model (with its effort), session tokens, context."""
+    """Persistent footer: model (with its effort), session tokens, context.
+
+    The model name and the ``:effort`` chip are clickable (Rich meta styles
+    read back off ``Click.style``; see ``on_click``)."""
+
+    effort_col = 0
 
     def update_status(
         self,
@@ -415,9 +421,20 @@ class StatusBar(Static):
         workspace: str | None = None,
     ) -> None:
         palette = theme.PALETTE
-
         line = Text()
-        line.append(model_label or "—", style=f"bold {palette['status']}")
+
+        def segment(text: str, color: str, target: str, bold: bool = False) -> None:
+            """Append ``text``; ``target`` marks the clickable area."""
+            line.append(text, style=Style(
+                color=color, bold=bold or None, meta={"xclick": target},
+            ))
+
+        # model_label is "<id>:<effort>" (no effort → no colon part).
+        short, _, effort = model_label.partition(":")
+        segment(short or "—", palette["status"], "model" if short else "", bold=True)
+        self.effort_col = line.cell_len
+        if effort:
+            segment(f":{effort}", palette["muted"], "effort")
         line.append(f" · {mode}", style=palette["accent2"] if mode == "write" else palette["text"])
         line.append("  │  ", style=palette["border"])
         line.append("in ", style=palette["muted"])
@@ -431,6 +448,85 @@ class StatusBar(Static):
             line.append("  │  ", style=palette["border"])
             line.append(crop_path(workspace), style=palette["muted"])
         self.update(line)
+
+    def on_click(self, event: events.Click) -> None:
+        target = (getattr(event.style, "meta", None) or {}).get("xclick")
+        if target == "model":
+            self.app._pick_model()
+        elif target == "effort":
+            self.app._pick_effort()
+
+
+class EffortMenu(Vertical):
+    """The reasoning-effort menu: a small overlay row-list anchored right
+    above the status bar's effort chip — a menu, not the full-screen picker.
+    One persistent instance, shown/hidden per open (mouse or ↑↓ + enter)."""
+
+    can_focus = True
+
+    def __init__(self) -> None:
+        super().__init__(id="effort-menu")
+        self.display = False
+
+    @property
+    def menu_open(self) -> bool:
+        return self.display
+
+    def open_menu(self, efforts: list[str], current: str, anchor_x: int) -> None:
+        """(Re)build the rows and show the menu above the chip."""
+        for row in self.children:
+            row.remove()
+        for effort in efforts:
+            row = Static(
+                ("✓ " if effort == current else "  ") + effort,
+                classes="selected" if effort == current else "", markup=False,
+            )
+            row.effort = effort
+            self.mount(row)
+        # Explicit geometry (one row per effort, width fits the longest row,
+        # so nothing ever scrolls or clips): right above the status bar, at
+        # the chip's column (clamped on screen for long model ids).
+        width = max(map(len, efforts), default=4) + 4
+        self.styles.width, self.styles.height = width, len(efforts)
+        bar = self.app.query_one("#status-bar", StatusBar)
+        self.styles.offset = (
+            max(0, min(anchor_x, self.app.screen.size.width - width)),
+            max(0, bar.region.y - len(efforts)),
+        )
+        self.display = True
+        self.focus()
+
+    def _selected(self) -> Static:
+        rows = list(self.children)
+        return next((r for r in rows if r.has_class("selected")), rows[0])
+
+    def _on_key(self, event: events.Key) -> None:
+        """↑↓ move, enter selects (the chat input's priority "enter" binding
+        would otherwise swallow keys even with the menu focused)."""
+        if event.key not in ("up", "down", "enter") or not self.children:
+            return
+        event.stop()
+        if event.key == "enter":
+            self._choose(self._selected().effort)
+            return
+        rows = list(self.children)
+        step = -1 if event.key == "up" else 1
+        index = min(max(rows.index(self._selected()) + step, 0), len(rows) - 1)
+        for row in rows:
+            row.set_class(row is rows[index], "selected")
+
+    def on_click(self, event: events.Click) -> None:
+        if effort := getattr(event.widget, "effort", None):
+            self._choose(effort)
+
+    def _choose(self, effort: str) -> None:
+        # Hide + refocus the input first, then apply the pick.
+        self.app._close_effort_picker()
+        self.app._set_effort(effort)
+
+    def on_blur(self) -> None:
+        # Focus went elsewhere (a click outside, tab): the menu follows.
+        self.display = False
 
 
 # ---------------------------------------------------------------------------
@@ -888,7 +984,7 @@ class DiffText(VerticalScroll):
 
     can_focus = True
 
-    def _summary(self) -> "DiffSummary | None":
+    def _summary(self) -> DiffSummary | None:
         node = self.parent
         while node is not None and not isinstance(node, DiffSummary):
             node = node.parent
@@ -947,10 +1043,41 @@ class DiffSummary(Vertical):
         # Sections whose rows are unfolded; every section starts folded, so
         # the default view is the agent's diffs alone.
         self._expanded: set[str] = set()
+        # The diff row currently under the pointer (all of its text is
+        # underlined while hovered; see on_mouse_move).
+        self._hover_row: Widget | None = None
 
     @property
     def scope(self) -> DiffScope:
         return self._scope
+
+    def on_mouse_move(self, event: events.MouseMove) -> None:
+        """Underline the whole row under the pointer.
+
+        CSS ``:hover`` only reaches the deepest widget (one cell), and CSS
+        cannot style a parent from a child's hover, so track the row here and
+        toggle a class instead."""
+        row = next((
+            node for node in event.widget.ancestors_with_self
+            if node is self or node.has_class("diff-row")
+            or node.has_class("diff-section-row")
+        ), None)
+        row = None if row is self else row
+        if row is not self._hover_row:
+            if self._hover_row is not None:
+                self._hover_row.remove_class("hovered")
+            self._hover_row = row
+            if row is not None:
+                row.add_class("hovered")
+
+    def on_leave(self, event: events.Leave) -> None:
+        """The pointer left the summary: drop the hover underline (unless the
+        pointer is still inside, e.g. it just crossed a cell gap)."""
+        if self._hover_row is not None and not self.region.contains_point(
+            self.app.mouse_position,
+        ):
+            self._hover_row.remove_class("hovered")
+            self._hover_row = None
 
     async def set_scope(self, scope: DiffScope) -> None:
         """Apply a saved scope; a no-op when nothing changes, so a busy status

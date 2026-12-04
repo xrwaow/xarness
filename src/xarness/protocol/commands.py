@@ -8,7 +8,7 @@ reads — instead of a payload union per command.
 
 from __future__ import annotations
 
-from typing import Annotated, Literal, Union
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -86,6 +86,13 @@ class SwitchModel(CommandBase):
     name: str
 
 
+class SetEffort(CommandBase):
+    """Set this session's reasoning effort ("off"/"auto"/low/medium/high)."""
+
+    type: Literal["set_effort"] = "set_effort"
+    effort: str
+
+
 class SetSandbox(CommandBase):
     type: Literal["set_sandbox"] = "set_sandbox"
     name: str
@@ -139,26 +146,10 @@ class AddMcpServer(McpServerSpec):
 
 
 Command = Annotated[
-    Union[
-        SendMessage,
-        Cancel,
-        AnswerAsk,
-        DiscardQueued,
-        FlushQueued,
-        Rollback,
-        Compact,
-        Accept,
-        Reject,
-        SetMode,
-        SetViewState,
-        SwitchModel,
-        SetSandbox,
-        Filter,
-        Ref,
-        SetMcpServerScope,
-        SetMcpToolEnabled,
-        AddMcpServer,
-    ],
+    SendMessage | Cancel | AnswerAsk | DiscardQueued | FlushQueued | Rollback
+    | Compact | Accept | Reject | SetMode | SetViewState | SwitchModel
+    | SetEffort | SetSandbox | Filter | Ref | SetMcpServerScope
+    | SetMcpToolEnabled | AddMcpServer,
     Field(discriminator="type"),
 ]
 
@@ -190,6 +181,9 @@ class CreateSessionRequest(BaseModel):
 
     workspace: str | None = None
     model: str | None = None
+    # Session-level reasoning-effort override (off/auto/low/medium/high);
+    # None keeps the profile's own value.
+    cot_strength: str | None = None
     sandbox: str | None = None
     preset: str | None = None
     no_init_repo: bool = False

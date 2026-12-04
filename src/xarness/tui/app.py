@@ -27,6 +27,7 @@ from textual.binding import Binding, BindingType
 from textual.containers import Container, Horizontal
 from textual.css.query import NoMatches
 from textual.screen import ModalScreen
+from textual.selection import Selection
 from textual.strip import Strip
 from textual.widgets import OptionList, Static, TextArea
 from textual.worker import Worker
@@ -44,7 +45,6 @@ from ..protocol import (
     Cancel,
     Command,
     CommandResult,
-    ContentDelta,
     CreateSessionRequest,
     DiffChanged,
     DiffScope,
@@ -57,13 +57,13 @@ from ..protocol import (
     Notice,
     ProcessingStarted,
     QuitVerdict,
-    ReasoningDelta,
     Reject,
     Rollback,
     RoundComplete,
     SendMessage,
     SessionDeleted,
     SessionSummary,
+    SetEffort,
     SetMode,
     SetSandbox,
     SetViewState,
@@ -72,14 +72,16 @@ from ..protocol import (
     StatusChanged,
     StreamError,
     SwitchModel,
-    ToolCallStarted,
     TurnEnded,
     ViewState,
 )
 from . import transcript as tflow
 from .confirm_screen import ConfirmScreen
 from .list_picker import (
-    ListPicker, merge_session_event, name_options, session_options,
+    ListPicker,
+    merge_session_event,
+    name_options,
+    session_options,
     theme_options,
 )
 from .refs_screen import RefsScreen
@@ -89,6 +91,7 @@ from .widgets import (
     AskBar,
     ChatInput,
     DiffSummary,
+    EffortMenu,
     GeneratingBar,
     StatusBar,
     SteerQueueBar,
@@ -125,7 +128,7 @@ SESSIONS_RECONNECT_SECONDS = 1.5
 # How long to wait for a cancel command to unwind before exiting anyway.
 CANCEL_TIMEOUT = 2.0
 
-COMMANDS: dict[str, "SlashCommand"] = {}
+COMMANDS: dict[str, SlashCommand] = {}
 
 
 @dataclass(frozen=True)
@@ -134,7 +137,7 @@ class SlashCommand:
 
     name: str
     description: str
-    handler: Callable[["AgentApp", str], None]
+    handler: Callable[[AgentApp, str], None]
     # Takes an argument: the popup completes the word and lets the user type
     # it instead of executing immediately (Enter on "filter" used to run the
     # command with an empty arg).
@@ -147,11 +150,11 @@ def _command(name: str, description: str, handler, takes_arg: bool = False):
 
 _command("tools", "browse tools and manage MCP servers",
          lambda s, a: s.call_later(s._open_tools))
-_command("model", "choose what model and reasoning effort to use",
+_command("model", "choose what model and reasoning effort to use (idle only)",
          lambda s, a: s._pick_model())
 _command("sessions", "resume a previous session",
          lambda s, a: s.call_later(s._open_sessions_async))
-_command("mode", "switch between plan (read-only) and write mode",
+_command("mode", "switch between plan (read-only) and write mode (idle only)",
          lambda s, a: s._switch_mode())
 _command("sandbox", "choose this session's sandbox profile (idle only)",
          lambda s, a: s._pick_sandbox())
@@ -326,6 +329,57 @@ class ChatFlowView(FlowView):
             x += segment.cell_length
         return Strip(out, width)
 
+    def _row_tags(self, y: int) -> tuple[bool, int]:
+        """``(starts a logical line, leading layout cells)`` for row ``y``.
+        Untagged rows count as starts — copying them per-row is the old,
+        safe behavior."""
+        located = self._viewport.locate(y)
+        if located is None:
+            return True, 0
+        entry = self._viewport.entries[located[0]]
+        starts = getattr(
+            self._layout.get(entry, self._body_width()), "starts", (),
+        )
+        return (
+            located[1] >= len(starts) or starts[located[1]],
+            0 if entry.item.full_width else 1,
+        )
+
+    def get_selection(self, selection: Selection) -> tuple[str, str] | None:
+        """Extract the selection, undoing the terminal's soft wraps: a row the
+        presenter tagged as a continuation rejoins the one above it (only when
+        physically adjacent). The presenter's one-cell left inset is layout,
+        not text, so it is dropped at the start of each copied line — but kept
+        on a continuation, where it stands in for the space the wrap ate."""
+        picked = super().get_selection(selection)
+        if picked is None:
+            return None
+        # The lib joined each selected row's piece with "\n"; pieces are row
+        # slices, so splitting recovers them in row order.
+        pieces = iter(picked[0].split("\n"))
+        last = self._viewport.total_height - 1
+        start = 0 if selection.start is None else max(0, selection.start.y)
+        end = last if selection.end is None else min(selection.end.y, last)
+        lines: list[str] = []
+        prev_y: int | None = None
+        for y in range(start, end + 1):
+            span = selection.get_span(y)
+            if span is None:
+                continue
+            piece = next(pieces)
+            starts_line, inset = self._row_tags(y)
+            continuation = bool(lines and y == prev_y + 1 and not starts_line)
+            # Drop the presenter's inset at a line start; a wrap
+            # continuation keeps it as the word separator.
+            if inset and not continuation and span[0] < inset:
+                piece = piece[min(inset - span[0], len(piece)):]
+            if continuation:
+                lines[-1] += piece  # soft wrap: still one logical line
+            else:
+                lines.append(piece)
+            prev_y = y
+        return "\n".join(lines), "\n"
+
     def on_click(self, event: events.Click) -> None:
         """Close an open undo affordance when the click lands on empty log
         space (no entry under it). Clicks that do hit an entry are classified
@@ -379,7 +433,7 @@ class AgentApp(App[None]):
         # widget entry per item. _entries maps id(item) -> entry so live
         # mutations repaint the right row without a second copy of state.
         self._transcript = Transcript()
-        self._flow_model: "FlowModel" = FlowModel()
+        self._flow_model: FlowModel = FlowModel()
         self._entries: dict[int, object] = {}
         self._anim: dict[int, object] = {}
         self._presenter = tflow.Presenter()
@@ -454,6 +508,8 @@ class AgentApp(App[None]):
                     placeholder=INPUT_PLACEHOLDER,
                 )
         yield StatusBar(id="status-bar")
+        # The effort menu: a persistent overlay shown/hidden per open.
+        yield EffortMenu()
 
     async def on_mount(self) -> None:
         if self.client is None:
@@ -530,7 +586,7 @@ class AgentApp(App[None]):
                     self._error(f"cannot open {name}: {exc}")
                     return
                 self._error(f"connection lost: {exc} — reconnecting")
-            except Exception as exc:  # unexpected: report, don't tight-loop
+            except Exception as exc:  # noqa: BLE001 - unexpected stream errors are reported, then the loop exits
                 self._error(f"stream failed: {exc}")
                 return
             await asyncio.sleep(backoff)
@@ -784,7 +840,7 @@ class AgentApp(App[None]):
         draft = base.model_copy(update={
             "model_name": entry.name,
             "model_id": entry.model_id or entry.name,
-            "cot_strength": entry.cot_strength or "medium",
+            "cot_strength": entry.cot_strength or "auto",
             "max_context": entry.max_context,
             "auto_compact": entry.auto_compact,
             "auto_compact_threshold": entry.auto_compact_threshold,
@@ -1168,10 +1224,25 @@ class AgentApp(App[None]):
         entry.handler(self, arg)
         return True
 
+    def _refuse_while_busy(self) -> bool:
+        """True (with the host's own wording) while the session is generating.
+        Settings are idle-only there — the server rejects them too — so the
+        TUI says so instead of opening a picker that cannot be applied. A
+        draft chat has no turn, so it is never refused."""
+        if self.session_name is not None and self.view_status.state != "idle":
+            self._line(
+                "wait for the current turn or compaction to finish first",
+                kind="warn",
+            )
+            return True
+        return False
+
     def _switch_mode(self) -> None:
         """Toggle plan/write mode; shared by /mode and the Tab shortcut.
         With no session attached the toggle is local draft state, applied to
         the session the moment the first message creates it."""
+        if self._refuse_while_busy():
+            return
         if self.session_name is None:
             self._draft_mode = "plan" if self._draft_mode == "write" else "write"
             self._refresh_status()
@@ -1224,6 +1295,10 @@ class AgentApp(App[None]):
         the click that lands on the affordance itself still fires it."""
         if not isinstance(event.widget, ChatFlowView):
             self.close_undo_affordances()
+        # Clicking anywhere but the menu itself (or the chip that opens it)
+        # dismisses the effort menu.
+        if not isinstance(event.widget, (EffortMenu, StatusBar)):
+            self._close_effort_picker()
 
     def _start_new_session(self) -> None:
         """Slash /new: leave the current session (it keeps running in the
@@ -1282,7 +1357,7 @@ class AgentApp(App[None]):
         current = self.session_name
         screen = ListPicker(
             session_options(entries, workspace, current),
-            title="Open session", filterable=True,
+            title="Open session", filterable=True, current=current,
         )
 
         async def closed(name: str | None) -> None:
@@ -1358,6 +1433,8 @@ class AgentApp(App[None]):
 
     @work(group="picker", exclusive=True)
     async def _pick_model(self) -> None:
+        if self._refuse_while_busy():
+            return
         with self._reporting("/model failed: "):
             self._config_cache = await self.client.config()
         if self._config_cache is None:
@@ -1393,8 +1470,56 @@ class AgentApp(App[None]):
                 self._draft_status = updated.draft
         self._refresh_status()
 
+    # Natural order for the effort menu; unknown levels sort last.
+    _EFFORT_RANK: ClassVar[dict[str, int]] = {
+        "minimal": 0, "low": 1, "medium": 2, "high": 3, "xhigh": 4,
+    }
+
+    def _effort_menu(self) -> list[str]:
+        """The rows of the effort menu: "off", the provider's levels (its
+        advertised list when known, the standard one otherwise) and "auto"
+        (omit the parameter — the provider's own default)."""
+        known = self.view_status.effort_options
+        levels = known if known is not None else ["low", "medium", "high"]
+        levels = sorted(set(levels), key=lambda e: (self._EFFORT_RANK.get(e, 9), e))
+        return ["off", *levels, "auto"]
+
+    def _pick_effort(self) -> None:
+        """Open the inline effort menu above the footer's effort chip."""
+        if self._refuse_while_busy():
+            return
+        bar = self.query_one("#status-bar", StatusBar)
+        self.query_one(EffortMenu).open_menu(
+            self._effort_menu(), self.view_status.cot_strength, anchor_x=bar.effort_col,
+        )
+
+    def _close_effort_picker(self, refocus: bool = True) -> bool:
+        """Hide the menu if it is open; True when it was."""
+        menu = self.query_one(EffortMenu)
+        was_open = menu.menu_open
+        if was_open:
+            menu.display = False
+            if refocus:
+                self.query_one("#chat-input", ChatInput).focus()
+        return was_open
+
+    def _set_effort(self, effort: str) -> None:
+        """Apply a picked effort: a command for a live session, the draft
+        request plus a status repaint before one exists."""
+        if self.session_name is not None:
+            self._post_command(SetEffort(effort=effort))
+            return
+        self.draft_request.cot_strength = effort
+        base = self._draft_status or (
+            self._config_cache.draft if self._config_cache else Status()
+        )
+        self._draft_status = base.model_copy(update={"cot_strength": effort})
+        self._refresh_status()
+
     @work(group="picker", exclusive=True)
     async def _pick_sandbox(self) -> None:
+        if self._refuse_while_busy():
+            return
         with self._reporting("/sandbox failed: "):
             self._config_cache = await self.client.config()
         if self._config_cache is None:
@@ -1550,7 +1675,7 @@ class AgentApp(App[None]):
             save_preferences(
                 self.config_path, default_theme=default_theme,
             )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - preference saving is best-effort
             self._notice(f"note: could not save preference: {exc}")
 
     def _apply_theme(self, name: str) -> None:
@@ -1593,7 +1718,7 @@ class AgentApp(App[None]):
     # ------------------------------------------------------------------
     # Transcript (the FlowView model)
 
-    def _flow_view(self) -> "FlowView":
+    def _flow_view(self) -> FlowView:
         return self.query_one("#chat-log", FlowView)
 
     def _append_item(self, item):
@@ -1955,7 +2080,7 @@ class AgentApp(App[None]):
                     await asyncio.wait_for(
                         self._send_command(Cancel()), timeout=CANCEL_TIMEOUT,
                     )
-                except (asyncio.TimeoutError, ClientError):
+                except (TimeoutError, ClientError):
                     pass
         self.exit()
 
@@ -1964,6 +2089,10 @@ class AgentApp(App[None]):
         self._copy_selection()
 
     def action_interrupt(self) -> None:
+        # The priority escape binding shadows the menu's own dismiss
+        # binding, so close the effort menu here first.
+        if self._close_effort_picker():
+            return
         # The priority escape binding shadows the modals' own cancel bindings,
         # so cancel the open modal here rather than interrupting the turn.
         if isinstance(self.screen, ModalScreen):

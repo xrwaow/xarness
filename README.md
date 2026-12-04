@@ -555,9 +555,10 @@ export OPENAI_API_KEY=sk-...
 ```
 
 On first run xarness autogenerates a starter config at
-`~/.config/xarness/config.json` (one OpenAI-shaped profile using the built-in
-defaults) — edit it to point at your provider. If an existing config omits
-optional values, xarness notes which defaults apply at startup.
+`~/.config/xarness/config.json` (a key-less local model, two OpenRouter
+models with pinned provider routing, one MCP server) — edit it to point at
+your provider. If an existing config omits optional values, xarness notes
+which defaults apply at startup.
 
 Config is JSON at `~/.config/xarness/config.json`. The layout is sectioned:
 
@@ -580,7 +581,8 @@ Config is JSON at `~/.config/xarness/config.json`. The layout is sectioned:
 }
 ```
 
-- `models` — named provider/model profiles. Each entry needs:
+- `models` — named provider/model profiles. Each entry needs `base_url`,
+  `api_key_env` and `model_id`; everything else has a default:
   - `base_url` — OpenAI-compatible endpoint (must be http/https).
   - `api_key_env` — environment variable holding the API key; never stored in
     the config itself. Set to `null` for providers that need no key (e.g.
@@ -588,9 +590,19 @@ Config is JSON at `~/.config/xarness/config.json`. The layout is sectioned:
   - `model_id` — the model to request; the UI shows its tail after the last
     `/`, with the effort: `deepseek/deepseek-v4.1-flash-1017` at medium
     effort reads `deepseek-v4.1-flash-1017:medium`.
-  - `max_context` — context-window size used for compaction (default 128000).
-  - `cot_strength` — reasoning effort sent to the provider: `off`, `low`,
-    `medium`, or `high` (no interactive picker; set it here).
+  - `max_context` — context-window size used for compaction: a token count
+    or `"auto"` (default) to ask the provider — `GET /models`
+    (vLLM `max_model_len`, LM Studio, Groq, OpenRouter `context_length`)
+    or llama.cpp `GET /props` (the *loaded* window). Probed per model
+    (again on every model switch) and cached; when the probe fails, 128000
+    applies.
+  - `cot_strength` — reasoning effort sent to the provider: `off`, `minimal`,
+    `low`, `medium`, `high`, `xhigh`, or `auto` (default; omit the parameter
+    and use the provider's own default). Per-session the footer is clickable:
+    the effort chip (`model:effort`) opens an inline menu with the levels the
+    provider advertises (OpenRouter) or the standard set. A level the model
+    does not advertise — or any level at all when the probe fails — falls
+    back to `auto`.
   - `keep_reasoning` — send assistant reasoning back to the model on later
     rounds (default `true`).
   - `supports_vision` — the model accepts image attachments (default
@@ -604,12 +616,16 @@ Config is JSON at `~/.config/xarness/config.json`. The layout is sectioned:
     unit). Images are downsampled to at most 1 megapixel and sent as base64
     on every round.
   - `auto_compact` — compact automatically when the context estimate passes
-    `auto_compact_threshold` of `max_context` (default `false`).
+    `auto_compact_threshold` of `max_context` (default `true`).
   - `auto_compact_threshold` — fraction of the context window that triggers
     auto-compaction, e.g. `0.9` = 90% full; must be in (0, 1]
     (default `0.9`).
   - `provider` — optional OpenRouter provider routing, sent verbatim as the
-    request's `provider` field.
+    request's `provider` field (ignored by endpoints that don't support
+    it).
+  - `allow_fallbacks` — within that routing: when `false` (the default),
+    OpenRouter may not serve the request with a different provider when
+    the configured one cannot.
 - `tool_output_limit` — cap on the text of every tool result sent back to
   the model (default 32768; at least 256). It is a tool-registry setting: a
   `tool_output_limit` inside a sandbox profile is ignored (with a warning)
@@ -629,7 +645,10 @@ Config is JSON at `~/.config/xarness/config.json`. The layout is sectioned:
   switches it live.
 
 Switch model/sandbox at runtime with `/model` and `/sandbox`; they write the
-choice back as the default preset/model.
+choice back as the default preset/model. Settings — model, mode, effort and
+sandbox — are idle-only: while a turn is generating (or the history is
+compacting) they are refused, so the running turn keeps the tools and profile
+it started with.
 
 ## Run
 
@@ -841,11 +860,11 @@ time:
 | Command | Action |
 | --- | --- |
 | `/tools` | Browse the effective tools and manage MCP servers (enable/disable servers and tools, add a server) |
-| `/model` | Choose the model profile |
+| `/model` | Choose the model profile (idle only) |
 | `/sandbox` | Choose this session's sandbox profile (idle only) |
 | `/filter add <path>` / `/filter remove <path>` / `/filter list` | Add or remove a workspace path excluded from the sandbox mounts |
 | `/sessions` | Resume a previous session of this workspace; a subagent (`agent-N`) is listed only when you open the picker from its parent's family, and a group stays together and moves to the live section when any member is live |
-| `/mode` | Switch between plan (read-only) and write mode |
+| `/mode` | Switch between plan (read-only) and write mode (idle only) |
 | `/theme` | Choose a color theme |
 | `/refs` | Add or remove this workspace's external reference paths. Ref paths are bound read-only inside the container at `/tmp/refs/<alias>` — the same path tool calls and the shell use (nothing is created in your worktree); they persist per workspace and are shared by every session opened there |
 | `/new` | Start a new chat |

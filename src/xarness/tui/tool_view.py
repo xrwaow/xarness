@@ -35,7 +35,6 @@ from .widgets import (
     highlight_code,
 )
 
-
 # The settled/live tool header line is capped at this many cells (dot + space
 # + verb + name + detail), so every tool's header has the same max size no
 # matter how long its name or argument is.

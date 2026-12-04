@@ -128,7 +128,7 @@ class XarnessClient:
     async def connect_unix(
         cls, socket_path: Path | None = None, *, spawn: bool = True,
         check_version: bool = True, spawn_cwd: Path | None = None,
-    ) -> "XarnessClient":
+    ) -> XarnessClient:
         """Connect over the host's unix socket, auto-starting the host.
 
         The protocol version is checked against /health; on a mismatch with
@@ -255,25 +255,27 @@ class XarnessClient:
             model=protocol.DiffInfo,
         )
 
+    async def _workspace_rebaseline(
+        self, workspace: str, accept: bool,
+    ) -> protocol.WorkspaceRebaselineResult:
+        """A draft chat's /accept or /reject, with no session to attach to:
+        tracking is per repo root."""
+        return await self._post(
+            "/v1/workspaces/accept" if accept else "/v1/workspaces/reject",
+            {"workspace": workspace}, model=protocol.WorkspaceRebaselineResult,
+        )
+
     async def workspace_accept(
         self, workspace: str,
     ) -> protocol.WorkspaceRebaselineResult:
-        """A draft chat's /accept: lock in the workspace's pending changes
-        without creating a session."""
-        return await self._post(
-            "/v1/workspaces/accept", {"workspace": workspace},
-            model=protocol.WorkspaceRebaselineResult,
-        )
+        """Lock in the workspace's pending changes without creating a session."""
+        return await self._workspace_rebaseline(workspace, accept=True)
 
     async def workspace_reject(
         self, workspace: str,
     ) -> protocol.WorkspaceRebaselineResult:
-        """A draft chat's /reject: discard the workspace's pending changes
-        without creating a session."""
-        return await self._post(
-            "/v1/workspaces/reject", {"workspace": workspace},
-            model=protocol.WorkspaceRebaselineResult,
-        )
+        """Discard the workspace's pending changes without creating a session."""
+        return await self._workspace_rebaseline(workspace, accept=False)
 
     # ------------------------------------------------------------------
     # sessions
@@ -358,17 +360,14 @@ class XarnessClient:
         )
 
     async def upload_image(self, name: str, data: bytes, image_id: str) -> None:
-        response = await self._request(
+        """Upload one image blob; the bare 201 has no body, and errors come
+        back through the standard ``_json`` status check."""
+        await self._request_json(
             "PUT",
             f"/v1/sessions/{_session_path(name)}/images/{image_id}",
             content=data,
             headers={"Content-Type": "application/octet-stream"},
         )
-        if response.status_code >= 400:
-            raise ClientError(
-                f"image upload failed: HTTP {response.status_code}: "
-                f"{self._error_detail(response)}"
-            )
 
     async def delete_session(self, name: str) -> protocol.DeleteResult:
         return await self._request_json(
@@ -537,7 +536,7 @@ class XarnessClient:
         messages instead — that is what tells a stale host from a real bug."""
         try:
             detail = response.json().get("detail", response.text)
-        except Exception:
+        except Exception:  # noqa: BLE001 - non-JSON body falls back to raw text
             return response.text
         if isinstance(detail, list):
             parts = []
@@ -558,6 +557,10 @@ class XarnessClient:
                 f"HTTP {response.status_code}: {cls._error_detail(response)}",
                 status=response.status_code,
             )
+        # A success response may have no body at all (the image upload's
+        # bare 201); that is not JSON, so return None rather than parsing.
+        if not response.content:
+            return None
         return response.json()
 
 

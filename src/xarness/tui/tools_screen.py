@@ -12,13 +12,15 @@ exactly like ``RefsScreen``.
 
 from __future__ import annotations
 
+from typing import ClassVar
+
+from rich.text import Text
 from textual.app import ComposeResult
 from textual.containers import Vertical, VerticalScroll
 from textual.message import Message
 from textual.screen import ModalScreen
 from textual.widgets import Input, Label, OptionList, Static
 from textual.widgets.option_list import Option
-from rich.text import Text
 
 from .. import theme
 from ..mcp import parse_server_spec
@@ -117,7 +119,7 @@ def _server_tool(tool: ToolInfo) -> Text:
 class ToolsScreen(ModalScreen[None]):
     """Tool overview + MCP server manager."""
 
-    BINDINGS = [("escape", "dismiss_none", "Done")]
+    BINDINGS: ClassVar = [("escape", "dismiss_none", "Done")]
 
     class Change(Message):
         """A command for the app to send (a toggle, or an added server)."""

@@ -26,7 +26,7 @@ import os
 import posixpath
 from enum import Enum
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import (
     BaseModel,
@@ -49,16 +49,37 @@ DEFAULT_THEME = "ayu-darker"
 # sandbox._ref_binds for why it cannot live under /workspace.
 REFS_ANCHOR = "/tmp/refs"
 
-# Config written on first run (no file at DEFAULT_CONFIG_PATH yet): one
-# OpenAI-shaped model using the built-in defaults for everything else.
+# Config written on first run (no file at DEFAULT_CONFIG_PATH yet): a
+# key-less local server, two OpenRouter models with pinned provider
+# routing, and one MCP server. Fields at their default are omitted.
 STARTER_CONFIG: dict[str, Any] = {
     "models": {
-        "openai": {
-            "base_url": "https://api.openai.com/v1",
-            "api_key_env": "OPENAI_API_KEY",
-            "model_id": "gpt-4.1",
-        }
-    }
+        "local": {
+            "base_url": "http://127.0.0.1:9931/v1",
+            "api_key_env": None,
+            "model_id": "local",
+        },
+        "glm-flash": {
+            "base_url": "https://openrouter.ai/api/v1",
+            "api_key_env": "OPENROUTER_API_KEY",
+            "model_id": "z-ai/glm-5.3-flash",
+            "max_context": 256000, "cot_strength": "medium",
+            "provider": {"order": [
+                "cohere/nvfp4", "primeintellect", "novita/fp8", "z-ai/fp8",
+            ]},
+            "supports_vision": True,
+        },
+        "deepseek-flash": {
+            "base_url": "https://openrouter.ai/api/v1",
+            "api_key_env": "OPENROUTER_API_KEY",
+            "model_id": "deepseek/deepseek-v4.1-flash-1017",
+            "max_context": 256000, "cot_strength": "medium",
+            "provider": {"order": ["deepinfra/fp8", "primeintellect"]},
+            "supports_vision": True,
+        },
+    },
+    "presets": {"default": {"model": "glm-flash"}},
+    "mcp": {"servers": {"exa-ai": {"url": "https://mcp.exa.ai/mcp"}}},
 }
 
 
@@ -80,9 +101,20 @@ class ConfigError(Exception):
 
 class CotStrength(str, Enum):
     OFF = "off"
+    AUTO = "auto"
+    MINIMAL = "minimal"
     LOW = "low"
     MEDIUM = "medium"
     HIGH = "high"
+    XHIGH = "xhigh"
+
+
+# The levels a pick can set: everything but the two that send nothing.
+EFFORT_LEVELS = frozenset(s.value for s in CotStrength) - {"off", "auto"}
+
+
+# Used when "auto" cannot be resolved (probe failed or unavailable).
+DEFAULT_CONTEXT = 128_000
 
 
 class ProviderProfile(BaseModel):
@@ -91,12 +123,15 @@ class ProviderProfile(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     base_url: str
-    api_key_env: str | None = "OPENAI_API_KEY"
+    api_key_env: str | None
     model_id: str
     # The key in the config's "models" section; set when parsing.
     name: str | None = None
-    max_context: int = Field(default=128_000, gt=0)
-    cot_strength: CotStrength = CotStrength.MEDIUM
+    # A positive token count, or "auto" (default): ask the provider (GET
+    # /models for vLLM/LM Studio/OpenRouter/Groq, GET /props for llama.cpp)
+    # and fall back to DEFAULT_CONTEXT.
+    max_context: int | Literal["auto"] = "auto"
+    cot_strength: CotStrength = CotStrength.AUTO
     # Send assistant reasoning back to the model on later rounds.
     keep_reasoning: bool = True
     # The model accepts image content parts (vision). Off by default; when
@@ -104,11 +139,23 @@ class ProviderProfile(BaseModel):
     supports_vision: bool = False
     # Auto-compact after each turn once the context estimate passes
     # auto_compact_threshold of max_context (0.9 = 90% full).
-    auto_compact: bool = False
+    auto_compact: bool = True
     auto_compact_threshold: float = Field(default=0.9, gt=0.0, le=1.0)
     # OpenRouter-style provider routing, sent verbatim as the request's
     # "provider" field; ignored by endpoints that don't support it.
     provider: dict[str, Any] | None = None
+    # Within that routing: forbid OpenRouter from serving the request with a
+    # different provider when the requested one cannot (default: pinned).
+    allow_fallbacks: bool = False
+
+    @field_validator("max_context")
+    @classmethod
+    def _validate_max_context(cls, value: int | str) -> int | str:
+        if value == "auto" or (
+            isinstance(value, int) and not isinstance(value, bool) and value > 0
+        ):
+            return value
+        raise ValueError('max_context must be a positive int or "auto"')
 
     @field_validator("base_url")
     @classmethod
@@ -258,7 +305,7 @@ class SandboxSettings(BaseModel):
             data = {k: v for k, v in data.items() if k != "tool_output_limit"}
         return data
 
-    def merged_over(self, base: "SandboxSettings") -> "SandboxSettings":
+    def merged_over(self, base: SandboxSettings) -> SandboxSettings:
         """Inheritance: keys this profile sets explicitly win over ``base``."""
         # Deep copy: inherited list fields must not be shared with the cache.
         merged = base.model_copy(deep=True)
@@ -318,7 +365,7 @@ class McpServerSpec(BaseModel):
         return [str(item) for item in value if str(item)]
 
     @model_validator(mode="after")
-    def _one_transport(self) -> "McpServerSpec":
+    def _one_transport(self) -> McpServerSpec:
         if bool(self.command) == bool(self.url):
             raise ValueError("set exactly one of 'command' (stdio) or 'url' (HTTP)")
         return self
@@ -345,7 +392,7 @@ class McpServerSettings(McpServerSpec):
         return [str(item) for item in value if str(item)]
 
     @classmethod
-    def from_spec(cls, spec: McpServerSpec) -> "McpServerSettings":
+    def from_spec(cls, spec: McpServerSpec) -> McpServerSettings:
         """A config entry from an already-validated spec.
 
         The transport was checked when the spec was built, so this only
@@ -415,7 +462,7 @@ class SectionedConfig(BaseModel):
         return {name: {"name": name, **fields} for name, fields in value.items()}
 
     @model_validator(mode="after")
-    def _validate_subagent_models(self) -> "SectionedConfig":
+    def _validate_subagent_models(self) -> SectionedConfig:
         """A mistyped ``subagent_model`` fails at startup, not mid-turn."""
         for name, preset in self.presets.items():
             value = preset.subagent_model

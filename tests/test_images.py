@@ -8,17 +8,24 @@ import io
 import json
 import unittest
 from pathlib import Path
+from typing import ClassVar
 
 from PIL import Image
 
+from xarness import session_store
 from xarness.config import ProviderProfile
 from xarness.conversation import MESSAGE_ADAPTER, Message, user_message
 from xarness.images import (
-    MAX_PIXELS, ImageAttachment, ImageError, is_image_path, load_image, token_text,
+    MAX_PIXELS,
+    ImageAttachment,
+    ImageError,
+    is_image_path,
+    load_image,
+    token_text,
 )
-from xarness import session_store
 from xarness.session_store import (
-    SessionImageStore, load_blob,
+    SessionImageStore,
+    load_blob,
 )
 
 # In-memory blob store: every message with images needs one, and these tests
@@ -164,7 +171,7 @@ class TestWireFormat(unittest.TestCase):
         self.assertIn("gone.png", wire["content"][1]["text"])
 
     def test_profile_supports_vision_defaults_false(self) -> None:
-        profile = ProviderProfile(base_url="https://x.test/v1", model_id="m")
+        profile = ProviderProfile(base_url="https://x.test/v1", api_key_env=None, model_id="m")
         self.assertFalse(profile.supports_vision)
 
 
@@ -306,7 +313,7 @@ class TestBlobStore(unittest.TestCase):
         ref = SessionImageStore("s1").save(_attachment("cat.png", data))
 
         class _Host:
-            sessions: dict = {}  # no live session: blobs come from disk
+            sessions: ClassVar = {}  # no live session: blobs come from disk
 
         app = create_app(_Host())  # the image route needs only the blob store
 

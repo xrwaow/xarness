@@ -12,11 +12,10 @@ from pathlib import Path
 import httpx
 import pytest
 
-from xarness import host as host_mod
-from xarness import protocol, session_store
+from xarness import host as host_mod, protocol, session_store
 from xarness.conversation import user_message
 from xarness.host import Host
-from xarness.protocol import ContentDelta, SendMessage, Snapshot, RoundComplete, Usage
+from xarness.protocol import ContentDelta, RoundComplete, SendMessage, Snapshot, Usage
 from xarness.session import SessionError
 from xarness.workspace import WorkspaceState
 
@@ -927,7 +926,7 @@ def test_config_carries_a_render_ready_draft_status(tmp_path) -> None:
             await asyncio.wait_for(task, timeout=5)
         draft = body["draft"]
         assert draft["model_name"] == "local"
-        assert draft["model_label"] == "qwen:medium"
+        assert draft["model_label"] == "qwen:auto"
         assert draft["max_context"] == 200_000
         # The window a turn can fill: half of 200k, not the raw max.
         assert draft["context_limit"] == 100_000
@@ -1409,7 +1408,7 @@ def test_session_listing_uses_meta_not_conversations(tmp_path, monkeypatch) -> N
         saved = [s for s in summaries if s.name == name and not s.active]
         assert saved and saved[0].workspace
         assert saved[0].model == "test"
-        last_model, last_sandbox = host._workspace_last_used(
+        last_model, _last_sandbox = host._workspace_last_used(
             (tmp_path / "ws").resolve(),
         )
         assert last_model == "test"
@@ -1479,7 +1478,7 @@ def test_idle_session_is_released_and_listed_as_saved(tmp_path, monkeypatch) -> 
                 host, tmp_path, [[ContentDelta(text="answer"), RoundComplete()]],
             )
             session = host.sessions[name]
-            snapshot, queue = session.subscribe()  # a client attaches
+            _snapshot, queue = session.subscribe()  # a client attaches
             await session.execute(SendMessage(text="hi"))
             await asyncio.wait_for(session._turn_task, timeout=5)
             assert session.summary().active

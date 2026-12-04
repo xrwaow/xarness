@@ -23,7 +23,7 @@ if TYPE_CHECKING:  # annotation-only; avoids an import cycle at runtime
 
 
 def system_prompt(
-    sandbox: "SandboxConfig | None",
+    sandbox: SandboxConfig | None,
     mode: str,
     *,
     tracked: bool = False,

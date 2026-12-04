@@ -13,8 +13,9 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
+from typing import ClassVar
 
 from rich.text import Text
 from textual import events
@@ -26,9 +27,9 @@ from textual.widgets.option_list import Option
 
 from .. import theme
 from ..protocol import (
-    SessionSummary,
     SessionsRemoved,
     SessionsSnapshot,
+    SessionSummary,
     SessionSummaryChanged,
 )
 from ..util import format_duration, parse_iso, same_path
@@ -111,9 +112,9 @@ def relative_time(iso: str | None) -> str:
     if updated is None:
         return "?"
     if updated.tzinfo is None:
-        updated = updated.replace(tzinfo=timezone.utc)
-    seconds = max(0.0, (datetime.now(timezone.utc) - updated).total_seconds())
-    days, remainder = divmod(int(seconds), 86400)
+        updated = updated.replace(tzinfo=UTC)
+    seconds = max(0.0, (datetime.now(UTC) - updated).total_seconds())
+    days, _remainder = divmod(int(seconds), 86400)
     if days:
         return f"{days}d"
     return format_duration(seconds)
@@ -278,19 +279,19 @@ def session_options(
 def _family(
     current: str | None, by_name: dict[str, SessionSummary],
 ) -> set[str]:
-    """``current`` plus its ancestors and every descendant under it."""
-    def ancestry(name: str) -> set[str]:
-        chain: set[str] = set()
-        entry = by_name.get(name)
-        while entry is not None and entry.parent_id not in chain:
-            chain.add(entry.parent_id)
-            entry = by_name.get(entry.parent_id)
-        return chain
+    """The whole group ``current`` belongs to: the root of its tree plus every
+    descendant of that root.
 
+    A subagent reopens the picker with ``current`` set to itself, so its
+    siblings must stay visible too — they share the root, even though neither
+    is an ancestor or a descendant of the other."""
     if current not in by_name:
         return set()
-    return {name for name in by_name if name == current
-            or current in ancestry(name)} | ancestry(current)
+    family = {_group_root(by_name[current], by_name)}
+    # Add descendants until the set stops growing (the tree is shallow).
+    while grew := {n for n, e in by_name.items() if e.parent_id in family} - family:
+        family |= grew
+    return family
 
 
 def _group_root(
@@ -382,13 +383,14 @@ def _matches(option: Option, query: str) -> bool:
 
 
 def _title(summary: SessionSummary) -> str:
-    """The name shown for a session: a child is only its short half.
+    """The name shown for a session: its title (the first user input's
+    opening), falling back to the id.
 
     Subagents are stored as ``<parent>/agent-N``; under their parent the
     short half is all there is to show (and can repeat across groups)."""
     if summary.parent_id:
         return "↳ " + summary.name.rsplit("/", 1)[-1]
-    return summary.name
+    return summary.title or summary.name
 
 
 def _session_row(
@@ -451,7 +453,7 @@ class ListPicker(ModalScreen[str | None]):
     highlight (so Enter can pick without leaving the box).
     """
 
-    BINDINGS = [("escape", "dismiss_none", "Cancel")]
+    BINDINGS: ClassVar = [("escape", "dismiss_none", "Cancel")]
 
     def __init__(
         self,
@@ -460,12 +462,18 @@ class ListPicker(ModalScreen[str | None]):
         title: str | None = None,
         filterable: bool = False,
         placeholder: str = "Type to search",
+        current: str | None = None,
     ) -> None:
         super().__init__()
         self._options = list(options)
         self._title = title
         self._filterable = filterable
         self._placeholder = placeholder
+        # The entry the picker was opened from (/sessions: the session the
+        # TUI is attached to) — where the cursor lands before the user moves
+        # it, so reopening on a subagent highlights that subagent, not the
+        # first row.
+        self._current_id = current
 
     def compose(self):
         with Vertical(id="picker-modal", classes="modal-panel"):
@@ -502,10 +510,13 @@ class ListPicker(ModalScreen[str | None]):
         if not matches:
             option_list.highlighted = None
             return
-        # Stay on the highlighted row across a keystroke/refresh; otherwise
-        # land on the first real row (the spacer is never highlightable).
+        # Stay on the highlighted row across a keystroke/refresh; before
+        # anything is highlighted, land on the session the picker was opened
+        # from when it is listed; otherwise on the first real row (the spacer
+        # is never highlightable).
         option_list.highlighted = next(
-            (i for i, option in enumerate(matches) if option.id == highlighted_id),
+            (i for want in (highlighted_id, self._current_id)
+             for i, option in enumerate(matches) if option.id == want),
             _next_enabled(matches, -1, 1),
         )
 

@@ -15,7 +15,10 @@ from unittest import mock
 
 from xarness import gitwork
 from xarness.gitwork import (
-    detect_repo, git_diff, revert_to_tree, snapshot_tree,
+    detect_repo,
+    git_diff,
+    revert_to_tree,
+    snapshot_tree,
     tree_diff_stat,
 )
 from xarness.workspace import WorkspaceState, open_workspace

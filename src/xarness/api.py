@@ -18,9 +18,9 @@ import json
 import logging
 import mimetypes
 import secrets
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from pathlib import Path
-from typing import Annotated, Any, AsyncIterator
+from typing import Annotated, Any
 
 from fastapi import APIRouter, FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
@@ -97,18 +97,15 @@ def create_app(
     )
     app.state.host = host
 
-    @app.exception_handler(SessionError)
-    async def _session_error_handler(request: Request, exc: SessionError):
-        """Every SessionError (bad request, unknown session, idle-only
-        violations) maps to one 400 with the message — handlers don't need
-        their own try/except."""
+    async def _client_error_handler(request: Request, exc: SessionError | RangeError):
+        """Every client mistake (a SessionError: bad request, unknown
+        session, idle-only violations; a RangeError: a malformed ``range``
+        query value) maps to one 400 with the message — handlers don't
+        need their own try/except."""
         return JSONResponse(status_code=400, content={"detail": str(exc)})
 
-    @app.exception_handler(RangeError)
-    async def _range_error_handler(request: Request, exc: RangeError):
-        """A malformed ``range`` query value is the client's mistake: one
-        400 naming the expected syntax, like every other bad request."""
-        return JSONResponse(status_code=400, content={"detail": str(exc)})
+    for exc_class in (SessionError, RangeError):
+        app.add_exception_handler(exc_class, _client_error_handler)
 
     @app.exception_handler(Exception)
     async def _unexpected_handler(request: Request, exc: Exception):
@@ -340,7 +337,8 @@ def sessions_router(host: Host) -> APIRouter:
     async def put_image(name: str, image_id: str, request: Request) -> Response:
         session = await _session_or_load(host, name)
         # Cap the body BEFORE reading it: an unbounded upload would let one
-        # request balloon the host's memory.
+        # request balloon the host's memory. The check after the read below
+        # still guards a lying or missing content-length.
         length = request.headers.get("content-length") or ""
         if length.isdigit() and int(length) > MAX_IMAGE_UPLOAD:
             raise HTTPException(
@@ -471,6 +469,13 @@ def meta_router(host: Host) -> APIRouter:
     ) -> list[protocol.RefInfo]:
         return await host.update_workspace_refs(body)
 
+    async def _workspace_rebaseline(
+        body: protocol.WorkspaceRebaselineRequest, accept: bool,
+    ) -> protocol.WorkspaceRebaselineResult:
+        """A draft chat's /accept or /reject: tracking is per repo root, so
+        a chat that has not started can rebaseline the workspace itself."""
+        return await host.workspace_rebaseline(body.workspace, accept=accept)
+
     @router.post(
         "/workspaces/accept",
         response_model=protocol.WorkspaceRebaselineResult,
@@ -479,9 +484,7 @@ def meta_router(host: Host) -> APIRouter:
     async def workspace_accept(
         body: protocol.WorkspaceRebaselineRequest,
     ) -> protocol.WorkspaceRebaselineResult:
-        """A draft chat's /accept: tracking is per repo root, so a chat that
-        has not started can rebaseline the workspace itself."""
-        return await host.workspace_rebaseline(body.workspace, accept=True)
+        return await _workspace_rebaseline(body, accept=True)
 
     @router.post(
         "/workspaces/reject",
@@ -491,8 +494,8 @@ def meta_router(host: Host) -> APIRouter:
     async def workspace_reject(
         body: protocol.WorkspaceRebaselineRequest,
     ) -> protocol.WorkspaceRebaselineResult:
-        """A draft chat's /reject: see :func:`workspace_accept`."""
-        return await host.workspace_rebaseline(body.workspace, accept=False)
+        """See :func:`_workspace_rebaseline`."""
+        return await _workspace_rebaseline(body, accept=False)
 
     @router.get(
         "/workspaces/diff",

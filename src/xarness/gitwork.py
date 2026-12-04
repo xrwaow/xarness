@@ -232,6 +232,14 @@ async def detect_repo(path: Path) -> RepoInfo | None:
     )
 
 
+def _state_dir(workspace: Path, sub: str) -> Path:
+    """A per-workspace subdirectory of xarness's XDG state dir (e.g. the
+    managed git store or the snapshot index), keyed on the resolved path."""
+    state = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local" / "state")
+    key = hashlib.sha1(str(workspace).encode()).hexdigest()[:16]
+    return Path(state) / "xarness" / sub / key
+
+
 def _managed_store_dir(workspace: Path) -> Path:
     """Xarness-owned git dir for ``workspace``, outside the workspace so
     tracking a gitless directory never drops a ``.git`` into it. Keyed on
@@ -241,9 +249,7 @@ def _managed_store_dir(workspace: Path) -> Path:
     Only used when the workspace has no repo: a repo's sessions snapshot
     into that repo's own object store instead (see the module docstring).
     """
-    state = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local" / "state")
-    key = hashlib.sha1(str(workspace).encode()).hexdigest()[:16]
-    return Path(state) / "xarness" / "repos" / key
+    return _state_dir(workspace, "repos")
 
 
 async def init_external_repo(workspace: Path) -> RepoInfo:
@@ -297,11 +303,9 @@ def index_path(workspace: Path) -> Path:
 
     A fresh index per snapshot would re-hash every file in the worktree;
     git's stat cache makes a persistent one incremental."""
-    state = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local" / "state")
-    key = hashlib.sha1(str(workspace).encode()).hexdigest()[:16]
-    directory = Path(state) / "xarness" / "indexes"
-    directory.mkdir(parents=True, exist_ok=True)
-    return directory / f"{key}.index"
+    index = _state_dir(workspace, "indexes")
+    index.parent.mkdir(parents=True, exist_ok=True)
+    return index.with_name(f"{index.name}.index")
 
 
 # ----------------------------------------------------------------------
@@ -555,13 +559,17 @@ def _is_regular(path: Path) -> bool:
 
 async def _git_run(
     root: Path, env: dict[str, str], args: list[str], payload: bytes = b"",
+    error: str | None = None,
 ) -> str:
-    """One git command, ``payload`` on stdin; a failure raises."""
+    """One git command, ``payload`` on stdin; a failure raises. ``error``
+    replaces the default ``git <cmd> failed`` prefix when given."""
     rc, out, err = await _run_git(
         args, cwd=root, env=env, input_bytes=payload or None,
     )
     if rc != 0:
-        raise GitWorktreeError(f"git {args[0]} failed: {err.strip()}")
+        raise GitWorktreeError(
+            f"{error or f'git {args[0]} failed'}: {err.strip()}"
+        )
     return out
 
 
@@ -796,13 +804,10 @@ async def tree_entry(
     repo: RepoStore, tree: str, path: str,
 ) -> tuple[str, str] | None:
     """``(mode, blob sha)`` for one exact path in a tree, or None."""
-    rc, out, err = await _run_git(
-        ["ls-tree", "-z", tree, "--", f":(literal){path}"],
-        cwd=repo.root, env=repo.git_env(),
-    )
-    if rc != 0:
-        raise GitWorktreeError(f"could not read {tree[:8]}: {err.strip()}")
-    record = out.split("\0", 1)[0]
+    record = (await _git_run(
+        repo.root, repo.git_env(), ["ls-tree", "-z", tree, "--", f":(literal){path}"],
+        error=f"could not read {tree[:8]}",
+    )).split("\0", 1)[0]
     if not record:
         return None
     meta, _, _ = record.partition("\t")
@@ -816,13 +821,10 @@ async def write_blob(repo: RepoStore, data: bytes) -> str:
     Explicit writes record the shas of the file before and after the tool
     call (see ``WorkspaceState.record``), so /diff can show each agent's own
     delta without snapshotting the workspace on every edit."""
-    rc, out, err = await _run_git(
-        ["hash-object", "-w", "--stdin"],
-        cwd=repo.root, env=repo.git_env(), input_bytes=data,
-    )
-    if rc != 0:
-        raise GitWorktreeError(f"could not store a blob: {err.strip()}")
-    return out.strip()
+    return (await _git_run(
+        repo.root, repo.git_env(), ["hash-object", "-w", "--stdin"],
+        payload=data, error="could not store a blob",
+    )).strip()
 
 
 async def read_blob(repo: RepoStore, sha: str) -> bytes:
@@ -846,19 +848,15 @@ async def restore_paths(repo: RepoStore, tree: str, paths: list[str]) -> None:
     with _temp_index() as index:
         env = repo.git_env()
         env["GIT_INDEX_FILE"] = index
-        rc, _, err = await _run_git(["read-tree", tree], cwd=repo.root, env=env)
-        if rc != 0:
-            raise GitWorktreeError(
-                f"could not restore checkpoint {tree[:8]}: {err.strip()}"
-            )
-        rc, _, err = await _run_git(
-            ["checkout-index", "-f", "-z", "--stdin"],
-            cwd=repo.root, env=env, input_bytes=payload,
+        await _git_run(
+            repo.root, env, ["read-tree", tree],
+            error=f"could not restore checkpoint {tree[:8]}",
         )
-        if rc != 0:
-            raise GitWorktreeError(
-                f"could not restore checkpoint {tree[:8]}: {err.strip()}"
-            )
+        await _git_run(
+            repo.root, env, ["checkout-index", "-f", "-z", "--stdin"],
+            payload=payload,
+            error=f"could not restore checkpoint {tree[:8]}",
+        )
 
 
 async def revert_to_tree(repo: RepoStore, tree: str, current: str | None = None) -> None:
@@ -883,12 +881,11 @@ async def revert_to_tree(repo: RepoStore, tree: str, current: str | None = None)
     if current == tree:
         return
 
-    rc, out, err = await _run_git(
+    out = await _git_run(
+        root, repo.git_env(),
         ["diff-tree", "-r", "-z", "--name-status", current, tree],
-        cwd=root, env=repo.git_env(),
+        error="could not compare against the checkpoint",
     )
-    if rc != 0:
-        raise GitWorktreeError(f"could not compare against the checkpoint: {err.strip()}")
 
     delete: list[str] = []
     restore: list[str] = []
@@ -969,13 +966,10 @@ async def _diff_tree_pair(repo: RepoStore, base_tree: str, other_tree: str, *ext
     is passed explicitly so rename detection works regardless of the user's
     diff.renames config. Paths are repo-root relative; nothing is filtered."""
     root = repo.root
-    rc, out, err = await _run_git(
-        ["diff", "-M", base_tree, other_tree, *extra],
-        cwd=root, env=repo.git_env(),
+    return await _git_run(
+        root, repo.git_env(), ["diff", "-M", base_tree, other_tree, *extra],
+        error="git diff failed",
     )
-    if rc != 0:
-        raise GitWorktreeError(f"git diff failed: {err.strip()}")
-    return out
 
 
 async def _diff_trees(repo: RepoStore, *extra: str, current: str | None = None) -> str:
@@ -1159,12 +1153,10 @@ async def blob_diff_stat(
     cached = _memo_get(_blob_memo, key)
     if cached is not None:
         return cached
-    rc, out, err = await _run_git(
-        ["diff", "--numstat", "-z", first, second],
-        cwd=repo.root, env=repo.git_env(),
+    out = await _git_run(
+        repo.root, repo.git_env(),
+        ["diff", "--numstat", "-z", first, second], error="git diff failed",
     )
-    if rc != 0:
-        raise GitWorktreeError(f"git diff failed: {err.strip()}")
     files = _parse_numstat_z(out)
     stat = (files[0].additions, files[0].deletions) if files else (0, 0)
     return _memo_put(_blob_memo, key, stat)
@@ -1179,19 +1171,17 @@ async def blob_diff_text(
     first, second = await _blob_pair(repo, base, other)
     if first == second:
         return ""
-    rc, out, err = await _run_git(
-        ["diff", "--no-color", first, second],
-        cwd=repo.root, env=repo.git_env(),
+    out = await _git_run(
+        repo.root, repo.git_env(),
+        ["diff", "--no-color", first, second], error="git diff failed",
     )
-    if rc != 0:
-        raise GitWorktreeError(f"git diff failed: {err.strip()}")
     lines = out.splitlines()
     for index, line in enumerate(lines):
         if line.startswith("@@"):
             break
         if line.startswith("diff --git "):
             lines[index] = f"diff --git a/{path} b/{path}"
-        elif line.startswith("--- ") or line.startswith("+++ "):
+        elif line.startswith(("--- ", "+++ ")):
             side = "a" if line.startswith("--- ") else "b"
             lines[index] = f"{line[:4]}{side}/{path}"
     return "\n".join(lines) + ("\n" if lines else "")

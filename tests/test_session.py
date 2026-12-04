@@ -8,13 +8,20 @@ from typing import Any
 from unittest import mock
 
 import pytest
+from pydantic import BaseModel as _PydanticBase
 
 from xarness import gitwork, protocol, session_store
 from xarness.config import ProviderProfile
 from xarness.conversation import (
-    SUMMARY_PREFIX, AssistantMessage, Timing, ToolCall, ToolMessage, user_message,
+    SUMMARY_PREFIX,
+    AssistantMessage,
     Conversation,
+    Timing,
+    ToolCall,
+    ToolMessage,
+    user_message,
 )
+from xarness.errors import SessionError
 from xarness.images import ImageAttachment
 from xarness.protocol import (
     Accept,
@@ -26,25 +33,23 @@ from xarness.protocol import (
     ProcessingStarted,
     ReasoningDelta,
     Reject,
+    Rollback,
+    RoundComplete,
     SendMessage,
     SetMode,
     StreamError,
     ToolCallArgumentsDone,
     ToolCallStarted,
-    RoundComplete,
-    Rollback,
     Usage,
 )
-from xarness.errors import SessionError
-from xarness.session import Session
 from xarness.sandbox import SandboxConfig, SandboxRuntime
-from xarness.workspace import WorkspaceState, open_workspace
-from pydantic import BaseModel as _PydanticBase
-
+from xarness.session import Session
 from xarness.tools import ToolRegistry, ToolResult, tool
+from xarness.workspace import WorkspaceState, open_workspace
 
 PROFILE = ProviderProfile(
-    base_url="https://api.example.test/v1", model_id="test-model", max_context=1000,
+    base_url="https://api.example.test/v1", api_key_env=None,
+    model_id="test-model", max_context=1000,
 )
 
 
@@ -197,7 +202,7 @@ def test_status_refresh_per_round_during_streaming(tmp_path) -> None:
             events.append(queue.get_nowait())
         return snapshot, events
 
-    snapshot, events = asyncio.run(go())
+    _snapshot, events = asyncio.run(go())
     statuses = [e.status for e in events if isinstance(e, protocol.StatusChanged)]
     totals = [(s.usage_total.input_tokens, s.usage_total.output_tokens) for s in statuses]
     # The per-round refreshes appear in order: after round 1 and after round 2.
@@ -782,7 +787,7 @@ def test_manual_compact_does_not_block_inbox_and_drains_queue(tmp_path) -> None:
 
     async def fake_compact():
         await gate.wait()
-        return None  # nothing to compact
+        # nothing to compact
 
     session.compact = fake_compact
 
@@ -1068,7 +1073,7 @@ def test_back_to_back_sends_one_turn_one_steering(tmp_path) -> None:
     )
 
     async def go():
-        snapshot, queue = session.subscribe()
+        _snapshot, queue = session.subscribe()
         # Back-to-back: no awaiting of turn progress between the two sends.
         await session.execute(SendMessage(text="one"))
         await session.execute(SendMessage(text="two"))
@@ -1354,7 +1359,7 @@ def test_stop_cancels_a_running_compaction(tmp_path) -> None:
 
     async def fake_compact():
         await gate.wait()
-        return None  # nothing to compact
+        # nothing to compact
 
     session.compact = fake_compact
 
@@ -1964,6 +1969,7 @@ def test_compaction_keeps_open_turn_attribution_and_undo(tmp_path, monkeypatch) 
         await asyncio.wait_for(started.wait(), 5)
 
         from unittest import mock
+
         from xarness import compaction as compaction_mod
 
         async def fake_summarize(_client, _wire_messages):
@@ -2092,16 +2098,25 @@ def test_send_rejects_image_refs_missing_from_the_store(tmp_path) -> None:
     asyncio.run(go())
 
 
-def test_set_mode_is_allowed_mid_turn(tmp_path) -> None:
-    """Mode is a flag (no history/sandbox rewrite), so it flips mid-turn;
-    the model/sandbox commands stay idle-only."""
+def test_settings_are_idle_only(tmp_path) -> None:
+    """Mode, effort and model are settings, not view state: a running turn
+    keeps the tools and the profile it started with, so they are refused
+    mid-turn exactly like the sandbox — and accepted again once it ends."""
     async def go():
         session = make_session([], tmp_path)  # no config path known
-        mark_running(session)
+        task = mark_running(session)
+        for command in (
+            protocol.SetMode(mode="plan"),
+            protocol.SetEffort(effort="high"),
+            protocol.SwitchModel(name="other-model"),
+        ):
+            with pytest.raises(SessionError, match="wait for"):
+                await session.execute(command)
+        assert session.mode == "write"
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
         await session.execute(protocol.SetMode(mode="plan"))
         assert session.mode == "plan"
-        with pytest.raises(SessionError, match="wait for"):
-            await session.execute(protocol.SwitchModel(name="other-model"))
 
     asyncio.run(go())
 
@@ -2346,3 +2361,54 @@ def test_persist_failure_does_not_stall_the_turn(tmp_path, monkeypatch) -> None:
         assert session.conversation._dirty_from == 0  # rewound
 
     asyncio.run(go())
+
+
+def test_unavailable_effort_falls_back_to_auto(tmp_path) -> None:
+    """A configured level is kept only when the probe confirmed it; anything
+    else (not offered, nothing advertised) falls back to auto."""
+    from xarness.config import CotStrength
+    from xarness.probe import ModelFacts
+
+    session = make_session([_round("ok")], tmp_path)
+    cases = [
+        (CotStrength.MEDIUM, ["low", "high", "max"], CotStrength.AUTO),
+        (CotStrength.HIGH, ["low", "high", "max"], CotStrength.HIGH),
+        # Nothing advertised (probe failed or the provider is silent): auto.
+        (CotStrength.MEDIUM, None, CotStrength.AUTO),
+        # "off" always stays off: it means never send the parameter.
+        (CotStrength.OFF, ["low"], CotStrength.OFF),
+    ]
+    for strength, efforts, expected in cases:
+        session.profile = session.profile.model_copy(
+            update={"cot_strength": strength},
+        )
+        session._facts = ModelFacts(efforts=efforts)
+        session._check_effort()
+        assert session.profile.cot_strength is expected, strength
+    # Only levels this client can send are offered to a pick.
+    session._facts = ModelFacts(efforts=["minimal", "high", "none"])
+    assert session._efforts() == ["minimal", "high"]
+
+
+def test_switch_model_refreshes_the_probed_facts(tmp_path, monkeypatch) -> None:
+    """A model switch re-probes (refresh=True) instead of trusting the
+    process cache: the same endpoint+model may answer differently now."""
+    from xarness.probe import ModelFacts
+
+    calls = []
+
+    async def fake_probe(profile, api_key=None, transport=None, refresh=False):
+        calls.append(refresh)
+        return ModelFacts(efforts=["low", "high"])
+
+    monkeypatch.setattr("xarness.session.probe_profile", fake_probe)
+    session = make_session([], tmp_path)
+    monkeypatch.setattr(session, "_validate_model", lambda name: session.profile)
+
+    async def go():
+        await session.execute(protocol.SwitchModel(name="other"))
+        await session._facts_task  # the background probe lands
+
+    asyncio.run(go())
+    assert calls == [True]
+    assert session._facts.efforts == ["low", "high"]

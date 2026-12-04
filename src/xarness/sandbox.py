@@ -40,7 +40,7 @@ from .gitwork import git_shim_script
 DEFAULT_TIMEOUT = 120.0
 
 
-def has_ref_mounts(sandbox: "SandboxConfig") -> bool:
+def has_ref_mounts(sandbox: SandboxConfig) -> bool:
     """True when the canonical refs area is actually mounted.
 
     Refs only exist inside the container; unsandboxed sessions have no refs
@@ -60,7 +60,7 @@ def is_refs_path(path: str) -> bool:
     return norm == REFS_ANCHOR or norm.startswith(REFS_ANCHOR + "/")
 
 
-def ref_infos(external: dict[str, "ContainerRef"]) -> list:
+def ref_infos(external: dict[str, ContainerRef]) -> list:
     """Client-facing ``protocol.RefInfo`` rows for a resolved ref map.
 
     One helper for every caller (session status, workspace refs): the rows
@@ -441,10 +441,10 @@ class SandboxConfig:
     def from_settings(
         cls,
         workspace: Path,
-        settings: "SandboxSettings",
-        repo: "WorkspaceState | None" = None,
-        extra_refs: "Iterable[str | RefSpec] | None" = None,
-    ) -> "SandboxConfig":
+        settings: SandboxSettings,
+        repo: WorkspaceState | None = None,
+        extra_refs: Iterable[str | RefSpec] | None = None,
+    ) -> SandboxConfig:
         """Build a config from a config.SandboxSettings profile.
 
         ``extra_refs`` are the workspace refs merged on top of the
@@ -468,7 +468,7 @@ class SandboxConfig:
     @staticmethod
     def resolve_auto_refs(
         workspace: Path,
-        specs: Iterable["str | RefSpec"],
+        specs: Iterable[str | RefSpec],
         external: dict[str, ContainerRef] | None = None,
     ) -> dict[str, ContainerRef]:
         """Turn ``auto_include_refs`` entries (plain path strings or
@@ -990,7 +990,7 @@ async def run_in_sandbox(
         stdout, stderr = await asyncio.wait_for(
             proc.communicate(input_bytes), timeout=timeout
         )
-    except asyncio.TimeoutError:
+    except TimeoutError:
         proc.kill()
         await proc.wait()
         return SandboxResult(exit_code=-1, stdout="", stderr="timed out", timed_out=True)
@@ -1029,7 +1029,7 @@ class SandboxSession:
         return self._config
 
     def adopt(
-        self, config: "SandboxConfig",
+        self, config: SandboxConfig,
         default_timeout: float | None = None,
     ) -> None:
         """Swap in a new config for the same shell: the next ``run`` builds
@@ -1175,7 +1175,7 @@ class SandboxSession:
                 # Stop the command too, not just stop waiting for it.
                 await self.close(force=True)
                 raise
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 # Keep what the command printed so far: for a hung test run
                 # that output is the most useful thing the caller can see.
                 partial = captured()
@@ -1194,7 +1194,7 @@ class SandboxSession:
             if self._proc.stdin:
                 self._proc.stdin.close()
             await asyncio.wait_for(self._proc.wait(), timeout=0 if force else 5)
-        except (asyncio.TimeoutError, ProcessLookupError):
+        except (TimeoutError, ProcessLookupError):
             try:
                 os.killpg(self._proc.pid, signal.SIGKILL)
             except ProcessLookupError:
@@ -1219,14 +1219,14 @@ class SandboxRuntime:
     config: SandboxConfig | None = None
     shell: SandboxSession | None = None
     name: str | None = None
-    settings: "SandboxSettings | None" = None
+    settings: SandboxSettings | None = None
 
     @classmethod
     def make(
-        cls, workspace: Path, settings: "SandboxSettings",
-        repo: "WorkspaceState | None", *, name: str | None = None,
-        extra_refs: "Iterable[str | RefSpec] | None" = None,
-    ) -> "SandboxRuntime":
+        cls, workspace: Path, settings: SandboxSettings,
+        repo: WorkspaceState | None, *, name: str | None = None,
+        extra_refs: Iterable[str | RefSpec] | None = None,
+    ) -> SandboxRuntime:
         config = SandboxConfig.from_settings(
             workspace, settings, repo, extra_refs=extra_refs,
         )

@@ -163,7 +163,7 @@ button { cursor: pointer; touch-action: manipulation; }
 .head-name { font-family: var(--font-mono); font-size: 13px; font-weight: 600; color: var(--highlight); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .head-sub { font-family: var(--font-mono); font-size: 10.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .foot-status { flex: 1 1 auto; display: flex; align-items: center; gap: 8px; min-width: 0; overflow: hidden; white-space: nowrap; font-family: var(--font-mono); font-size: 10.5px; color: var(--muted); }
-.foot-status .model, .foot-status .mode {
+.foot-status .model, .foot-status .effort, .foot-status .mode {
   min-width: 0;
   min-height: 0;
   padding: 2px 0;
@@ -178,6 +178,8 @@ button { cursor: pointer; touch-action: manipulation; }
   text-overflow: ellipsis;
 }
 .foot-status .model { flex: 0 1 auto; color: var(--text); font-weight: 500; }
+.foot-status .effort { flex: 0 0 auto; font-weight: 600; color: var(--muted); }
+.foot-status .effort:hover, .foot-status .effort:focus-visible { color: var(--highlight); outline: none; }
 .foot-status .mode { flex: 0 0 auto; font-weight: 600; letter-spacing: 0.02em; }
 .foot-status .mode[data-mode="write"] { color: var(--accent2); }
 .foot-status .mode[data-mode="plan"] { color: var(--status); }
@@ -864,7 +866,7 @@ pre.md-code { margin: 0.6em 0; padding: 0; overflow-x: auto; font-family: var(--
   .composer > .askbar, .composer > .steerbar { margin-inline: var(--gutter); }
   .foot-status { gap: 4px; font-size: 10px; }
   .foot-status .model { padding-inline: 3px; }
-  .foot-status .mode { padding-inline: 4px; }
+  .foot-status .effort, .foot-status .mode { padding-inline: 4px; }
   .diff-row { min-height: 44px; padding-block: 6px; }
   .diff-section { min-height: 40px; }
 }

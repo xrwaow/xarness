@@ -22,15 +22,40 @@ model:
 
 from __future__ import annotations
 
+import io
 import re
 import time
+import traceback
 from dataclasses import dataclass, field
 from enum import Enum
+from functools import singledispatch
+from pathlib import Path
+from typing import ClassVar
 
+from rich import box
+from rich.cells import cell_len
+from rich.console import Console
+from rich.markdown import (
+    Heading as RichHeading,
+    ListItem as RichListItem,
+    Markdown as RichMarkdown,
+    TableElement as RichTableElement,
+)
+from rich.padding import Padding
+from rich.segment import Segment
+from rich.style import Style
+from rich.table import Table
+from rich.text import Text
+from textual.strip import Strip
+from textual_flowview import Presentation
+
+from .. import images, theme
 from ..conversation import SUMMARY_PREFIX, TurnStats, Usage, is_summary
+from ..images import token_text
 from ..protocol import (
     ContentDelta,
     Level,
+    Message as ConversationMessage,
     MessageAdded,
     ProcessingStarted,
     ReasoningDelta,
@@ -45,37 +70,16 @@ from ..protocol import (
     TurnEnded,
     image_refs,
 )
-from ..protocol import (
-    Message as ConversationMessage,
-)
-from ..util import format_duration, format_elapsed, format_tokens, format_usage
-
-import io
-import traceback
-from functools import singledispatch
-from pathlib import Path
-from typing import ClassVar
-
-from rich import box
-from rich.cells import cell_len
-from rich.console import Console
-from rich.markdown import Heading as RichHeading
-from rich.markdown import Markdown as RichMarkdown
-from rich.markdown import TableElement as RichTableElement
-from rich.padding import Padding
-from rich.segment import Segment
-from rich.style import Style
-from rich.table import Table
-from rich.text import Text
-from textual.strip import Strip
-from textual_flowview import Presentation
-
-from .. import images, theme
-from ..images import token_text
 from ..theme import blend_hex as _lerp_hex
-from .tool_view import HEADER_MAX, ToolCallView, body_renderable, display_name
-from .tool_view import live_parts as _stream_parts
-from .tool_view import summary_text as _tool_summary_text
+from ..util import format_duration, format_elapsed, format_tokens, format_usage
+from .tool_view import (
+    HEADER_MAX,
+    ToolCallView,
+    body_renderable,
+    display_name,
+    live_parts as _stream_parts,
+    summary_text as _tool_summary_text,
+)
 from .widgets import highlight_code
 
 _FENCE_RE = re.compile(r"```.*?```", re.DOTALL)
@@ -117,7 +121,7 @@ class TranscriptItem:
     def streaming(self) -> bool:
         return False
 
-    def leading_blanks(self, prev: "TranscriptItem | None") -> int:
+    def leading_blanks(self, prev: TranscriptItem | None) -> int:
         return 0
 
     def handle_click(self, app, target: str | None = None) -> bool:
@@ -141,7 +145,7 @@ class UserItem(TranscriptItem):
     message_id: str | None = None
 
     @classmethod
-    def from_message(cls, message: ConversationMessage) -> "UserItem":
+    def from_message(cls, message: ConversationMessage) -> UserItem:
         return cls(
             text=message.content,
             images=image_refs(message),
@@ -283,13 +287,13 @@ class ToolItem(TranscriptItem):
     expanded: bool = False
     usage: Usage | None = None  # subagent spend (live, then final)
 
-    STATUS_COLOR_KEY = {
+    STATUS_COLOR_KEY: ClassVar = {
         ToolStatus.MAKING_CALL: "warning",
         ToolStatus.PARSING_ERROR: "error",
         ToolStatus.CALL_SUCCEEDED: "success",
         ToolStatus.CALL_FAILED: "error",
     }
-    STATUS_VERB = {
+    STATUS_VERB: ClassVar = {
         ToolStatus.MAKING_CALL: "Running",
         ToolStatus.PARSING_ERROR: "Failed",
         ToolStatus.CALL_SUCCEEDED: "",
@@ -820,6 +824,83 @@ def render_strips(renderable, width: int) -> list[Strip]:
     return [Strip(line, width) for line in lines]
 
 
+# A width no terminal reaches: a part rendered here is its logical text —
+# the same part at the real width can only soft-wrap those rows.
+_LOGICAL_WIDTH = 4096
+
+
+def _align_rows(visual: list[str], logical: list[str]) -> list[bool]:
+    """Map visual rows onto logical rows: ``True`` where a visual row starts
+    a new logical line, ``False`` where it is a soft-wrap continuation.
+
+    ``logical`` is the same content rendered once at :data:`_LOGICAL_WIDTH`,
+    where nothing wraps; greedy prefix matching decides each row, and blank
+    rows are structural (they never consume a logical row). Any mismatch — a
+    layout that genuinely differs between the two widths — falls back to
+    "every row its own line": the old copy behavior, always safe.
+    """
+    starts = [True] * len(visual)
+    logical = [row for row in logical if row]
+    j = 0
+    rem = ""  # unconsumed tail of the logical row the previous row opened
+    for i, row in enumerate(visual):
+        v = row.rstrip()
+        if not v:
+            continue
+        if not rem:  # this row opens the next logical row
+            if j >= len(logical) or not logical[j].startswith(v):
+                return [True] * len(visual)
+            rem, j = logical[j][len(v):].lstrip(), j + 1
+            continue
+        # Continuation: strip the block indent rich re-applies to wrapped
+        # rows (e.g. a list item's hanging indent).
+        piece = v.lstrip()
+        if not rem.startswith(piece):
+            return [True] * len(visual)
+        rem = rem[len(piece):].lstrip()
+        starts[i] = False
+    return starts
+
+
+def render_tagged(renderable, width: int) -> tuple[list[Strip], list[bool]]:
+    """``render_strips`` plus a per-row flag: ``True`` when the row starts a
+    new logical line, ``False`` when it is a soft-wrap continuation of the row
+    above (the copy path pastes such a line as one line, not two).
+
+    A ``Text`` is exact: rich wraps each ``\\n``-separated line independently,
+    so rendering the split pieces is identical to rendering the whole, and
+    ``Text.split`` keeps the styles. Markdown has no line boundaries to read
+    back, so its rows are tagged by :func:`_align_rows`; anything else
+    (tables, headings) copies per-row.
+    """
+    if isinstance(renderable, Text):
+        strips: list[Strip] = []
+        starts: list[bool] = []
+        for piece in renderable.split():
+            rows = render_strips(piece, width)
+            strips += rows
+            starts += [True] + [False] * (len(rows) - 1)
+        return strips, starts
+    strips = render_strips(renderable, width)
+    if isinstance(renderable, RichMarkdown):
+        logical = render_strips(renderable, _LOGICAL_WIDTH)
+        return strips, _align_rows(
+            [s.text.rstrip() for s in strips],
+            [s.text.rstrip() for s in logical],
+        )
+    return strips, [True] * len(strips)
+
+
+@dataclass(frozen=True)
+class TaggedPresentation(Presentation):
+    """A :class:`~textual_flowview.Presentation` that also carries, per strip
+    row, whether it starts a logical line. ``present`` tags rows as it renders
+    and the view's copy path reads the flags back off the cached presentation,
+    so they always belong to the strips on screen (whatever width/revision)."""
+
+    starts: tuple[bool, ...] = ()
+
+
 _RENDER_LOG = Path("~/.local/state/xarness/tui-render.log").expanduser()
 
 
@@ -834,7 +915,7 @@ def _log_render_traceback(item, exc: BaseException) -> None:
         with open(_RENDER_LOG, "a", encoding="utf-8") as f:
             f.write(f"--- render failed for {type(item).__name__} ---\n")
             f.write(traceback.format_exc(limit=50))
-    except BaseException:
+    except BaseException:  # noqa: S110,BLE001 - crash report must never raise
         pass
 
 
@@ -938,7 +1019,7 @@ class Presenter:
         # (visible as words losing their final letter).
         item_width = width if item.full_width else max(1, width - 1)
         try:
-            strips = render_item(item, self, entry, item_width)
+            strips, starts = render_item(item, self, entry, item_width)
         except Exception as exc:
             # FlowView only surfaces `{type}: {exc}` — without the traceback
             # a render bug is undebuggable. Log the full trace (re-raise so
@@ -966,6 +1047,7 @@ class Presenter:
             # inside the box, above and below the text).
             pad = Strip.blank(width, Style(bgcolor=theme.PALETTE["surface"]))
             strips = [pad, *strips, pad]
+            starts = [True, *starts, True]
         leading = item.leading_blanks(self._previous_item(entry))
         if leading:
             # Styled: unstyled filler cells make the selection highlighter
@@ -973,6 +1055,7 @@ class Presenter:
             strips = [
                 Strip.blank(width, base_style) for _ in range(leading)
             ] + strips
+            starts = [True] * leading + starts
         # Give every cell an explicit palette base (fg AND bg). Cell styles
         # win, so user pads, diff tints and syntax colors are kept. The
         # drag-selection highlight is unaffected: ChatFlowView.render_line
@@ -984,7 +1067,9 @@ class Presenter:
             # reacts on its own text. ``leading`` blanks sit between
             # messages, outside the box.
             self._hits[entry.id] = (leading, _undo_span(strips))
-        return Presentation(height=len(strips), strips=strips)
+        return TaggedPresentation(
+            height=len(strips), strips=strips, starts=tuple(starts),
+        )
 
     def _previous_item(self, entry) -> object | None:
         """The item immediately above ``entry`` (O(1) per entry via index cache)."""
@@ -1001,7 +1086,7 @@ class Presenter:
 
     # -- user ---------------------------------------------------------------
 
-    def _user(self, entry, width: int) -> list[Strip]:
+    def _user(self, entry, width: int) -> tuple[list[Strip], list[bool]]:
         item: UserItem = entry.item
         key = (self.epoch, width, item.text, item.undo_armed, len(item.images))
 
@@ -1023,15 +1108,17 @@ class Presenter:
             # CSS: `background: $c-surface`), padded to the full view width.
             bg = Style(bgcolor=p["surface"])
             strips: list[Strip] = []
+            starts: list[bool] = []
             for i, r in enumerate(rows):
-                block = _prefix_strips(render_strips(r, width - 2), width)
+                block, flags = _prefix_strips(*render_tagged(r, width - 2), width)
                 if i == 0:
                     block[0] = Strip.join([
                         Strip([_seg("› ", p["muted"])], 2),
                         block[0].crop(2, width),
                     ])
                 strips.extend(s.apply_style(bg) for s in block)
-            return strips
+                starts.extend(flags)
+            return strips, starts
 
         return _cached(self, entry, key, build)
 
@@ -1051,11 +1138,11 @@ class Presenter:
 
     # -- assistant ------------------------------------------------------------
 
-    def _assistant(self, entry, width: int) -> list[Strip]:
+    def _assistant(self, entry, width: int) -> tuple[list[Strip], list[bool]]:
         item: AssistantItem = entry.item
         p = theme.PALETTE
-        body_w = width - 2
         body: list[Strip] = []
+        starts: list[bool] = []
         chunks = self._chunks.setdefault(entry.id, {})
         if len(chunks) > 2_000:
             chunks.clear()
@@ -1066,26 +1153,24 @@ class Presenter:
             key = (i, self.epoch, width, pad_leading)
             cached = chunks.get(key)
             if cached is None:
-                cached = _settled_strips(chunk, body_w, pad_leading=pad_leading)
+                cached = _settled_tagged(chunk, width, pad_leading=pad_leading)
                 chunks[key] = cached
-            body.extend(cached)
+            body.extend(cached[0])
+            starts.extend(cached[1])
         tail = item.live.rstrip()
         if tail:
-            body.extend(render_strips(Text(tail, style=p["text"]), body_w))
-        if not body:
-            return []
-        # Marker sits on the first body line ('• text…'), wrapped lines
-        # hang-indent under it at column 2 — the old assistant-marker row.
-        body = _prefix_strips(body, width)
-        marker = Strip.join([
-            Strip([_seg("• ", p["muted"])], 2),
-            body[0].crop(2, width),
-        ])
-        return [marker, *body[1:]]
+            tail_strips, tail_starts = render_tagged(
+                Text(tail, style=p["text"]), width,
+            )
+            body.extend(tail_strips)
+            starts.extend(tail_starts)
+        # No marker, no indent: markdown and plan text start flush at the
+        # left edge (tool and CoT rows keep their dot).
+        return body, starts
 
     # -- thinking ---------------------------------------------------------
 
-    def _thinking(self, entry, width: int) -> list[Strip]:
+    def _thinking(self, entry, width: int) -> tuple[list[Strip], list[bool]]:
         item: ThinkingItem = entry.item
         p = theme.PALETTE
         now = time.monotonic()
@@ -1113,22 +1198,24 @@ class Presenter:
                 )
                 if elapsed:
                     pill.append(f" {elapsed}", style=p["muted"])
-            strips = render_strips(pill, width)
+            strips, starts = render_tagged(pill, width)
             if item.expanded:
-                strips.extend(_prefix_strips(
-                    render_strips(
+                body, body_starts = _prefix_strips(
+                    *render_tagged(
                         Text(item.reasoning, style=f"italic {p['reasoning']}"),
                         width - 2,
                     ),
                     width,
-                ))
-            return strips
+                )
+                strips.extend(body)
+                starts.extend(body_starts)
+            return strips, starts
 
         return _cached(self, entry, key, build)
 
     # -- tool call ----------------------------------------------------------
 
-    def _tool(self, entry, width: int) -> list[Strip]:
+    def _tool(self, entry, width: int) -> tuple[list[Strip], list[bool]]:
         item: ToolItem = entry.item
         p = theme.PALETTE
         label = item.name
@@ -1140,7 +1227,8 @@ class Presenter:
                len(item.output), phase,
                None if item.usage is None else (
                    item.usage.input_tokens, item.usage.output_tokens,
-                   item.usage.approximate,
+                   item.usage.approximate, item.usage.additions,
+                   item.usage.deletions,
                ))
         view = ToolCallView(
             name=item.name, args=item.args, output=item.output,
@@ -1172,20 +1260,22 @@ class Presenter:
             # The header never wraps: it is cropped to the same max size for
             # every tool (and to the available width on narrow terminals).
             head.truncate(max(0, min(width, HEADER_MAX) - 2), overflow="ellipsis")
-            dot_strips = render_strips(Text.assemble(dot, " ", head), width)
-            strips = list(dot_strips)
+            strips, starts = render_tagged(Text.assemble(dot, " ", head), width)
             if item.expanded:
-                strips.extend(_prefix_strips(
-                    render_strips(body_renderable(view), width - 2), width,
+                body, body_starts = _prefix_strips(
+                    *render_tagged(body_renderable(view), width - 2),
+                    width,
                     _seg("│ ", p["border"]),
-                ))
-            return strips
+                )
+                strips.extend(body)
+                starts.extend(body_starts)
+            return strips, starts
 
         return _cached(self, entry, key, build)
 
     # -- the pending strip ---------------------------------------------------
 
-    def _shimmering(self, item: PendingItem, width: int) -> list[Strip]:
+    def _shimmering(self, item: PendingItem, width: int) -> tuple[list[Strip], list[bool]]:
         p = theme.PALETTE
         # The running time is drawn dimmed, like a settled block's detail:
         # only the label sweeps.
@@ -1199,11 +1289,11 @@ class Presenter:
         )
         if item.hint:
             head.append(f"  ({item.hint})", style=p["muted"])
-        return render_strips(head, width)
+        return render_tagged(head, width)
 
     # -- one-liners -----------------------------------------------------------
 
-    def _line(self, item: LineItem, width: int) -> list[Strip]:
+    def _line(self, item: LineItem, width: int) -> tuple[list[Strip], list[bool]]:
         p = theme.PALETTE
         color_key = {
             "error": "error", "warn": "warning", "success": "success",
@@ -1211,9 +1301,9 @@ class Presenter:
         }.get(item.kind, "muted")
         glyph = _GLYPHS.get(item.kind, "")
         text = Text(f"{glyph}{item.text}", style=p[color_key])
-        return render_strips(text, width)
+        return render_tagged(text, width)
 
-    def _footer(self, item: TurnSummaryItem, width: int) -> list[Strip]:
+    def _footer(self, item: TurnSummaryItem, width: int) -> tuple[list[Strip], list[bool]]:
         """The per-turn footer: wall time and ``↑in ↓out`` token spend."""
         text = f"Worked for {format_duration(item.total)}"
         if item.busy is not None and item.idle is not None:
@@ -1221,7 +1311,7 @@ class Presenter:
                      f"{format_duration(item.idle)})")
         if item.usage is not None:
             text += f" · {format_usage(item.usage)}"
-        return render_strips(Text(text, style=theme.PALETTE["muted"]), width)
+        return render_tagged(Text(text, style=theme.PALETTE["muted"]), width)
 
 
 class _BorderedTableElement(RichTableElement):
@@ -1289,31 +1379,59 @@ class _Heading(RichHeading):
         yield text
 
 
+class _ListItem(RichListItem):
+    """rich's list item with markdown markers: ``"- "`` and ``"1. "``
+    instead of rich's ``" • "`` / ``" 1 "``. Wrapped lines hang under the
+    item text, not the marker."""
+
+    def _render(self, console, options, marker, style_name):
+        options = options.update(width=options.max_width - len(marker))
+        lines = console.render_lines(self.elements, options, style=self.style)
+        style = console.get_style(style_name, default="none")
+        padding = Segment(" " * len(marker), style)
+        for i, line in enumerate(lines):
+            yield Segment(marker, style) if i == 0 else padding
+            yield from line
+            yield Segment("\n")
+
+    def render_bullet(self, console, options):
+        yield from self._render(console, options, "- ", "markdown.item.bullet")
+
+    def render_number(self, console, options, number, last_number):
+        yield from self._render(
+            console, options, f"{number}. ", "markdown.item.number",
+        )
+
+
 class _Markdown(RichMarkdown):
-    """rich.markdown with boxed tables and left-aligned headings."""
+    """rich.markdown with boxed tables, left-aligned headings, and markdown
+    list markers."""
 
     elements: ClassVar[dict[str, type]] = dict(
         RichMarkdown.elements,
         heading_open=_Heading,
         table_open=_BorderedTableElement,
+        list_item_open=_ListItem,
     )
 
 
 _HEADING_LINE_RE = re.compile(r"(?m)^(?=#{1,6}[ \t])")
 
 
-def _settled_strips(
+def _settled_tagged(
     text: str, width: int, *, pad_leading: bool = False,
-) -> list[Strip]:
+) -> tuple[list[Strip], list[bool]]:
     """Render a settled assistant chunk: markdown prose plus code fences.
 
     rich.markdown's inter-block blank lines are dropped so prose stays
-    contiguous, except that headings get one blank line above and code
-    blocks one above and below. Headings are split into their own parts so
-    that blank can be inserted independently of rich's version-specific
-    heading layout. Bare fences stay uncolored. ``pad_leading`` controls
-    whether a block on the chunk's first line gets top padding (False for
-    the first line of an answer).
+    contiguous, except that headings get one blank line above and code blocks
+    one above and below. Headings are split into their own parts so that blank
+    can be inserted independently of rich's version-specific heading layout.
+    Bare fences stay uncolored. ``pad_leading`` controls whether a block on
+    the chunk's first line gets top padding (False for an answer's first
+    line). Returns the strips plus, per strip, whether it starts a logical
+    line (see :func:`render_tagged`), so a copy can undo the terminal's soft
+    wraps.
     """
     # (renderable, is_prose, blank_line_before); code blocks always get a
     # blank line after as well.
@@ -1342,32 +1460,33 @@ def _settled_strips(
         # Bare fences stay plain: pygments would guess a lexer and paint
         # prose-like blocks in arbitrary token colors.
         body = highlight_code(code, language=language) if language else Text(code)
-        # No blank above a block that opens the answer — the '• ' marker
-        # would sit alone on an empty row.
+        # No blank above a block that opens the answer.
         parts.append((body, False, pad_leading or bool(parts)))
         pos = match.end()
     add_prose(text[pos:])
 
     strips: list[Strip] = []
+    starts: list[bool] = []
     for part, is_prose, pad_top in parts:
-        rendered = render_strips(part, width)
+        rendered, flags = render_tagged(part, width)
         if is_prose:
             # rich.markdown emits a blank line between every block
             # (paragraphs, headings, lists...). Drop all blank strips so
             # prose renders contiguously.
-            rendered = [s for s in rendered if s.text.strip()]
-        else:
-            while rendered and not rendered[0].text.strip():
-                rendered = rendered[1:]
-            while rendered and not rendered[-1].text.strip():
-                rendered = rendered[:-1]
+            pairs = [(s, f) for s, f in zip(rendered, flags) if s.text.strip()]
+        else:  # code keeps its inner layout, minus the outer blank rows
+            keep = [i for i, s in enumerate(rendered) if s.text.strip()]
+            pairs = list(zip(rendered, flags))[keep[0]:keep[-1] + 1] if keep else []
         # Never stack two gap rows (e.g. code bottom padding + heading top).
-        if pad_top and rendered and (not strips or strips[-1].text.strip()):
+        if pad_top and pairs and (not strips or strips[-1].text.strip()):
             strips.append(Strip.blank(width))
-        strips.extend(rendered)
-        if not is_prose and rendered:
+            starts.append(True)
+        strips += [s for s, _ in pairs]
+        starts += [f for _, f in pairs]
+        if not is_prose and pairs:
             strips.append(Strip.blank(width))
-    return strips
+            starts.append(True)
+    return strips, starts
 
 
 def _tool_head(item: ToolItem, view: ToolCallView) -> Text:
@@ -1386,48 +1505,48 @@ def _tool_head(item: ToolItem, view: ToolCallView) -> Text:
 
 
 @singledispatch
-def render_item(item, presenter, entry, width: int) -> list[Strip]:
-    return render_strips(Text(repr(item)), width)
+def render_item(item, presenter, entry, width: int) -> tuple[list[Strip], list[bool]]:
+    return render_tagged(Text(repr(item)), width)
 
 
 @render_item.register
-def _(item: UserItem, presenter, entry, width: int) -> list[Strip]:
+def _(item: UserItem, presenter, entry, width: int) -> tuple[list[Strip], list[bool]]:
     return presenter._user(entry, width)
 
 
 @render_item.register
-def _(item: AssistantItem, presenter, entry, width: int) -> list[Strip]:
+def _(item: AssistantItem, presenter, entry, width: int) -> tuple[list[Strip], list[bool]]:
     return presenter._assistant(entry, width)
 
 
 @render_item.register
-def _(item: ThinkingItem, presenter, entry, width: int) -> list[Strip]:
+def _(item: ThinkingItem, presenter, entry, width: int) -> tuple[list[Strip], list[bool]]:
     return presenter._thinking(entry, width)
 
 
 @render_item.register
-def _(item: ToolItem, presenter, entry, width: int) -> list[Strip]:
+def _(item: ToolItem, presenter, entry, width: int) -> tuple[list[Strip], list[bool]]:
     return presenter._tool(entry, width)
 
 
 @render_item.register
-def _(item: PendingItem, presenter, entry, width: int) -> list[Strip]:
+def _(item: PendingItem, presenter, entry, width: int) -> tuple[list[Strip], list[bool]]:
     return presenter._shimmering(item, width)
 
 
 @render_item.register
-def _(item: LineItem, presenter, entry, width: int) -> list[Strip]:
+def _(item: LineItem, presenter, entry, width: int) -> tuple[list[Strip], list[bool]]:
     return presenter._line(item, width)
 
 
 @render_item.register
-def _(item: TurnSummaryItem, presenter, entry, width: int) -> list[Strip]:
+def _(item: TurnSummaryItem, presenter, entry, width: int) -> tuple[list[Strip], list[bool]]:
     return presenter._footer(item, width)
 
 
 @render_item.register
-def _(item: DividerItem, presenter, entry, width: int) -> list[Strip]:
-    return render_strips(Text(item.text, style=theme.PALETTE["accent"]), width)
+def _(item: DividerItem, presenter, entry, width: int) -> tuple[list[Strip], list[bool]]:
+    return render_tagged(Text(item.text, style=theme.PALETTE["accent"]), width)
 
 
 def _undo_span(strips: list[Strip]) -> tuple[int, int, int] | None:
@@ -1452,14 +1571,19 @@ def _cached(presenter, entry, key, build):
 
 
 def _prefix_strips(
-    strips: list[Strip], width: int, prefix_seg: Segment | None = None,
-) -> list[Strip]:
+    strips: list[Strip], starts: list[bool], width: int,
+    prefix_seg: Segment | None = None,
+) -> tuple[list[Strip], list[bool]]:
     """Prefix already-rendered body strips (rendered at ``width - 2``) with a
     two-cell column to ``width``: a blank indent when ``prefix_seg`` is None
     (the hanging indent under a marker row), otherwise the given two-cell
-    segment — e.g. the '│ ' expand bar of an expanded tool body."""
+    segment — e.g. the '│ ' expand bar of an expanded tool body. Row for
+    row, so the logical-line flags carry over unchanged."""
     prefix = Strip.blank(2) if prefix_seg is None else Strip([prefix_seg], 2)
-    return [Strip.join([prefix, s]).adjust_cell_length(width) for s in strips]
+    return (
+        [Strip.join([prefix, s]).adjust_cell_length(width) for s in strips],
+        starts,
+    )
 
 
 def _seg(text: str, style) -> Segment:

@@ -11,27 +11,29 @@ from typing import Any
 from xarness import session_store
 from xarness.config import CotStrength, ProviderProfile
 from xarness.conversation import (
-    AssistantMessage, ToolCall, Usage,
+    AssistantMessage,
+    ToolCall,
+    Usage,
     user_message,
 )
 from xarness.images import ImageAttachment, token_text
-from xarness.session import Session
-from xarness.session_store import SessionImageStore
 from xarness.protocol import (
     ContentDelta,
     PartialRound,
     ProcessingStarted,
     ReasoningDelta,
+    RoundComplete,
     StreamError,
     ToolCallArgumentsDelta,
     ToolCallArgumentsDone,
     ToolCallStarted,
-    RoundComplete,
 )
+from xarness.session import Session
+from xarness.session_store import SessionImageStore
 from xarness.tools import ToolRegistry, ToolResult, build_registry
 
 PROFILE = ProviderProfile(
-    base_url="https://api.example.test/v1",
+    base_url="https://api.example.test/v1", api_key_env=None,
     model_id="test-model",
     max_context=1000,
     cot_strength=CotStrength.MEDIUM,

@@ -41,8 +41,8 @@ from pydantic import BaseModel, ConfigDict, Field
 from .config import SandboxSettings
 from .conversation import MESSAGE_ADAPTER, Conversation, Message, Usage
 from .gitwork import TurnCheckpoint
-from .protocol.views import SessionSummary, ViewState
 from .images import ImageAttachment, ImageRef
+from .protocol.views import SessionSummary, ViewState
 from .util import utcnow_iso as _utcnow_iso
 
 SESSIONS_DIR = Path("~/.local/share/xarness/sessions").expanduser()
@@ -65,6 +65,19 @@ def _validate_session_name(name: str) -> str:
     if not isinstance(name, str) or not _SAFE_SESSION_NAME.match(name) or ".." in name:
         raise ValueError(f"invalid session name: {name!r}")
     return name
+
+
+TITLE_MAX_CHARS = 64
+
+
+def session_title(text: str, name: str) -> str:
+    """A display title from the session's first user input: the opening of
+    that message, whitespace-collapsed and cut at ``TITLE_MAX_CHARS`` (an
+    input with nothing to show falls back to the session id)."""
+    line = " ".join(text.split())
+    if len(line) <= TITLE_MAX_CHARS:
+        return line or name
+    return line[:TITLE_MAX_CHARS].rstrip() + "…"
 
 
 def display_name(name: str) -> str:
@@ -105,7 +118,7 @@ class SessionImageStore:
         self.name = name
         self.persist = persist
         self._memory: dict[str, bytes] = {}
-        self._url_cache: "OrderedDict[str, str]" = OrderedDict()
+        self._url_cache: OrderedDict[str, str] = OrderedDict()
 
     def save(self, attachment: ImageAttachment) -> ImageRef:
         """Store one attachment's bytes; returns its content-addressed
@@ -205,6 +218,9 @@ class StoredSession(BaseModel):
     # never dumped whole (that would serialize the history on every write):
     # ``_state_block`` and ``serialize_state`` read the parts they need.
     conversation: Conversation = Field(default_factory=Conversation)
+    # Generated once, from the first user input (see session_title); None
+    # on a session saved by an older build — display falls back to the id.
+    title: str | None = None
     profile: str | None = None
     workspace: str | None = None
     # Set only for a subagent's session: the session that spawned it.
@@ -230,6 +246,7 @@ def _meta_block(stored: StoredSession) -> dict[str, Any]:
     read path. ``name``/``updated_at`` live in their own columns."""
     conversation = stored.conversation
     return {
+        "title": stored.title,
         "workspace": stored.workspace,
         "model": stored.profile,
         "sandbox": stored.sandbox_name,
@@ -289,7 +306,7 @@ def _connect(*, readonly: bool = False) -> sqlite3.Connection | None:
 
 
 @contextlib.contextmanager
-def connection() -> "sqlite3.Connection":
+def connection() -> sqlite3.Connection:
     """The thread's cached writer connection. An open transaction is
     committed on a clean exit (writers that do not manage their own ``with
     db`` block) and rolled back on error, so the next use starts clean."""
@@ -307,7 +324,7 @@ def connection() -> "sqlite3.Connection":
 
 
 @contextlib.contextmanager
-def read_connection() -> Iterator["sqlite3.Connection | None"]:
+def read_connection() -> Iterator[sqlite3.Connection | None]:
     """The thread's cached read-only connection, or None when there is no
     database yet. Reading must never create (or migrate) the file."""
     yield _connect(readonly=True)
@@ -677,7 +694,7 @@ def load_metas() -> dict[str, SessionSummary]:
 
 
 def _meta_row(
-    name: str, row: "tuple[str, str] | None",
+    name: str, row: tuple[str, str] | None,
 ) -> SessionSummary | None:
     """Decode one (meta JSON, updated_at column) row, injecting the name
     and the column value the meta block deliberately does not duplicate."""

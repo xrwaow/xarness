@@ -9,7 +9,7 @@ frame type a client's ``/events`` stream carries after the snapshot.
 from __future__ import annotations
 
 import time
-from typing import Annotated, Literal, Union
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
@@ -263,7 +263,7 @@ HostEvent = (
 )
 
 Event = Annotated[
-    Union[StreamEvent, HostEvent],  # type: ignore[misc]
+    StreamEvent | HostEvent,  # type: ignore[misc]
     Field(discriminator="type"),
 ]
 
@@ -310,7 +310,7 @@ class SessionsRemoved(EventBase):
 
 
 SessionsEvent = Annotated[
-    Union[SessionSummaryChanged, SessionsRemoved],
+    SessionSummaryChanged | SessionsRemoved,
     Field(discriminator="type"),
 ]
 SESSIONS_EVENT_ADAPTER = TypeAdapter(SessionsEvent)

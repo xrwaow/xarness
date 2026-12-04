@@ -22,10 +22,17 @@ from __future__ import annotations
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Annotated, Any, Literal, NamedTuple, Union
+from typing import Annotated, Any, Literal, NamedTuple
 
-from pydantic import BaseModel, Field, PrivateAttr, TypeAdapter, computed_field
-from pydantic import field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    Field,
+    PrivateAttr,
+    TypeAdapter,
+    computed_field,
+    field_validator,
+    model_validator,
+)
 
 from . import tool_text
 from .gitwork import TurnCheckpoint
@@ -101,7 +108,7 @@ MessagePart = TextPart | ImagePart
 
 
 def build_parts(
-    text: str, images: list["ImageRef"] | None, store: Any,
+    text: str, images: list[ImageRef] | None, store: Any,
 ) -> list[MessagePart]:
     """Build ordered text/image parts from a user message.
 
@@ -143,7 +150,7 @@ def build_parts(
     return parts
 
 
-def image_refs(message: "Message") -> list[ImageRef]:
+def image_refs(message: Message) -> list[ImageRef]:
     """The image references carried by a message, in text order."""
     return [
         part.ref for part in getattr(message, "parts", None) or ()
@@ -220,8 +227,13 @@ class Usage(BaseModel):
     cached_tokens: int = 0
     reasoning_tokens: int = 0
     approximate: bool = False
+    # Pending diff of the session reporting this usage (a subagent's own
+    # +line/-line totals). Zero for plain token usage, and never folded: a
+    # total's tokens are summed, its diff is whatever the reporter measured.
+    additions: int = 0
+    deletions: int = 0
 
-    def __add__(self, other: "Usage") -> "Usage":
+    def __add__(self, other: Usage) -> Usage:
         """Fold two rounds' usage into one total (never mutating either)."""
         return Usage(
             input_tokens=self.input_tokens + other.input_tokens,
@@ -312,7 +324,7 @@ class UserMessage(BaseMessage):
 
     def to_wire(
         self, include_reasoning: bool = False,
-        image_loader: "Callable[[ImageRef], str | None] | None" = None,
+        image_loader: Callable[[ImageRef], str | None] | None = None,
     ) -> dict[str, Any]:
         image_parts = [p for p in self.parts if isinstance(p, ImagePart)]
         if not image_parts:
@@ -353,7 +365,7 @@ class AssistantMessage(BaseMessage):
 
     def to_wire(
         self, include_reasoning: bool = False,
-        image_loader: "Callable[[ImageRef], str | None] | None" = None,
+        image_loader: Callable[[ImageRef], str | None] | None = None,
     ) -> dict[str, Any]:
         message: dict[str, Any] = {"role": "assistant"}
         # Per spec, an assistant message that only calls tools should omit
@@ -383,14 +395,14 @@ class ToolMessage(BaseMessage):
 
     def to_wire(
         self, include_reasoning: bool = False,
-        image_loader: "Callable[[ImageRef], str | None] | None" = None,
+        image_loader: Callable[[ImageRef], str | None] | None = None,
     ) -> dict[str, Any]:
         return {"role": "tool", "tool_call_id": self.tool_call_id,
                 "content": self.content}
 
 
 Message = Annotated[
-    Union[UserMessage, AssistantMessage, ToolMessage],
+    UserMessage | AssistantMessage | ToolMessage,
     Field(discriminator="role"),
 ]
 
