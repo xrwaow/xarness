@@ -128,13 +128,19 @@ def bind_ref(
 _CACHE_SUBDIRS = ("pip", "cargo", "npm", "venvs")
 
 # Container path of the external-references area (REFS_ANCHOR, imported from
-# config). It is a tmpfs nested under the container-only /tmp tmpfs (mounted
-# at the top of build_argv, before the workspace bind), so bwrap creates its
-# mountpoint — and every per-alias mountpoint below it — inside that tmpfs.
+# config). It is a tmpfs nested under the container's /tmp scratch bind
+# (mounted at the top of build_argv, before the workspace bind), so bwrap
+# creates its mountpoint — and every per-alias mountpoint below it — inside
+# that mount.
 # Nothing, not even an empty anchor directory, ever appears in the host
 # worktree. (An earlier design mounted the anchor at <workspace>/.refs, which
 # forced a transient .refs directory into the real worktree on every run and
 # failed outright in plan mode, where the workspace bind is read-only.)
+
+# Container path of the sandbox's scratch space: a bind of a per-workspace
+# host directory (not a tmpfs, which each bwrap invocation would get its own
+# copy of), so write_file and run_bash share it (see sandbox_scratch).
+SCRATCH_ANCHOR = "/tmp"
 
 # Container path the agent's workspace is mounted at (the only one tools and
 # argv building ever name).
@@ -191,8 +197,8 @@ SANDBOX_CARGO_TARGET_DIR = f"{_WORKSPACE}/target-sandbox"
 # host creates the directory up front. Directories the sandbox created are
 # empty and removed at exit, so the worktree looks untouched (git ignores
 # empty dirs anyway, but ls doesn't). The refs tmpfs anchor is not here: it
-# lives under the container-only /tmp tmpfs and never touches the host at
-# all.
+# lives under the container's own /tmp (a scratch directory, never the
+# host's) and never touches the host at all.
 _MOUNT_DIRS: set[Path] = set()
 _CLEANUP_REGISTERED = False
 
@@ -520,13 +526,18 @@ class SandboxConfig:
         return sandbox_cache_root() / "venvs" / hashlib.sha1(
             str(self.workspace).encode()).hexdigest()[:12]
 
+    def sandbox_scratch(self) -> Path:
+        """Host dir bound at ``/tmp``, keyed by workspace like sandbox_venv."""
+        return sandbox_cache_root() / "tmp" / hashlib.sha1(
+            str(self.workspace).encode()).hexdigest()[:12]
+
     def host_path(self, path: str) -> Path | None:
         """Host path for a path the tools run against, or None when this
         process cannot see the file — the host-side view a content probe
         needs. Relative paths resolve against the workspace; absolute ones
-        are mapped back through the mounts build_argv sets up. ``/usr``,
-        ``/etc`` and the container's ``/tmp`` have no counterpart and return
-        None, so the caller probes nothing."""
+        are mapped back through the mounts build_argv sets up. ``/usr`` and
+        ``/etc`` have no counterpart and return None, so the caller probes
+        nothing."""
         norm = posixpath.normpath(path) if path else "."
         if not posixpath.isabs(norm):
             if not self.use_sandbox:
@@ -536,6 +547,8 @@ class SandboxConfig:
             return Path(norm)
         mounts = [(ref.mount, ref.host) for ref in self.external_refs.values()]
         mounts.append((_WORKSPACE, self.workspace))
+        # /tmp is the scratch bind; refs mounted under it sort more specific.
+        mounts.append((SCRATCH_ANCHOR, self.sandbox_scratch()))
         if self.uses_project_venv():
             # .venv is bound over by the sandbox's own project env, so the
             # host file at that path is not the one the tools see.
@@ -568,14 +581,17 @@ class SandboxConfig:
         of where it starts. An absolute path is taken as given for a read:
         the mounts bound what it can name. A write has no such bound, so it
         must name something inside the workspace — converted here to its
-        relative form, so one file has one name — or be refused, as is the
-        read-only refs area.
+        relative form, so one file has one name — or the container's own
+        scratch area, taken as given; the read-only refs area is refused in
+        both modes.
 
         Lexical comparison first, then resolved, so a path given through a
         symlinked parent (``/tmp/p/x`` for a workspace at ``/private/tmp/p``)
-        is recognized. This is a guard against mistakes, not a jail: bwrap's
-        mount namespace is the real enforcement, and unsandboxed mode has
-        none (run_bash writes anywhere)."""
+        is recognized. The scratch check stays lexical: the container's
+        ``/tmp`` is not the host's, so resolving it would name a path the
+        container does not have. This is a guard against mistakes, not a
+        jail: bwrap's mount namespace is the real enforcement, and
+        unsandboxed mode has none (run_bash writes anywhere)."""
         if ".." in Path(path).parts:
             return None, f"path must not contain '..', got '{path}'"
         if not Path(path).is_absolute():
@@ -591,11 +607,17 @@ class SandboxConfig:
                 return candidate.relative_to(base).as_posix() or ".", None
             except ValueError:
                 continue
+        scratch = str(lexical)
+        if self.use_sandbox and (
+            scratch == SCRATCH_ANCHOR or scratch.startswith(SCRATCH_ANCHOR + "/")
+        ):
+            return scratch, None
+        scope = f"{root} or {SCRATCH_ANCHOR}" if self.use_sandbox else root
+        tail = (f"for other paths (e.g. {CACHE_ANCHOR})" if self.use_sandbox
+                else "to create or edit files elsewhere")
         return None, (
             f"absolute path '{path}' is outside the workspace "
-            f"(writes stay inside {root}); use run_bash for other paths "
-            f"(e.g. /cache, /tmp)"
-        )
+            f"(writes stay inside {scope}); use run_bash {tail}")
 
     def _system_ro_binds(self) -> list[str]:
         args: list[str] = []
@@ -681,7 +703,7 @@ class SandboxConfig:
         argv += ["--setenv", "CARGO_TARGET_DIR", SANDBOX_CARGO_TARGET_DIR]
         argv += ["--setenv", "UV_LINK_MODE", "copy"]
         # The shell must not inherit a HOME that names a host path (see
-        # CACHE_ANCHOR); /tmp is the container's own writable tmpfs.
+        # CACHE_ANCHOR); /tmp is the workspace's own scratch bind.
         argv += ["--setenv", "HOME", "/tmp"]
         # uv's cache is the host's own (~/.cache/uv), bound read-write.
         argv += ["--setenv", "UV_CACHE_DIR", f"{anchor}/uv"]
@@ -847,10 +869,10 @@ class SandboxConfig:
         refs_anchor = False
         for ref in self.external_refs.values():
             if ref.mount.startswith("/"):
-                # Canonical refs area, a tmpfs nested under the container-only
-                # /tmp tmpfs (mounted at the top of build_argv — that ordering
-                # is what makes the anchor virtual: bwrap creates the
-                # mountpoint inside the tmpfs, so the host worktree is never
+                # Canonical refs area, a tmpfs nested under the container's
+                # /tmp scratch bind (mounted at the top of build_argv — that
+                # ordering is what makes the anchor virtual: bwrap creates the
+                # mountpoint inside that bind, so the host worktree is never
                 # touched, even transiently).
                 if not refs_anchor:
                     argv += ["--tmpfs", REFS_ANCHOR]
@@ -882,7 +904,11 @@ class SandboxConfig:
         # options in order).
         argv += ["--clearenv"]
         argv += self._system_ro_binds()
-        argv += ["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"]
+        argv += ["--proc", "/proc", "--dev", "/dev"]
+        # /tmp is a bind (not a tmpfs), so write_file and run_bash share it.
+        scratch = self.sandbox_scratch()
+        scratch.mkdir(parents=True, exist_ok=True, mode=0o700)
+        argv += ["--bind", str(scratch), SCRATCH_ANCHOR]
         if self.gpu_access:
             # GPU compute: --dev above created an empty /dev, so bind the
             # host's render/compute nodes back in (dev-bind: devices need

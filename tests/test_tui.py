@@ -2191,6 +2191,160 @@ class DiffClickMinimizeTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(summary.query(".diff-file-row")), 1)
 
 
+class DiffPanelOverlayTest(unittest.IsolatedAsyncioTestCase):
+    """Expanding the pending-changes panel covers the transcript instead of
+    shrinking it, with the summary line as the panel's header."""
+
+    async def test_expanding_covers_the_chat_with_the_summary_on_top(self) -> None:
+        from xarness.tui.widgets import DiffSummary
+
+        app = make_app()
+        async with run_app(app, size=(100, 24)) as pilot:
+            summary = app.query_one("#diff-summary", DiffSummary)
+            chat = app.query_one("#chat-log")
+            await summary.set_summary(make_diff_stat())
+            await pilot.pause()
+            panel = summary.query_one("#diff-panel")
+            chat_height = chat.region.height
+            summary.add_class("expanded")
+            await pilot.pause()
+            # Over the chat, bottom on the one flow line, summary then list.
+            self.assertEqual(chat.region.height, chat_height)
+            self.assertEqual(panel.region.bottom, summary.region.bottom)
+            row = summary.query_one("#diff-summary-row")
+            self.assertEqual(row.region.y, panel.region.y)
+            self.assertEqual(summary.query_one("#diff-body").region.y,
+                             row.region.y + 1)
+            summary.remove_class("expanded")
+            await pilot.pause()
+            self.assertEqual(panel.region, summary.region)  # just the bar
+            self.assertEqual(chat.region.height, chat_height)
+
+
+class SuggestionPopupOverlayTest(unittest.IsolatedAsyncioTestCase):
+    """The slash/@ list overlays the transcript instead of pushing it up, with
+    the summary bar above it and the input below."""
+
+    async def test_popup_covers_the_chat_between_summary_and_input(self) -> None:
+        from xarness.tui.widgets import DiffSummary, SuggestionPopup
+
+        app = make_app()
+        async with run_app(app, size=(100, 24)) as pilot:
+            summary = app.query_one("#diff-summary", DiffSummary)
+            popup = app.query_one("#suggestion-popup", SuggestionPopup)
+            chat, input_row = app.query_one("#chat-log"), app.query_one("#input-row")
+            await summary.set_summary(make_diff_stat())
+            await pilot.pause()
+            panel = summary.query_one("#diff-panel")
+            chat_height = chat.region.height
+            await pilot.press("/")
+            await pilot.pause()
+            self.assertTrue(popup.display)
+            # The chat kept its size: summary, list, then the input.
+            self.assertEqual(chat.region.height, chat_height)
+            self.assertEqual(panel.region.bottom, popup.region.y)
+            self.assertEqual(popup.region.bottom, input_row.region.y)
+            await pilot.press("escape")
+            await pilot.pause()
+            self.assertFalse(popup.display)
+            self.assertEqual(chat.region.height, chat_height)
+            self.assertEqual(panel.region.bottom, input_row.region.y)
+
+
+class SummaryHoverTest(unittest.IsolatedAsyncioTestCase):
+    """Hovering anywhere on the summary line underlines all of it — label,
+    scope chip and +A/-D totals — not just the cell under the pointer."""
+
+    async def test_hovering_the_line_underlines_all_of_it(self) -> None:
+        from xarness.tui.widgets import DiffSummary
+
+        app = make_app()
+        async with run_app(app, size=(80, 20)) as pilot:
+            summary = app.query_one("#diff-summary", DiffSummary)
+            await summary.set_summary(make_diff_stat())
+            await pilot.pause()
+            row = summary.query_one("#diff-summary-row")
+            label = summary.query_one("#diff-summary-text")
+            add = summary.query_one("#diff-summary-add")
+            delete = summary.query_one("#diff-summary-del")
+            chip = summary.query_one("#diff-filter")
+
+            self.assertTrue(await pilot.hover(label))
+            self.assertTrue(row.has_class("hovered"))
+            for widget in (label, add, delete, chip):
+                self.assertTrue(widget.styles.text_style.underline, widget.id)
+            # The chip and the label keep their own face while they underline.
+            self.assertTrue(chip.styles.text_style.italic)
+            self.assertTrue(chip.styles.text_style.bold)
+            self.assertTrue(label.styles.text_style.bold)
+
+            await pilot.hover(app.query_one("#chat-log"))
+            self.assertFalse(row.has_class("hovered"))
+
+
+class GeneratingSpinnerTest(unittest.IsolatedAsyncioTestCase):
+    """The streaming indicator is a braille spinner at the bottom right of
+    the input row, on the input's own background: it turns while the agent
+    runs and is surface-colored (invisible) once the turn is over, so
+    starting or finishing a turn moves nothing."""
+
+    async def test_spinner_turns_right_of_the_input(self) -> None:
+        from xarness import theme
+        from xarness.tui.widgets import DiffSummary, GeneratingSpinner
+
+        client = FakeClient(make_snapshot())
+        app = make_app(client)
+        async with run_app(app, size=(60, 16)) as pilot:
+            summary = app.query_one("#diff-summary", DiffSummary)
+            await summary.set_summary(make_diff_stat())
+            await pilot.pause()
+            spinner = app.query_one("#generating-spinner", GeneratingSpinner)
+            row = summary.query_one("#diff-summary-row")
+            text = summary.query_one("#diff-summary-text")
+            input_row = app.query_one("#input-row")
+            chat_input = app.query_one("#chat-input")
+            chat = app.query_one("#chat-log")
+
+            def geometry():
+                return (spinner.region, text.region, input_row.region,
+                        chat.region.height)
+
+            # Idle: a full-height cell at the right of the input row, on the
+            # input's surface, with the glyph centered on its text line.
+            self.assertEqual(spinner.color(), theme.PALETTE["surface"])
+            self.assertEqual(spinner.styles.background.hex.lower(),
+                             theme.PALETTE["surface"])
+            self.assertEqual(spinner.region.size, (1, input_row.region.height))
+            self.assertEqual(spinner.region.right, input_row.region.right)
+            self.assertEqual(spinner.region.x, chat_input.region.right)
+            self.assertEqual(spinner.region.y, chat_input.region.y)
+            self.assertEqual(spinner.styles.padding.top, 1)
+            # The spinner's column pads the text: one char more than a right
+            # padding would leave.
+            self.assertEqual(chat_input.styles.padding.right, 0)
+            self.assertEqual(chat_input.content_size.width,
+                             chat_input.region.width - 1)
+            # The summary text starts the row: the spinner left it one cell.
+            self.assertEqual(text.region.x, row.region.x)
+            idle = geometry()
+            client.queue.put_nowait(running_status_event())
+            await pilot.pause(); await pilot.pause()
+            # Generating: the frames cycle one per tick, in the text color.
+            frames = GeneratingSpinner.FRAMES
+            spinner._frame = 0
+            seen = []
+            for _ in range(len(frames)):
+                spinner._tick()
+                seen.append(spinner.render().plain)
+            self.assertEqual(seen, [*frames[1:], frames[0]])
+            self.assertEqual(spinner.color(), theme.PALETTE["text"])
+            self.assertEqual(geometry(), idle)  # nothing moved
+            client.queue.put_nowait(protocol.StatusChanged(status=Status(state="idle")))
+            await pilot.pause(); await pilot.pause()
+            self.assertEqual(spinner.color(), theme.PALETTE["surface"])
+            self.assertEqual(geometry(), idle)
+
+
 def make_diff_stat():
     from xarness.protocol import DiffFileInfo, DiffInfo
 
@@ -4009,8 +4163,72 @@ class SettingsIdleOnlyTest(unittest.IsolatedAsyncioTestCase):
             await pilot.pause()
             self.assertEqual(client.commands, [])
             self.assertEqual(app.view_status.mode, "write")
-            lines = [e.item.text for e in app._flow_model.entries
-                     if isinstance(e.item, tflow.LineItem)]
-            self.assertEqual(lines, [
-                "wait for the current turn or compaction to finish first",
-            ] * 3)
+            # The refusal is a transient notification above the input, not a
+            # transcript line; the last of the three is what stays visible.
+            from xarness.tui.widgets import NotificationBar
+
+            bar = app.query_one(NotificationBar)
+            self.assertTrue(bar.has_class("visible"))
+            self.assertEqual(
+                bar.content,
+                "! wait for the current turn or compaction to finish first",
+            )
+            self.assertEqual(
+                [e for e in app._flow_model.entries
+                 if isinstance(e.item, tflow.LineItem)],
+                [],
+            )
+
+
+class NotificationBarTest(unittest.IsolatedAsyncioTestCase):
+    """Notices are transient and live above the input, not in scrollback."""
+
+    async def test_notice_sits_above_the_input_and_expires(self) -> None:
+        from unittest.mock import patch
+
+        from xarness.tui.widgets import NotificationBar
+
+        app = make_app(FakeClient(make_snapshot()))
+        with patch("xarness.tui.widgets.NOTIFICATION_SECONDS", 0.05):
+            async with run_app(app) as pilot:
+                app._notice("wait for the current turn to finish")
+                await pilot.pause()
+                bar = app.query_one(NotificationBar)
+                self.assertTrue(bar.has_class("visible"))
+                self.assertEqual(
+                    bar.content, "wait for the current turn to finish",
+                )
+                # Above the whole input stack (diff header + input row).
+                self.assertLess(
+                    bar.region.y,
+                    app.query_one("#input-wrap").region.y,
+                )
+                await pilot.pause(0.1)
+                self.assertFalse(bar.has_class("visible"))
+                self.assertEqual(bar.content, "")
+
+    async def test_newer_notice_replaces_and_keeps_severity_colors(self) -> None:
+        from textual.color import Color
+
+        from xarness import theme
+        from xarness.tui.widgets import NotificationBar
+
+        app = make_app(FakeClient(make_snapshot()))
+        async with run_app(app) as pilot:
+            bar = app.query_one(NotificationBar)
+            app._notice("first")
+            app._notify("second", kind="warn")
+            await pilot.pause()
+            self.assertEqual(bar.content, "! second")
+            for kind, palette_key in (
+                ("info", "muted"),
+                ("warn", "warning"),
+                ("error", "error"),
+                ("success", "success"),
+            ):
+                app._notify("x", kind=kind)
+                await pilot.pause()
+                self.assertEqual(
+                    bar.styles.color, Color.parse(theme.PALETTE[palette_key]),
+                    kind,
+                )

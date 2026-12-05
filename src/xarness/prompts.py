@@ -64,9 +64,10 @@ def system_prompt(
     ]
     if container:
         lines.append(
-            "- /tmp is a tmpfs wiped when the shell restarts; the host home "
-            "and the rest of the host filesystem are not mounted. /cache is "
-            "the exception: shared, writable toolchain state (uv, pip, cargo, "
+            "- /tmp is the workspace's scratch space on the host (shared with "
+            "the shell, never the host's own /tmp); the host home and the "
+            "rest of the host filesystem are not mounted. /cache is the "
+            "exception: shared, writable toolchain state (uv, pip, cargo, "
             "npm caches) that persists across sessions."
         )
     else:
@@ -75,6 +76,16 @@ def system_prompt(
         "- Tool paths are relative to the workspace root; an absolute path "
         "inside it is accepted too."
     )
+    if mode != "plan":
+        # The write tools' one rule, in this environment's own terms (the
+        # descriptions repeat it; a model planning a write needs it here).
+        scope = ("inside the workspace or /tmp" if container
+                 else "only inside the workspace")
+        elsewhere = "anywhere else" if container else "outside it"
+        lines.append(
+            f"- write_file and edit_file write {scope}; use run_bash to "
+            f"create or edit files {elsewhere}."
+        )
     lines.append(
         "- The file tools are text-only: a binary, UTF-16 or non-UTF-8 file "
         "is refused." + (" Use run_bash (xxd, base64, printf) for those."
@@ -132,9 +143,9 @@ def system_prompt(
     # guarantees no longer hold — say nothing rather than over-promise.
     if tracked and not git_write and mode != "plan":
         lines.append(
-            "- Changes are snapshotted so the user can review and undo them, "
-            "except gitignored files, binaries and media, files over 1 MB, "
-            "and Cargo build trees."
+            "- Changes inside the workspace are snapshotted so the user can "
+            "review and undo them, except gitignored files, binaries and "
+            "media, files over 1 MB, and Cargo build trees."
         )
     if has_ref_mounts(sandbox):
         lines.append(

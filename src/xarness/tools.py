@@ -665,14 +665,23 @@ def _preview(contents: str) -> str:
 # write_file
 
 
+def _write_paths(sandbox: SandboxConfig) -> str:
+    """Where a write may land, in this environment's own terms."""
+    if sandbox.use_sandbox:
+        return ("Paths are relative to the workspace root (/workspace); an "
+                "absolute path inside it or under /tmp is accepted too. Use "
+                "run_bash for files anywhere else.")
+    return ("Paths are relative to the workspace root, which is your project "
+            "directory; use run_bash to create or edit files outside it.")
+
+
 def _make_write_tool(sandbox: SandboxConfig, default_timeout: float) -> Tool:
     @tool(
         "write_file",
         "Create a new file or overwrite an existing one with completely new "
         "contents (parent directories are created as needed). Prefer "
-        "edit_file for changing part of an existing file. Paths are relative "
-        "to the workspace root; an absolute path inside the workspace is "
-        "accepted too.",
+        "edit_file for changing part of an existing file. "
+        + _write_paths(sandbox),
         WriteFileArgs,
     )
     async def write_file(args: WriteFileArgs) -> ToolResult:
@@ -789,9 +798,8 @@ def _make_edit_tool(sandbox: SandboxConfig, default_timeout: float) -> Tool:
         "and the error identifies the offending edit (e.g. `edit 2: old_string "
         "not found in file`). The result includes a diff of what "
         "changed. Use write_file to create a file or replace its whole "
-        "contents; use run_bash on non-UTF-8 files. Paths are relative to "
-        "the workspace root; an absolute path inside the workspace is "
-        "accepted too.",
+        "contents; use run_bash on non-UTF-8 files. "
+        + _write_paths(sandbox),
         EditFileArgs,
     )
     async def edit_file(args: EditFileArgs) -> ToolResult:

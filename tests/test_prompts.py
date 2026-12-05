@@ -87,10 +87,28 @@ def test_unsandboxed_prompt_has_no_container_claims(sandbox):
     assert str(sandbox.workspace) in prompt
 
 
-def test_container_prompt_names_workspace_and_ephemeral_tmp(sandbox):
+def test_container_prompt_names_workspace_and_scratch_tmp(sandbox):
     prompt = system_prompt(sandbox, "write")
     assert "/workspace" in prompt
-    assert "tmpfs" in prompt
+    assert "/tmp is the workspace's scratch space" in prompt
+
+
+def test_write_rule_names_where_the_file_tools_may_write(sandbox):
+    """One rule, in the terms of the environment: the file tools write the
+    workspace (plus the container's /tmp); run_bash is the way out."""
+    in_container = system_prompt(sandbox, "write")
+    assert "write inside the workspace or /tmp" in in_container
+    assert "use run_bash to create or edit files anywhere else" in in_container
+
+    host = SandboxConfig(workspace=sandbox.workspace, use_sandbox=False)
+    on_host = system_prompt(host, "write")
+    assert "write only inside the workspace" in on_host
+    assert "use run_bash to create or edit files outside it" in on_host
+    assert "scratch" not in on_host
+
+    # No write tools in plan mode, so no write rule either.
+    assert "write only inside the workspace" not in system_prompt(host, "plan")
+    assert "write inside the workspace" not in system_prompt(sandbox, "plan")
 
 
 def test_refs_mentioned_only_when_mounted(sandbox, tmp_path):

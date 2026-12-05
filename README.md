@@ -26,6 +26,10 @@ container for a sandboxed session, your machine for `--sandbox false` — and
 is fixed when the session's tool set is built, so the schema stays stable
 for the provider's prompt cache.
 
+The file tools write inside the workspace, plus the container's own `/tmp`
+(scratch, not the host's); `run_bash` is the only way to create or edit
+anything else — and unsandboxed, the only way outside the workspace.
+
 `subagent` starts a child session with no memory of the current
 conversation, no `ask_user` and no `subagent` tool of its own, and returns
 the child's last non-empty assistant message. It shares the workspace and
@@ -154,14 +158,15 @@ Everything the model can reach:
 | --- | --- | --- |
 | `/usr` (+ `/bin`, `/lib`, … symlinks) | read-only | toolchain binaries and libraries |
 | `/etc/resolv.conf`, `/etc/ssl` | read-only | DNS/TLS when network access is on |
-| `/proc`, `/dev`, `/tmp` | fresh/empty | isolated procfs, empty devtmpfs, tmpfs |
+| `/proc`, `/dev` | fresh/empty | isolated procfs, empty devtmpfs |
+| `/tmp` → workspace scratch dir | read-write | a directory under the cache root, keyed by the workspace; the shell and the one-shot file tools share it, so `write_file` there is the file `run_bash` reads |
 | workspace → `/workspace` | read-write, or read-only in plan mode | your real directory, edited in place |
 | `.git` directory of your repo (or, without one, the private snapshot store at `/.xarness-snapshot-store`) | read-only | `git status`/`diff`/`log` work in the container; the harness does all git writes on the host |
 | `uv.lock` | read-only | `uv` may read it to build the project env, never rewrite it |
 | `.venv` | read-write | the project env the agent should use (see below) — your worktree's `.venv` is shadowed by it |
 | shared caches (`uv`, `pip`, `cargo`, `npm`) | read-write | offline installs from warm host caches; `~/.cargo`, `~/.rustup`, `~/.local` are bound read-only so PATH tools still resolve |
 | external refs → `/tmp/refs/<alias>` | read-only | the only bridge to host paths outside the workspace; writable mounts (e.g. a host-built `.venv`) are forced read-only in plan mode |
-| `/tmp/refs` anchor | tmpfs | purely container-side (nested under the container `/tmp` tmpfs) — nothing, not even an empty folder, ever appears in your worktree; tools and shell both use `/tmp/refs/<alias>` |
+| `/tmp/refs` anchor | tmpfs | purely container-side (nested under the container's `/tmp` scratch mount) — nothing, not even an empty folder, ever appears in your worktree; tools and shell both use `/tmp/refs/<alias>` |
 
 Everything else — the rest of `/`, `/home`, other users' files — does not
 exist as far as the model can tell. Stray writes outside the mounts land in
@@ -383,10 +388,13 @@ against the baseline.
 While the agent works, a one-line summary above the input shows what it
 changed (`Edited 2 files +26 -0`); click it to expand a per-file list
 (`name  [new]  [2]  agent  +N -M`), and click a row to read that
-file's unified diff. A row's numbers are always the patch it opens. The
-count between the name and the badge is how many sessions wrote the file,
-and the `agent` badge credits one of them — the last writer on a row that
-adds every session's edits up (see "One file, several agents" above).
+file's unified diff. The expanded panel grows upward over the conversation
+(chat unmoved, summary line as its header) and never covers the input; the
+`/` and `@` lists open the same way, so typing never scrolls the chat. A
+row's numbers are always the patch it opens. The count between the name and
+the badge is how many sessions wrote the file, and the `agent` badge credits
+one of them — the last writer on a row that adds every session's edits up
+(see "One file, several agents" above).
 
 The agent's own files lead, then a full-width rule separates them from the
 sections below — `auto` (ignored directories agents created, with their
@@ -889,6 +897,11 @@ extended keyboard support; `Alt+Enter` is the portable fallback.
 
 ## Behavior notes
 
+- **Notifications**: refusals, command results and connection errors appear
+  on one line just above the diff header and the input, in the same
+  info/warn/error/success colors the transcript used, and clear themselves
+  after five seconds. They never enter the scrollback; a newer notice
+  replaces the one on screen.
 - **States while waiting**: `Processing` from a request being sent until the
   first token of any kind, then `Thinking` (pulsing) while reasoning-channel
   tokens arrive (`reasoning_content` / `reasoning` delta fields), then the
@@ -897,7 +910,9 @@ extended keyboard support; `Alt+Enter` is the portable fallback.
   while an LLM request is in flight — tool calls that execute between rounds
   show their own tool-name line (dimmed arguments), not the `Processing`
   strip. Models without a reasoning channel skip the thinking state. Compaction
-  shows its own shimmering `Compacting` line while it summarizes.
+  shows its own shimmering `Compacting` line while it summarizes. A braille
+  spinner (`⣾ ⣽ ⣻ ⢿ …`) turns at the right of the input row during a turn
+  and is invisible once it ends, so nothing moves.
 - **Interrupting**: one `Escape` only arms the interrupt and shows a
   `press esc again to interrupt` prompt; a second `Escape` within a couple of
   seconds actually stops the turn, so a stray keypress can't kill work.

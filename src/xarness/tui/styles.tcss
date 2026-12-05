@@ -47,21 +47,24 @@ EffortMenu > Static.selected {
     color: $c-accent;
 }
 
-GeneratingBar {
-    display: none;
-    width: auto;
-    height: 1;
-    color: $c-accent;
-}
-
-GeneratingBar.active {
-    display: block;
-}
-
 #input-wrap {
     height: auto;
     padding: 0;
 }
+
+/* Transient notices: one severity-colored line above the diff/input. */
+NotificationBar {
+    display: none;
+    width: 1fr;
+    height: 1;
+    padding: 0;
+    color: $c-muted;
+}
+
+NotificationBar.visible { display: block; }
+NotificationBar.kind-warn { color: $c-warning; }
+NotificationBar.kind-error { color: $c-error; }
+NotificationBar.kind-success { color: $c-success; }
 
 #input-row {
     height: auto;
@@ -83,7 +86,9 @@ ChatInput {
     border: none;
     background: $c-surface;
     color: $c-text;
-    padding: 1 1 1 1;
+    /* No right padding: the spinner's column already pads the text, so the
+       input keeps the full width it had before the spinner. */
+    padding: 1 0 1 1;
 }
 
 /* Text selection uses the theme's highlight color instead of Textual's blue. */
@@ -93,6 +98,10 @@ Screen > .screen--selection {
 }
 
 SuggestionPopup {
+    /* An overlay (like the diff panel): InputStack.pre_layout pins its bottom
+       to the input row, so it hangs over the chat instead of taking flow. */
+    overlay: screen;
+    width: 100%;
     height: auto;
     max-height: 8;
     background: $c-surface;
@@ -126,7 +135,8 @@ SuggestionPopup.visible {
 
 DiffSummary {
     display: none;
-    height: auto;
+    /* One line in the input stack, always: #diff-panel grows up from it. */
+    height: 1;
     background: $c-surface;
     padding: 0;
 }
@@ -136,8 +146,32 @@ DiffSummary.visible {
     background: $c-bg;
 }
 
-#diff-summary-row {
+#diff-panel {
+    /* Out of flow and pinned in DiffSummary.pre_layout: bottom on the one
+       line the flow keeps, as tall as its content, over the chat. */
+    position: absolute;
+    overlay: screen;
+    width: 100%;
     height: auto;
+}
+
+/* Expanded: the panel sits on an elevated background. */
+DiffSummary.expanded #diff-panel {
+    background: $c-surface;
+}
+
+#diff-summary-row {
+    height: 1;
+}
+
+#generating-spinner {
+    /* Full height of the input row and on the input's own background, so
+       the cells above and below the glyph are input-colored too; the top
+       padding keeps the glyph level with the input's text line. */
+    width: 1;
+    height: 100%;
+    padding-top: 1;
+    background: $c-surface;
 }
 
 #diff-summary-text {
@@ -174,21 +208,23 @@ DiffSummary.visible {
     color: $c-error;
 }
 
-/* Hovering the bar underlines what a click does: toggle the list (label and
-   counts). The scope chip is a click target of its own, so it keeps its own
-   styling instead. A hovered diff row underlines ALL of its text: the row
-   gets .hovered from DiffSummary.on_mouse_move (:hover only reaches one
-   cell), and text-style inherits into the cells. */
-DiffSummary:hover #diff-summary-text,
-DiffSummary:hover #diff-summary-add,
-DiffSummary:hover #diff-summary-del,
-DiffSummary #diff-summary-text:hover,
-DiffSummary #diff-summary-add:hover,
-DiffSummary #diff-summary-del:hover,
+/* A hovered row underlines ALL of its text: the row gets .hovered from
+   DiffSummary.on_mouse_move (:hover only reaches one cell), and text-style
+   inherits into the cells. The summary line is one such row — its chip keeps
+   its italic/bold face while it underlines with the rest. */
+#diff-summary-row.hovered > Static,
 .diff-row:hover,
 .diff-row.hovered,
 .diff-row.hovered > Static {
     text-style: underline;
+}
+
+#diff-summary-row.hovered > .diff-filter {
+    text-style: italic bold underline;
+}
+
+#diff-summary-row.hovered > #diff-summary-text {
+    text-style: bold underline;
 }
 
 /* Expanded: the whole bar (summary, file list, diff pane) sits on a

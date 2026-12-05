@@ -214,9 +214,9 @@ def test_refs_do_not_vary_the_tool_descriptions(tmp_path) -> None:
 
 
 def test_descriptions_split_on_host_vs_container(tmp_path) -> None:
-    """A tool whose text names the sandbox names the real one: an
-    unsandboxed session gets the host wording, and a tool that reads the same
-    either way keeps one description."""
+    """A tool whose text names the environment names the real one: an
+    unsandboxed session gets the host wording, and no description hedges
+    ("when the session runs in a container", "there is no container")."""
     container = _sandbox(tmp_path)
     host = SandboxConfig(workspace=tmp_path, use_sandbox=False)
 
@@ -234,18 +234,15 @@ def test_descriptions_split_on_host_vs_container(tmp_path) -> None:
 
     # Each description states only its own environment: no "when the session
     # runs in a container", no "there is no container" hedge.
-    for name in ("read_file", "run_bash"):
+    for name in ("read_file", "run_bash", "write_file", "edit_file"):
         assert "container" not in on_host[name]
         assert "host" not in in_container[name]
 
-    # Only the environment-naming tools differ; every other description is
-    # the same text, byte for byte (a stable schema keeps the prompt cache
-    # warm).
-    assert set(in_container) - {"read_file", "run_bash"} == {
-        "write_file", "edit_file",
-    }
+    # The write tools state where a write may land, in the same terms as
+    # read_file: the container has a scratch area, the host does not.
     for name in ("write_file", "edit_file"):
-        assert in_container[name] == on_host[name]
+        assert "/tmp" in in_container[name] and "/tmp" not in on_host[name]
+        assert "run_bash" in in_container[name] and "run_bash" in on_host[name]
 
 
 def test_run_bash_description_states_the_real_timeout(tmp_path) -> None:
@@ -562,7 +559,7 @@ def test_edit_file_accepts_an_absolute_path_inside_the_workspace(tmp_path) -> No
 
 
 def test_write_tools_reject_an_absolute_path_outside_the_workspace(tmp_path) -> None:
-    for path in ("/etc/passwd", "/tmp/x.txt"):
+    for path in ("/etc/passwd", "/cache/x.txt"):
         result = asyncio.run(_registry_for(tmp_path).call(
             "write_file", json.dumps({"path": path, "content": "no"})
         ))
@@ -572,9 +569,25 @@ def test_write_tools_reject_an_absolute_path_outside_the_workspace(tmp_path) -> 
     assert not (tmp_path.parent / "x.txt").exists()
 
 
+def test_write_tools_accept_the_container_scratch_area(tmp_path) -> None:
+    """The container's /tmp is the workspace's scratch space: the file tools
+    write there, and the file survives for the next call."""
+    sandbox = _sandbox(tmp_path)
+    registry = build_registry(sandbox, None, mode="write")
+    target = f"/tmp/xarness-{tmp_path.name}.txt"
+    written = asyncio.run(registry.call(
+        "write_file", json.dumps({"path": target, "content": "one\ntwo\n"})))
+    assert written.ok and written.content.startswith(f"created {target}")
+    # On the host it is the workspace's own directory, not the host's /tmp.
+    assert (sandbox.sandbox_scratch() / target[5:]).read_text() == "one\ntwo\n"
+    read = asyncio.run(registry.call("read_file", json.dumps({"path": target})))
+    assert read.ok and read.content == "one\ntwo\n"
+
+
 def test_unsandboxed_write_takes_the_real_absolute_path(tmp_path) -> None:
     """No container: the workspace is the real directory, so that is the
-    absolute form that works — /workspace names nothing on the host."""
+    absolute form that works — /workspace names nothing on the host, and
+    /tmp is the host's own, so the file tools stay inside the workspace."""
     workspace = tmp_path / "project"
     workspace.mkdir()
     sandbox = SandboxConfig(workspace=workspace, use_sandbox=False)
@@ -592,6 +605,11 @@ def test_unsandboxed_write_takes_the_real_absolute_path(tmp_path) -> None:
     ))
     assert not reject.ok
     assert "outside the workspace" in reject.content
+
+    scratch = asyncio.run(registry.call(
+        "write_file", json.dumps({"path": "/tmp/x.txt", "content": "no"})))
+    assert not scratch.ok and "run_bash" in scratch.content
+    assert "/cache" not in scratch.content  # container-only hint
 
 
 def test_the_file_tools_share_one_path_check(tmp_path) -> None:

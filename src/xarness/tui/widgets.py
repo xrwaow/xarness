@@ -8,7 +8,6 @@ events and hold no conversation state of their own (the reasoning text inside
 
 from __future__ import annotations
 
-import random
 import re
 from typing import ClassVar, cast
 
@@ -17,9 +16,10 @@ from rich.style import Style
 from rich.text import Text
 from textual import events
 from textual.binding import Binding
-from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.containers import Container, Horizontal, Vertical, VerticalScroll
 from textual.content import Content
 from textual.highlight import highlight
+from textual.layout import Layout
 from textual.message import Message
 from textual.widget import Widget
 from textual.widgets import OptionList, Static, TextArea
@@ -102,7 +102,8 @@ def highlight_code(code: str, path: str | None = None, language: str = "") -> Te
 
 
 class SuggestionPopup(OptionList):
-    """Floating suggestion list for slash commands and @-file mentions."""
+    """Floating suggestion list for slash commands and @-file mentions. It
+    is an overlay (see InputStack), so showing it never moves the chat."""
 
     can_focus = False
 
@@ -112,6 +113,16 @@ class SuggestionPopup(OptionList):
             self.add_option(Option(label, id=value))
         if items:
             self.highlighted = 0
+
+    def overlay_height(self) -> int:
+        """Rows the list overlays (zero while closed), capped by the style."""
+        if not self.display or not self.option_count:
+            return 0
+        size, viewport = self.parent.size, self.screen.size
+        height = self.get_content_height(
+            size, viewport, size.width or viewport.width)
+        cap = self.styles.max_height
+        return min(height, int(cap.resolve(size, viewport))) if cap else height
 
     @property
     def selected_value(self) -> str | None:
@@ -125,6 +136,55 @@ class SuggestionPopup(OptionList):
             return
         current = self.highlighted or 0
         self.highlighted = (current + delta) % self.option_count
+
+
+NOTIFICATION_SECONDS = 5.0
+
+
+class NotificationBar(Static):
+    """Transient notice above the input; colors follow the old line kinds."""
+
+    _GLYPHS = {"error": "✗ ", "warn": "! ", "success": "✓ "}
+
+    def __init__(self, **kwargs) -> None:
+        super().__init__(markup=False, **kwargs)
+        self._timer = None
+
+    def show(self, text: str, kind: str = "info") -> None:
+        if not self.is_mounted:
+            return
+        self.update(f"{self._GLYPHS.get(kind, '')}{text}")
+        self.classes = {"visible", f"kind-{kind}"}
+        if self._timer is not None:
+            self._timer.stop()
+        self._timer = self.set_timer(NOTIFICATION_SECONDS, self.dismiss)
+
+    def dismiss(self) -> None:
+        self.classes = set()
+        self.update("")
+        self._timer = None
+
+
+class InputStack(Container):
+    """The bars above the chat input: summary, ask bar, suggestions, queue.
+
+    All stay in flow except the suggestion popup: it is an overlay, so
+    ``pre_layout`` lifts it to grow upward from the input row instead of
+    pushing the transcript up. ``popup_rows`` is its height for the summary
+    bar above it."""
+
+    popup_rows = 0  # rows the suggestion list overlays; set each layout pass
+
+    def pre_layout(self, layout: Layout) -> None:
+        if not self.is_mounted:
+            return
+        popup = self.query_one("#suggestion-popup", SuggestionPopup)
+        rows = popup.overlay_height()
+        popup.styles.offset = (0, -rows)  # bottom on the input row
+        if rows != self.popup_rows:
+            self.popup_rows = rows
+            # Re-place the summary bar in this pass, not a frame later.
+            self.query_one("#diff-summary", DiffSummary)._clear_arrangement_cache()
 
 
 class SteerQueueBar(Vertical):
@@ -284,48 +344,39 @@ def _render_diff(text: str, show_headers: bool = True) -> Text:
     return out
 
 
-class GeneratingBar(Static):
-    """Random-walk brightness bar shown above the input while generating.
+class GeneratingSpinner(Static):
+    """Braille spinner at the right of the input row, on the input's own
+    background and level with its text line: one frame per tick while the
+    agent runs, surface-colored when the turn is over, so the input never
+    moves. The frames are East Asian *narrow* — one cell in every terminal."""
 
-    Each column drifts up or down a brightness ladder one step per tick, so
-    the bar breathes organically instead of cycling like a spinner. Every
-    cell is the same bottom-anchored half-block glyph with the brightness
-    in its *foreground* color: shade glyphs (░▒▓█) are ambiguous-width and
-    render double in some terminals, and background-colored spaces get
-    glyph-ized back into shades by Textual's driver. Toggled with the
-    ``active`` class by ``_run_turn``.
-    """
-
-    GLYPH = "▄"
-    WIDTH = 8
-    LEVELS = 8
-    TICK = 0.16
+    FRAMES = "⣾⣽⣻⢿⡿⣟⣯⣷"
+    INTERVAL = 0.08  # seconds per frame
 
     def __init__(self, **kwargs) -> None:
         super().__init__(markup=False, **kwargs)
-        self._cols: list[int] = []
-
-    def _level_color(self, level: int) -> str:
-        """Foreground color for a brightness level (0 = dim, max = accent)."""
-        t = level / (self.LEVELS - 1) if self.LEVELS > 1 else 1.0
-        return blend_hex(theme.PALETTE["bg"], theme.PALETTE["accent"], t)
+        self._frame = 0
 
     def on_mount(self) -> None:
-        self._cols = [random.randrange(self.LEVELS) for _ in range(self.WIDTH)]
-        self.set_interval(self.TICK, self._tick)
+        self.set_interval(self.INTERVAL, self._tick)
+        self._paint()
+
+    def color(self) -> str:
+        """The hex the spinner is drawn in: the input's surface when idle."""
+        return theme.PALETTE["text" if self.has_class("generating") else "surface"]
+
+    def set_generating(self, generating: bool) -> None:
+        """Start or stop the spinner."""
+        self.set_class(generating, "generating")
+        self._paint()
+
+    def _paint(self) -> None:
+        self.update(Text(self.FRAMES[self._frame], style=self.color()))
 
     def _tick(self) -> None:
-        if not self.is_mounted:
-            return
-        if not self.has_class("active"):
-            return  # hidden: don't churn repaints while the user scrolls
-        top = self.LEVELS - 1
-        for i in range(self.WIDTH):
-            self._cols[i] = max(0, min(top, self._cols[i] + random.choice((-1, 0, 1))))
-        line = Text(" ")
-        for level in self._cols:
-            line.append(self.GLYPH, style=self._level_color(level))
-        self.update(line)
+        if self.is_mounted and self.has_class("generating"):
+            self._frame = (self._frame + 1) % len(self.FRAMES)
+            self._paint()
 
 
 class AskBar(Static):
@@ -1056,10 +1107,12 @@ class DiffSummary(Vertical):
 
         CSS ``:hover`` only reaches the deepest widget (one cell), and CSS
         cannot style a parent from a child's hover, so track the row here and
-        toggle a class instead."""
+        toggle a class instead. The summary line counts as a row too, so its
+        label, chip and totals underline together."""
         row = next((
             node for node in event.widget.ancestors_with_self
-            if node is self or node.has_class("diff-row")
+            if node is self or node.id == "diff-summary-row"
+            or node.has_class("diff-row")
             or node.has_class("diff-section-row")
         ), None)
         row = None if row is self else row
@@ -1129,17 +1182,18 @@ class DiffSummary(Vertical):
         return True
 
     def compose(self):
-        with Horizontal(id="diff-summary-row"):
-            yield Static("", id="diff-summary-text", markup=False)
-            yield Static("", id="diff-filter", classes="diff-filter", markup=False)
-            yield Static("", id="diff-summary-add", markup=False)
-            yield Static("", id="diff-summary-del", markup=False)
-        with Vertical(id="diff-body"):
-            yield Vertical(id="diff-files")
-            # Focusable scroll container: click it (or tab to it) and the
-            # diff scrolls with the keyboard; the wheel scrolls on hover.
-            with DiffText(id="diff-content"):
-                yield Static("", id="diff-text", markup=False)
+        with Vertical(id="diff-panel"):
+            with Horizontal(id="diff-summary-row"):
+                yield Static("", id="diff-summary-text", markup=False)
+                yield Static("", id="diff-filter", classes="diff-filter", markup=False)
+                yield Static("", id="diff-summary-add", markup=False)
+                yield Static("", id="diff-summary-del", markup=False)
+            with Vertical(id="diff-body"):
+                yield Vertical(id="diff-files")
+                # Focusable scroll container: click it (or tab to it) and the
+                # diff scrolls with the keyboard; the wheel scrolls on hover.
+                with DiffText(id="diff-content"):
+                    yield Static("", id="diff-text", markup=False)
 
     @property
     def active_diff_key(self) -> Key | None:
@@ -1154,6 +1208,18 @@ class DiffSummary(Vertical):
             self.remove_class("expanded")
         else:
             self.add_class("expanded")
+
+    def pre_layout(self, layout: Layout) -> None:
+        """Pin the panel's bottom edge to the summary line: it is an overlay,
+        so it grows upward over the chat instead of shrinking it (and is
+        placed in the same frame its content changes)."""
+        height = 1 + getattr(self.parent, "popup_rows", 0)  # summary + popup
+        if self.has_class("expanded"):
+            # No width before the first layout; the screen's is the same here.
+            width = self.content_size.width or self.screen.size.width
+            body = self.query_one("#diff-body", Vertical)
+            height += body.get_content_height(self.size, self.screen.size, width)
+        self.query_one("#diff-panel", Vertical).styles.offset = (0, 1 - height)
 
     def _reset_diff(self) -> None:
         """Drop the open diff pane: forget the key/text and hide it."""

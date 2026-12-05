@@ -24,7 +24,7 @@ from rich.style import Style
 from textual import events, work
 from textual.app import App, ComposeResult
 from textual.binding import Binding, BindingType
-from textual.containers import Container, Horizontal
+from textual.containers import Horizontal
 from textual.css.query import NoMatches
 from textual.screen import ModalScreen
 from textual.selection import Selection
@@ -92,7 +92,9 @@ from .widgets import (
     ChatInput,
     DiffSummary,
     EffortMenu,
-    GeneratingBar,
+    GeneratingSpinner,
+    InputStack,
+    NotificationBar,
     StatusBar,
     SteerQueueBar,
     SuggestionPopup,
@@ -495,8 +497,8 @@ class AgentApp(App[None]):
             overscan=8,
             estimated_height=2,
         )
-        with Container(id="input-wrap"):
-            yield GeneratingBar(id="generating-bar")
+        yield NotificationBar(id="notification-bar")
+        with InputStack(id="input-wrap"):
             yield DiffSummary(id="diff-summary")
             yield AskBar(id="ask-bar")
             yield SuggestionPopup(id="suggestion-popup")
@@ -507,6 +509,7 @@ class AgentApp(App[None]):
                     id="chat-input",
                     placeholder=INPUT_PLACEHOLDER,
                 )
+                yield GeneratingSpinner(id="generating-spinner")
         yield StatusBar(id="status-bar")
         # The effort menu: a persistent overlay shown/hidden per open.
         yield EffortMenu()
@@ -606,7 +609,7 @@ class AgentApp(App[None]):
             if event.level == "error":
                 self._error(event.text)
             elif event.level == "warn":
-                self._line(event.text, kind="warn")
+                self._notify(event.text, kind="warn")
             else:
                 self._notice(event.text)
             return
@@ -690,8 +693,8 @@ class AgentApp(App[None]):
 
     @contextmanager
     def _reporting(self, prefix: str = ""):
-        """Turn a ClientError raised inside the block into an error line in
-        the transcript (prefixed)."""
+        """Turn a ClientError raised inside the block into a notification
+        (prefixed)."""
         try:
             yield
         except ClientError as exc:
@@ -774,7 +777,7 @@ class AgentApp(App[None]):
 
     def _refresh_bars(self) -> None:
         """Refresh everything driven by the status halves: the status bar, the
-        generating bar and the steer queue."""
+        input row's spinner and the steer queue."""
         self._refresh_status()
         self._refresh_steer_bar()
         self._refresh_generating()
@@ -877,22 +880,19 @@ class AgentApp(App[None]):
     def on_chat_input_image_refused(
         self, event: ChatInput.ImageRefused,
     ) -> None:
-        self._line(
+        self._notify(
             f"{event.name}: the active model does not support image input "
             "(supports_vision is false in the config)",
             kind="warn",
         )
 
     def _refresh_generating(self) -> None:
+        """Spin the input row's spinner while the session generates."""
         try:
-            bar = self.query_one("#generating-bar", GeneratingBar)
+            spinner = self.query_one("#generating-spinner", GeneratingSpinner)
         except NoMatches:
             return
-        state = self.view_status.state
-        if state in ("running", "compacting"):
-            bar.add_class("active")
-        else:
-            bar.remove_class("active")
+        spinner.set_generating(self.view_status.state in ("running", "compacting"))
 
     def _refresh_steer_bar(self) -> None:
         """Mirror the session's queued steer messages into the bar above the
@@ -1208,7 +1208,7 @@ class AgentApp(App[None]):
         except ClientError as exc:
             self._error(f"{label} failed: {exc}")
             return
-        self._line(result.notice, kind=result.level)
+        self._notify(result.notice, kind=result.level)
         self._last_diff = None
         await self.refresh_diff_summary()
 
@@ -1230,7 +1230,7 @@ class AgentApp(App[None]):
         TUI says so instead of opening a picker that cannot be applied. A
         draft chat has no turn, so it is never refused."""
         if self.session_name is not None and self.view_status.state != "idle":
-            self._line(
+            self._notify(
                 "wait for the current turn or compaction to finish first",
                 kind="warn",
             )
@@ -1800,16 +1800,29 @@ class AgentApp(App[None]):
             handle.stop()
 
     def _line(self, text: str, kind: str = "info", hint: bool = False) -> None:
-        """Append a one-line status message (notice/warn/error/hint) to the
-        transcript. Whether it is in view is FlowView's business: it follows
-        the tail only if the user is already at the bottom."""
+        """Append a one-line message to the transcript.
+
+        Used for coaching hints that belong to the turn's scrollback (e.g.
+        "press esc again to interrupt"); notices, warnings and errors go to
+        the transient notification bar above the input instead.
+        Whether the line is in view is FlowView's business: it follows the
+        tail only if the user is already at the bottom."""
         self._flow_view()  # raises NoMatches when the app is shutting down
         entry = self._flow_model.append(LineItem(text=text, kind=kind))
         if hint:
             self._hint_entries.append(entry)
 
+    def _notify(self, text: str, kind: str = "info") -> None:
+        """Show a transient notification above the input, not in the
+        transcript. It disappears on its own; a newer one replaces it."""
+        try:
+            bar = self.query_one("#notification-bar", NotificationBar)
+        except NoMatches:
+            return  # app shutting down / not mounted yet
+        bar.show(text, kind)
+
     def _error(self, text: str) -> None:
-        self._line(text, kind="error")
+        self._notify(text, kind="error")
 
     def _workspace_path(self) -> str:
         """The folder workspace-scoped commands act on: the attached
@@ -1817,7 +1830,7 @@ class AgentApp(App[None]):
         return self.view_status.workspace or str(Path.cwd())
 
     def _notice(self, text: str) -> None:
-        self._line(text)
+        self._notify(text)
 
     def _clear_hint_lines(self) -> None:
         """Remove transient hint lines (e.g. 'press esc again to interrupt')

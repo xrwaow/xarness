@@ -8,8 +8,8 @@ sends commands. No server-side state is added.
 ## What the TUI is (what we are porting)
 
 Layout: one scrolling transcript, a status bar at the bottom, and above the
-input a stack of transient bars — generating bar, pending-changes summary,
-ask question, suggestion popup, steer queue. The input is a multiline box;
+input a stack of transient bars — pending-changes summary, ask question,
+suggestion popup, steer queue. The input is a multiline box;
 pressing Enter sends, Shift+Enter adds a newline, Tab toggles plan/write mode.
 
 Transcript rows, in the TUI's visual language:

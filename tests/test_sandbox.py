@@ -159,11 +159,19 @@ class ToolPathNormalizationTest(SandboxArgvTest):
 
     def test_a_write_outside_the_mount_is_rejected(self):
         config = self.config()
-        for path in ("/tmp/x.txt", "/etc/passwd"):
+        for path in ("/etc/passwd", "/cache/x.txt"):
             rel, error = config.normalize_tool_path(path, write=True)
             self.assertIsNone(rel, path)
             self.assertIn("outside the workspace", error, path)
             self.assertIn("run_bash", error, path)
+
+    def test_a_write_to_the_scratch_area_is_taken_as_given(self):
+        """The container's /tmp is its own scratch space, so a write names the
+        container path run_bash uses, not a workspace-relative one."""
+        config = self.config()
+        for path in ("/tmp/x.txt", "/tmp", "/tmp/./a.txt"):
+            self.assertEqual(config.normalize_tool_path(path, write=True),
+                             (Path(path).as_posix(), None), path)
 
     def test_a_write_to_the_read_only_refs_area_is_rejected(self):
         config = self.config()
@@ -197,8 +205,8 @@ class ToolPathNormalizationTest(SandboxArgvTest):
 
     def test_host_path_maps_the_container_view(self):
         """host_path is how a host-side probe finds the file a tool names in
-        the container: the workspace, the refs and the cache anchors map; the
-        container's own /etc does not.
+        the container: the workspace, the refs, the cache anchors and the
+        scratch dir map; the container's own /etc does not.
         """
         ref_host = Path(self._tmp.name) / "refs" / "spec"
         config = self.config(external_refs={
@@ -208,6 +216,8 @@ class ToolPathNormalizationTest(SandboxArgvTest):
         self.assertEqual(config.host_path("/workspace/a/b.txt"),
                          self.workspace / "a" / "b.txt")
         self.assertEqual(config.host_path("/tmp/refs/spec.md"), ref_host)
+        self.assertEqual(config.host_path("/tmp/x.txt"),
+                         config.sandbox_scratch() / "x.txt")
         self.assertEqual(config.host_path("/cache/uv/x"),
                          Path.home() / ".cache" / "uv" / "x")
         self.assertEqual(config.host_path("/cache/rustup/toolchains"),
@@ -395,7 +405,7 @@ class ContainerMountsTest(SandboxArgvTest):
             for dest in argv_destinations(config.build_argv(["/bin/sh"])):
                 self.assertFalse(dest.startswith("/home"), dest)
                 # Path.home() may itself be /tmp in the test environment
-                # (which legitimately hosts the container's own /tmp tmpfs).
+                # (which legitimately hosts the container's own /tmp).
                 if home not in ("/tmp", "/"):
                     self.assertFalse(dest.startswith(home), dest)
                 self.assertFalse(
@@ -543,11 +553,14 @@ class ContainerMountsTest(SandboxArgvTest):
              RefSpec(path=str(other), mount=".venv", read_only=False)],
         ))
         argv = config.build_argv(["/bin/sh"])
-        # One tmpfs anchor for the refs area, nested under the container-only
-        # /tmp tmpfs: bwrap creates its mountpoint inside that tmpfs, so the
-        # host worktree is never touched (not even transiently).
+        # One tmpfs anchor for the refs area, nested under the container's
+        # /tmp: bwrap creates its mountpoint inside that bind, so the host
+        # worktree is never touched (not even transiently).
         tmpfs_targets = [argv[i + 1] for i, a in enumerate(argv) if a == "--tmpfs"]
-        self.assertEqual(tmpfs_targets, ["/tmp", REFS_ANCHOR])
+        self.assertEqual(tmpfs_targets, [REFS_ANCHOR])
+        # /tmp is the workspace's scratch dir (not a per-invocation tmpfs).
+        self.assertIn(("--bind", str(config.sandbox_scratch()), "/tmp"),
+                      argv_binds(argv))
         i = argv.index(f"{REFS_ANCHOR}/spec.md")
         self.assertEqual(argv[i - 2:i],
                          ["--ro-bind", str(self.workspace / "docs" / "spec.md")])
