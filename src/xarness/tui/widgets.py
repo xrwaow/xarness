@@ -453,18 +453,18 @@ def crop_path(path: str, max_len: int = 16) -> str:
 
 
 class StatusBar(Static):
-    """Persistent footer: model (with its effort), session tokens, context.
-
-    The model name and the ``:effort`` chip are clickable (Rich meta styles
-    read back off ``Click.style``; see ``on_click``)."""
+    """Persistent footer; the model, effort and sandbox chips are clickable."""
 
     effort_col = 0
+    sandbox_col = 0
 
     def update_status(
         self,
         *,
         model_label: str,
         mode: str,
+        sandbox_name: str | None = None,
+        use_sandbox: bool = True,
         total_in: int,
         total_out: int,
         context_used: int,
@@ -487,6 +487,10 @@ class StatusBar(Static):
         if effort:
             segment(f":{effort}", palette["muted"], "effort")
         line.append(f" · {mode}", style=palette["accent2"] if mode == "write" else palette["text"])
+        line.append(" · sandbox ", style=palette["muted"])
+        self.sandbox_col = line.cell_len
+        segment("none" if not use_sandbox else sandbox_name or "default",
+                palette["accent"], "sandbox")
         line.append("  │  ", style=palette["border"])
         line.append("in ", style=palette["muted"])
         line.append(_fmt_tokens(total_in), style=palette["text"])
@@ -506,6 +510,8 @@ class StatusBar(Static):
             self.app._pick_model()
         elif target == "effort":
             self.app._pick_effort()
+        elif target == "sandbox":
+            self.app._pick_sandbox()
 
 
 class EffortMenu(Vertical):

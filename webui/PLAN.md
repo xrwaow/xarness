@@ -54,7 +54,7 @@ Slash commands (`COMMANDS` in `src/xarness/tui/app.py`): `tools`, `model`,
 | undo, click-to-undo, retry | `{type:"rollback"}` / `{type:"rollback", message_id}` / `{type:"rollback", resend:true}`; result's `user_text` goes back in the input |
 | `/mode` (and Tab) | `{type:"set_mode", mode}` |
 | `/model` | `GET /v1/config`, `{type:"switch_model"}`, `PUT /v1/config/defaults` |
-| `/sandbox` | `GET /v1/config` → `{type:"set_sandbox"}` |
+| `/sandbox` | `GET /v1/config` → `{type:"set_sandbox"}`; a draft sends `sandbox`/`use_sandbox` on create |
 | `/filter add|remove|list` | `{type:"filter"}` / `status.filter_list` |
 | `/refs` | `GET|POST /v1/workspaces/refs` |
 | `/tools` | `GET …/tools`; `{type:"set_mcp_server_scope"}`, `{type:"set_mcp_tool_enabled"}`; `GET …/tools` again to refresh |

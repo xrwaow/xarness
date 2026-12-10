@@ -78,9 +78,11 @@ from ..protocol import (
 from . import transcript as tflow
 from .confirm_screen import ConfirmScreen
 from .list_picker import (
+    SANDBOX_NONE,
     ListPicker,
     merge_session_event,
     name_options,
+    sandbox_options,
     session_options,
     theme_options,
 )
@@ -158,7 +160,7 @@ _command("sessions", "resume a previous session",
          lambda s, a: s.call_later(s._open_sessions_async))
 _command("mode", "switch between plan (read-only) and write mode (idle only)",
          lambda s, a: s._switch_mode())
-_command("sandbox", "choose this session's sandbox profile (idle only)",
+_command("sandbox", "choose the sandbox profile or none (idle only; also before the first message)",
          lambda s, a: s._pick_sandbox())
 _command("filter", "add/remove/list paths excluded from the sandbox mounts",
          lambda s, a: s._handle_filter_command(a), takes_arg=True)
@@ -805,6 +807,8 @@ class AgentApp(App[None]):
         self.query_one("#status-bar", StatusBar).update_status(
             model_label=status.model_label,
             mode=status.mode,
+            sandbox_name=status.sandbox_name,
+            use_sandbox=status.use_sandbox,
             total_in=status.usage_total.input_tokens,
             total_out=status.usage_total.output_tokens,
             context_used=status.last_usage.context_tokens(
@@ -822,10 +826,26 @@ class AgentApp(App[None]):
         if self._status is not None:
             return self._status
         draft = self._draft_status or Status()
+        sandbox_name, use_sandbox = self._draft_sandbox(draft)
         return draft.model_copy(update={
             "mode": self._draft_mode,
             "workspace": str(self.workspace) if self.workspace else None,
+            "sandbox_name": sandbox_name,
+            "use_sandbox": use_sandbox,
         })
+
+    def _draft_sandbox(self, draft: Status) -> tuple[str | None, bool]:
+        """The draft's sandbox choice, falling back to the config default."""
+        request = self.draft_request
+        name = request.sandbox or draft.sandbox_name
+        if request.use_sandbox is not None:
+            return name, request.use_sandbox
+        profile = next(
+            (s for s in (self._config_cache.sandboxes if self._config_cache else [])
+             if s.name == request.sandbox),
+            None,
+        )
+        return name, profile.use_sandbox if profile else draft.use_sandbox
 
     def _set_draft_model(self, name: str | None) -> Status | None:
         """Point the draft status at one config model (unknown keeps the
@@ -1524,13 +1544,27 @@ class AgentApp(App[None]):
             self._config_cache = await self.client.config()
         if self._config_cache is None:
             return
-        name = await self._pick(
+        status = self.view_status
+        choice = await self._pick(
             [s.name for s in self._config_cache.sandboxes],
-            current=self.view_status.sandbox_name,
-            title="Sandbox profile (applies when the session is idle)",
+            current=status.sandbox_name if status.use_sandbox else SANDBOX_NONE,
+            title="Sandbox (idle only)" if self.session_name else "Sandbox for the new session",
+            options=lambda names, current: sandbox_options(
+                names, current, use_sandbox=status.use_sandbox),
         )
-        if name:
-            self._post_command(SetSandbox(name=name))
+        if not choice:
+            return
+        if self.session_name is not None:
+            self._post_command(
+                SetSandbox(use_sandbox=False) if choice == SANDBOX_NONE
+                else SetSandbox(name=choice))
+            return
+        # Draft: the first message carries the choice into create_session.
+        if choice == SANDBOX_NONE:
+            self.draft_request.use_sandbox = False
+        else:
+            self.draft_request.sandbox, self.draft_request.use_sandbox = choice, None
+        self._refresh_status()
 
     def _handle_filter_command(self, arg: str) -> None:
         sub = arg.split(maxsplit=1)

@@ -1103,6 +1103,26 @@ def test_startup_race_yields_one_host(tmp_path) -> None:
         monkey.undo()
 
 
+def test_config_info_reports_each_profile_container_mode(tmp_path) -> None:
+    """The picker knows which profiles are unsandboxed; the draft starts on
+    the preset's own on/off setting."""
+    config_path = tmp_path / "config.json"
+    config_path.write_text(json.dumps({
+        "models": {"m": {"base_url": "https://x/v1", "api_key_env": None, "model_id": "m"}},
+        "sandboxes": {"default": {}, "offline": {"use_sandbox": False}},
+        "presets": {"default": {"model": "m", "sandbox": "offline"}},
+    }))
+    info = Host(
+        config_path=config_path, unix_socket=tmp_path / "host" / "test.sock",
+    ).config_info()
+    assert {s.name: s.use_sandbox for s in info.sandboxes} == {
+        "default": True, "offline": False,
+    }
+    assert (info.default_sandbox, info.draft.sandbox_name, info.draft.use_sandbox) == (
+        "offline", "offline", False,
+    )
+
+
 def test_cli_overrides_beat_the_sandbox_profile(tmp_path) -> None:
     """--sandbox true/false, --network, --gpu and --enable_tracking are
     tri-state overrides: a given flag wins over the profile, an absent one

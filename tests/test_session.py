@@ -37,6 +37,7 @@ from xarness.protocol import (
     RoundComplete,
     SendMessage,
     SetMode,
+    SetSandbox,
     StreamError,
     ToolCallArgumentsDone,
     ToolCallStarted,
@@ -869,6 +870,26 @@ def test_status_fills_sandbox_name_and_filter_list(tmp_path) -> None:
     status = session.status()
     assert status.sandbox_name == "netless"
     assert status.filter_list == ["secrets"]
+
+
+def test_set_sandbox_toggles_without_dropping_filters(tmp_path) -> None:
+    """A bare use_sandbox keeps the current profile and its filters."""
+    from xarness.config import SandboxSettings
+
+    session = make_session([], tmp_path)
+    session.sandbox = SandboxRuntime(
+        name="default", settings=SandboxSettings(filter_list=["secrets"]),
+    )
+
+    async def go():
+        for enabled in (False, True):
+            await session.execute(SetSandbox(use_sandbox=enabled))
+            status = session.status()
+            assert (status.sandbox_name, status.use_sandbox, status.filter_list) == (
+                "default", enabled, ["secrets"],
+            )
+
+    asyncio.run(go())
 
 
 def test_summary_reports_a_pending_ask_as_ask(tmp_path) -> None:

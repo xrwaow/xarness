@@ -138,6 +138,24 @@ def name_options(names: Sequence[str], current: str | None = None) -> list[Optio
     ]
 
 
+# The /sandbox picker's "no container" row (NUL-prefixed so a profile
+# literally named "none" cannot collide with it).
+SANDBOX_NONE = "\0sandbox-none"
+
+
+def sandbox_options(
+    names: Sequence[str], current: str | None = None, *,
+    use_sandbox: bool = True,
+) -> list[Option]:
+    """The /sandbox rows: the profiles, then the explicit unsandboxed one."""
+    return [
+        *(Option(f"{n}  (current)" if use_sandbox and n == current else n, id=n)
+          for n in names),
+        Option("none  (current)" if not use_sandbox else "none  (unsandboxed)",
+               id=SANDBOX_NONE),
+    ]
+
+
 # Palette keys previewed as the five color squares on each /theme row.
 THEME_SWATCH_KEYS = ("bg", "text", "accent", "success", "error")
 # The square glyph; one cell, colored with each palette key.

@@ -1081,7 +1081,11 @@ class Host:
             )
             for name, p in sectioned.models.items()
         ]
-        sandboxes = [protocol.SandboxInfo(name=name) for name in sectioned.sandboxes]
+        sandboxes = [
+            protocol.SandboxInfo(
+                name=name, use_sandbox=sectioned.resolve_sandbox(name)[1].use_sandbox)
+            for name in sectioned.sandboxes
+        ]
         presets = list(sectioned.presets)
         default_model = sectioned.default_preset_model()
         return protocol.ConfigInfo(

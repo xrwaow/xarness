@@ -12,7 +12,7 @@ export const COMMANDS = [
   cmd('effort', 'choose the reasoning effort (off = never sent, auto = the provider default; idle only)', (a) => a.pickEffort()),
   cmd('sessions', 'resume a previous session', (a) => a.openSessions()),
   cmd('mode', 'switch between plan (read-only) and write mode (idle only)', (a) => a.toggleMode()),
-  cmd('sandbox', "choose this session's sandbox profile (idle only)", (a) => a.pickSandbox()),
+  cmd('sandbox', 'choose the sandbox profile or none (idle only; also before the first message)', (a) => a.pickSandbox()),
   cmd(
     'filter',
     'add/remove/list paths excluded from the sandbox mounts',

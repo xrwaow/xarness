@@ -94,8 +94,14 @@ class SetEffort(CommandBase):
 
 
 class SetSandbox(CommandBase):
+    """Switch the sandbox profile and/or container mode (idle only).
+
+    An omitted ``name`` keeps the current profile (and its filters); an
+    omitted ``use_sandbox`` keeps the profile's own setting."""
+
     type: Literal["set_sandbox"] = "set_sandbox"
-    name: str
+    name: str | None = None
+    use_sandbox: bool | None = None
 
 
 class Filter(CommandBase):

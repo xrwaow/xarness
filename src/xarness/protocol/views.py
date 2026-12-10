@@ -421,9 +421,10 @@ class ModelInfo(BaseModel):
 
 
 class SandboxInfo(BaseModel):
-    """One configured sandbox profile."""
+    """One configured sandbox profile, with its own container on/off setting."""
 
     name: str
+    use_sandbox: bool = True
 
 
 class ToolInfo(BaseModel):
@@ -508,9 +509,14 @@ class ConfigInfo(BaseModel):
         """
         if "draft" in self.model_fields_set:
             return self
+        # No workspace to ask for the last-used profile: show the preset's
+        # sandbox, or the base "default" profile when the preset names none.
+        sandbox = next(
+            (s for s in self.sandboxes if s.name == (self.default_sandbox or "default")), None)
         draft = Status(
             model_name=self.default_model or "",
-            sandbox_name=self.default_sandbox,
+            sandbox_name=sandbox.name if sandbox else self.default_sandbox,
+            use_sandbox=sandbox.use_sandbox if sandbox else True,
         )
         entry = next(
             (m for m in self.models if m.name == self.default_model), None,

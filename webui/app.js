@@ -31,6 +31,7 @@ const DETACH_PX = 40,
 const HISTORY_PAGE = 40,
   // How close to the top of the log (px) triggers the next older page.
   LOAD_EARLIER_PX = 600;
+const SANDBOX_NONE = '\u0000sandbox-none'; // a NUL cannot collide with a profile name
 const STORAGE = {
   token: 'xarness.token',
   theme: 'xarness.theme',
@@ -201,6 +202,8 @@ const effortLabel = (status) => {
     modelText = (status.model_id || '').split('/').pop() || status.model_name || '';
   return { effort, modelText, label: modelText ? `${modelText}:${effort}` : '' };
 };
+const sandboxLabel = (status) =>
+  status.use_sandbox === false ? 'none' : status.sandbox_name || 'default';
 const sessionWhen = (entry) => relativeTime(entry.last_user_message_at || entry.updated_at);
 const bySectionThenRecent = (a, b) => (a.active !== b.active ? (a.active ? -1 : 1) : byRecent(a, b));
 const startOfDay = (d, days = 0) => new Date(d.getFullYear(), d.getMonth(), d.getDate() - days).getTime();
@@ -277,6 +280,8 @@ class App {
       draftMode: 'write',
       draftModel: localStorage.getItem(STORAGE.model) || null,
       draftEffort: localStorage.getItem(STORAGE.effort) || null,
+      draftSandbox: null, // pre-session profile (null = the host's default)
+      draftUseSandbox: null, // pre-session container override (null = profile's)
       attachments: [],
       diff: null,
       diffOpen: false,
@@ -438,6 +443,7 @@ class App {
       throw error;
     }
     if (this.draftModel && !this.config.models.some((m) => m.name === this.draftModel)) this.draftModel = null;
+    if (!this.config.sandboxes.some((s) => s.name === this.draftSandbox)) this.draftSandbox = null;
     this.renderStatus();
     this.renderInfo();
   }
@@ -1875,12 +1881,15 @@ class App {
     // (pre-session mode and workspace) and the pushed listing row, so the
     // model/context fields are the server's numbers either way.
     const pending = this.sessions.find((entry) => entry.name === this.session) || null,
-      draft = this.config?.draft || {};
+      draft = this.config?.draft || {},
+      profile = this.config?.sandboxes?.find((s) => s.name === this.draftSandbox);
     return {
       ...draft,
       state: pending?.state === 'compacting' ? 'compacting' : pending && !['idle', 'saved'].includes(pending.state) ? 'running' : 'idle',
       mode: this.draftMode,
       cot_strength: this.draftEffort || draft.cot_strength || 'auto',
+      sandbox_name: this.draftSandbox || draft.sandbox_name,
+      use_sandbox: this.draftUseSandbox ?? (this.draftSandbox ? (profile?.use_sandbox ?? true) : draft.use_sandbox),
       workspace: pending?.workspace || this.startWorkspace(),
       clients_attached: pending?.clients_attached || 0,
       view: { diff_scope: this.diffScope },
@@ -1931,6 +1940,15 @@ class App {
             : 'plan (read-only) mode — click to switch to write',
         on: { click: () => this.toggleMode() },
       }),
+      el('button', {
+        class: 'sandbox', type: 'button',
+        dataset: { sandbox: status.use_sandbox === false ? 'none' : 'on' },
+        text: `sandbox ${sandboxLabel(status)}`,
+        title: status.use_sandbox === false
+          ? 'tools run unsandboxed on the host — click to choose a sandbox'
+          : `sandbox ${sandboxLabel(status)} — click to change`,
+        on: { click: () => this.pickSandbox() },
+      }),
       el(
         'span',
         { class: 'ctx', title: `context ${formatTokens(used)} of ${formatTokens(max)}` },
@@ -1946,6 +1964,7 @@ class App {
       label,
       status.model_name,
       status.mode,
+      `sandbox ${sandboxLabel(status)}`,
       `ctx ${formatTokens(used)}/${formatTokens(max)}`,
       `in ${formatTokens(totalIn)} · out ${formatTokens(totalOut)}`,
       status.workspace,
@@ -1964,7 +1983,7 @@ class App {
       ['model', `${label || '—'}${status.model_name ? ` (${status.model_name})` : ''}`],
       ['effort', effort],
       ['mode', status.mode],
-      ['sandbox', status.use_sandbox === false ? 'off' : status.sandbox_name || '—'],
+      ['sandbox', sandboxLabel(status)],
       [
         'tokens',
         `in ${formatTokens(status.usage_total?.input_tokens || 0)} · out ${formatTokens(status.usage_total?.output_tokens || 0)}`,
@@ -2679,6 +2698,8 @@ class App {
       workspace: this.startWorkspace() || undefined,
       model: this.draftModel || undefined,
       cot_strength: this.draftEffort || undefined,
+      sandbox: this.draftSandbox || undefined,
+      use_sandbox: this.draftUseSandbox ?? undefined,
       view: { diff_scope: this.diffScope },
     };
     try {
@@ -2687,6 +2708,8 @@ class App {
       localStorage.removeItem(STORAGE.model);
       this.draftEffort = null;
       localStorage.removeItem(STORAGE.effort);
+      this.draftSandbox = null;
+      this.draftUseSandbox = null;
       this.attach(summary.name);
       if (this.draftMode !== 'write') this.postCommand({ type: 'set_mode', mode: this.draftMode });
       this.draftMode = 'write';
@@ -2913,22 +2936,30 @@ class App {
 
   async pickSandbox() {
     if (this.busyRefusal()) return;
-    if (!this.config) {
-      this.addLine('/sandbox: no config from the host yet', 'warn');
-      return;
-    }
-    if (!this.session) {
-      this.addLine('/sandbox: send a message first — the profile is per session', 'warn');
-      return;
-    }
-    const current = this.viewStatus.sandbox_name;
-    const rows = this.config.sandboxes.map((sandbox) => ({
-      id: sandbox.name,
-      label: sandbox.name,
-      current: sandbox.name === current,
+    if (!this.config) return this.addLine('/sandbox: no config from the host yet', 'warn');
+    const status = this.viewStatus;
+    const rows = this.config.sandboxes.map((s) => ({
+      id: s.name, label: s.name,
+      current: status.use_sandbox !== false && s.name === status.sandbox_name,
+      detail: s.use_sandbox === false ? 'configured unsandboxed' : '',
     }));
-    const choice = await showPicker({ title: 'Sandbox profile', text: 'Applies when the session is idle.', rows });
-    if (choice) this.postCommand({ type: 'set_sandbox', name: choice });
+    rows.push({ id: SANDBOX_NONE, label: 'none', current: status.use_sandbox === false,
+      detail: 'run tools unsandboxed on the host' });
+    const choice = await showPicker({
+      title: this.session ? 'Sandbox profile' : 'Sandbox for the new session',
+      text: this.session ? 'Applies when the session is idle.' : '', rows,
+    });
+    if (!choice) return;
+    if (this.session) {
+      return this.postCommand(choice === SANDBOX_NONE
+        ? { type: 'set_sandbox', use_sandbox: false }
+        : { type: 'set_sandbox', name: choice });
+    }
+    // Draft chat: the first message carries these choices into the request.
+    if (choice === SANDBOX_NONE) this.draftUseSandbox = false;
+    else Object.assign(this, { draftSandbox: choice, draftUseSandbox: null });
+    this.renderStatus();
+    this.renderInfo();
   }
 
   filterCommand(arg) {

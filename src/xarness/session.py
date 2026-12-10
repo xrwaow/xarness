@@ -1406,14 +1406,20 @@ class Session:
         return CommandResult()
 
     async def _cmd_set_sandbox(self, command: protocol.SetSandbox) -> CommandResult:
-        """Switch this session's sandbox profile (idle only): the shell
-        restarts, all subscribers get a Notice, and the change is saved in
-        the session file — not in the config file."""
-        name, settings = self._resolve_sandbox_profile(command.name)
+        """Switch the sandbox profile and/or container mode (idle only)."""
+        if command.name is None and command.use_sandbox is None:
+            raise SessionError("set_sandbox needs a profile name or use_sandbox")
+        if command.name is None:
+            name, settings = self.sandbox.name, self.sandbox.settings
+            if settings is None:
+                raise SessionError("this session has no sandbox settings")
+        else:
+            name, settings = self._resolve_sandbox_profile(command.name)
+        if command.use_sandbox is not None:
+            settings = settings.model_copy(update={"use_sandbox": command.use_sandbox})
         await self._apply_sandbox_settings(name, settings)
-        self._emit_notice(
-            f"sandbox switched to {name!r} — the persistent shell restarted"
-        )
+        state = f"switched to {name!r}" if settings.use_sandbox else "turned off"
+        self._emit_notice(f"sandbox {state} — the persistent shell restarted")
         return CommandResult()
 
     def _validate_model(self, name: str) -> ProviderProfile:

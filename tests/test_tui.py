@@ -2526,6 +2526,104 @@ class DraftStatusTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn("other-model:high", str(bar.render()))
 
 
+class SandboxStatusTest(unittest.IsolatedAsyncioTestCase):
+    """The footer's sandbox chip and the draft's pre-session choice."""
+
+    @staticmethod
+    def _status(**extra) -> Status:
+        return Status(
+            state="idle", session_name="s1", workspace="/tmp/ws",
+            mode="write", model_name="m", model_id="m",
+            sandbox_name="default", use_sandbox=True, **extra,
+        )
+
+    @staticmethod
+    async def _config() -> protocol.ConfigInfo:
+        return protocol.ConfigInfo(
+            models=[dict(_model_info(), name="glm-flash")],
+            sandboxes=[{"name": "default"}, {"name": "offline", "use_sandbox": False}],
+            presets=["default"], default_model="glm-flash", default_sandbox="default",
+        )
+
+    @staticmethod
+    def _chooser(choice: str):
+        async def pick(names, *, current=None, title="", options=None):
+            return choice
+        return pick
+
+    async def test_chip_after_mode_opens_picker_and_live_none(self) -> None:
+        from textual.widgets import OptionList
+
+        from xarness.tui.list_picker import SANDBOX_NONE, ListPicker
+        from xarness.tui.widgets import StatusBar
+
+        client = FakeClient(Snapshot(page={"messages": []}, status=self._status()))
+        app = make_app(client)
+        async with run_app(app) as pilot:
+            bar = app.query_one("#status-bar", StatusBar)
+            plain = str(bar.render())
+            self.assertIn("· write · sandbox default", plain)
+            self.assertLess(plain.index("write"), plain.index("sandbox"))
+
+            await pilot.click("#status-bar", offset=(bar.sandbox_col + 1, 0))
+            await pilot.pause()
+            await pilot.pause()
+            self.assertIsInstance(app.screen, ListPicker)
+            options = app.screen.query_one("#picker-list", OptionList)
+            self.assertEqual([o.id for o in options.options], ["default", SANDBOX_NONE])
+            options.focus()
+            options.highlighted = 1
+            await pilot.press("enter")
+            await pilot.pause()
+            self.assertEqual(
+                [(c.type, c.name, c.use_sandbox)
+                 for _, c in client.commands if c.type == "set_sandbox"],
+                [("set_sandbox", None, False)],
+            )
+
+    async def test_draft_picks_profile_or_none_and_carries_them(self) -> None:
+        from xarness.tui.list_picker import SANDBOX_NONE
+
+        client = FakeClient(make_snapshot())
+        client.config = self._config
+        captured = []
+
+        async def create_session(request):
+            captured.append(request)
+            return SessionSummary(name="s-new", state="idle", active=True)
+
+        client.create_session = create_session
+        app = make_app(client, session_name=None, config_path=None)
+        async with run_app(app) as pilot:
+            await pilot.pause()
+            bar = app.query_one("#status-bar")
+            self.assertIn("sandbox default", str(bar.render()))
+
+            app._pick = self._chooser(SANDBOX_NONE)
+            await app._pick_sandbox().wait()
+            await pilot.pause()
+            self.assertFalse(app.draft_request.use_sandbox)
+            self.assertIn("sandbox none", str(bar.render()))
+            self.assertEqual([c for _, c in client.commands if c.type == "set_sandbox"], [])
+
+            app._pick = self._chooser("offline")
+            await app._pick_sandbox().wait()
+            await pilot.pause()
+            self.assertEqual(
+                (app.draft_request.sandbox, app.draft_request.use_sandbox),
+                ("offline", None),
+            )
+            # "offline" is configured unsandboxed, so the chip says none.
+            self.assertFalse(app.view_status.use_sandbox)
+            self.assertIn("sandbox none", str(bar.render()))
+
+            self.assertTrue(await app._ensure_session())
+            await pilot.pause()
+            self.assertEqual(
+                (captured[0].sandbox, captured[0].use_sandbox), ("offline", None))
+            self.assertIsNone(app.draft_request.sandbox)
+
+
 class ReplayShimmerAndTimingTest(unittest.IsolatedAsyncioTestCase):
     """Reloaded history must mount no shimmer at all (the block arrives
     settled), and the persisted per-turn timing line must render."""

@@ -653,10 +653,14 @@ Config is JSON at `~/.config/xarness/config.json`. The layout is sectioned:
   switches it live.
 
 Switch model/sandbox at runtime with `/model` and `/sandbox`; they write the
-choice back as the default preset/model. Settings — model, mode, effort and
-sandbox — are idle-only: while a turn is generating (or the history is
-compacting) they are refused, so the running turn keeps the tools and profile
-it started with.
+choice back as the default preset/model. The sandbox picker (also the chip
+after the mode in the TUI footer) lists every configured profile plus
+`none`, which runs the tools unsandboxed on the host. In a draft chat, before
+the first message starts a session, the model/effort/mode/sandbox choices are
+remembered locally and ride out on the create request. Settings — model,
+mode, effort and sandbox — are idle-only: while a turn is generating (or the
+history is compacting) they are refused, so the running turn keeps the tools
+and profile it started with.
 
 ## Run
 
@@ -780,8 +784,9 @@ host first and keeps the cache only for when the host is away.
 It covers what the TUI does: streaming answers and reasoning, expandable
 tool rows, the ask/approve prompt, session list and switching, interrupt
 (`Esc` twice, or the **Stop** button), every slash command, the
-diff/accept/reject bar, plan/write mode, model and sandbox pickers, `@` file
-mentions, image attachments and the status line. Opening the bare address
+diff/accept/reject bar, plan/write mode, model and sandbox pickers (the
+sandbox one also works in a draft, with `none` for unsandboxed tools), `@`
+file mentions, image attachments and the status line. Opening the bare address
 lands on a **home screen**: what is running, the recent sessions, and the
 folders a new one can start in; the topbar names the folder the first
 message will use, and `/new` returns there. `#s=<name>` opens a session
@@ -869,7 +874,7 @@ time:
 | --- | --- |
 | `/tools` | Browse the effective tools and manage MCP servers (enable/disable servers and tools, add a server) |
 | `/model` | Choose the model profile (idle only) |
-| `/sandbox` | Choose this session's sandbox profile (idle only) |
+| `/sandbox` | Choose this session's sandbox profile, or `none` to run unsandboxed (idle only; also available before the first message) |
 | `/filter add <path>` / `/filter remove <path>` / `/filter list` | Add or remove a workspace path excluded from the sandbox mounts |
 | `/sessions` | Resume a previous session of this workspace; a subagent (`agent-N`) is listed only when you open the picker from its parent's family, and a group stays together and moves to the live section when any member is live |
 | `/mode` | Switch between plan (read-only) and write mode (idle only) |
