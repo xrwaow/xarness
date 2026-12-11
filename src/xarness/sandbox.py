@@ -32,7 +32,7 @@ if TYPE_CHECKING:
 
 # Runtime import: RefSpec validation and the sandbox must agree on the
 # canonical refs path.
-from .config import REFS_ANCHOR
+from .config import REFS_ANCHOR, validate_ref_mount
 from .gitwork import git_shim_script
 
 # Per-command default when neither the sandbox profile's default_timeout nor
@@ -101,24 +101,10 @@ def bind_ref(
             alias = "-".join(host_path.parts[-depth:])
     if mount is None:
         mount = f"{REFS_ANCHOR}/{alias}"
-    mount = mount.strip()
-    if mount.startswith("/"):
-        # Absolute mounts are only the canonical refs area (see REFS_ANCHOR);
-        # a ref must never shadow /usr, /etc, the workspace or the caches.
-        mount = posixpath.normpath(mount)
-        if mount == REFS_ANCHOR or not mount.startswith(REFS_ANCHOR + "/"):
-            raise ValueError(
-                f"absolute ref mount must be below {REFS_ANCHOR}/: {mount!r}"
-            )
     else:
-        mount = mount.strip("/")
-        if not mount or ".." in Path(mount).parts:
-            raise ValueError(f"invalid ref mount point: {mount!r}")
-        if mount in (".", ".git") or mount.startswith(".git/"):
-            # '.' would mount over the workspace root; '.git' would shadow
-            # the harness's read-only git bind (the git guard assumes that
-            # mount stays ro).
-            raise ValueError(f"ref mount point {mount!r} is not allowed")
+        mount = validate_ref_mount(mount)
+        if mount is None:
+            raise ValueError("invalid ref mount point: empty")
     ref = ContainerRef(host=host_path, mount=mount, read_only=read_only)
     refs[alias] = ref
     return ref
@@ -271,12 +257,6 @@ def _etc_skeleton() -> Path:
     )
     atexit.register(shutil.rmtree, root, True)
     return root
-
-
-def cleanup_mount_dirs_now() -> None:
-    """Best-effort removal of the empty mountpoint dirs a session created
-    (called when a sandbox session closes; leftovers retry at exit)."""
-    _cleanup_mount_dirs()
 
 
 def sandbox_cache_root() -> Path:
@@ -520,16 +500,19 @@ class SandboxConfig:
             return str(self.workspace / norm) if norm != "." else str(self.workspace)
         return _WORKSPACE if norm == "." else f"{_WORKSPACE}/{norm}"
 
+    def _workspace_cache_dir(self, sub: str) -> Path:
+        return sandbox_cache_root() / sub / hashlib.sha1(
+            str(self.workspace).encode(),
+        ).hexdigest()[:12]
+
     def sandbox_venv(self) -> Path:
         """Host dir bound over ``<workspace>/.venv`` (the uv project
         environment, keyed by the workspace path — see _cache_binds_and_env)."""
-        return sandbox_cache_root() / "venvs" / hashlib.sha1(
-            str(self.workspace).encode()).hexdigest()[:12]
+        return self._workspace_cache_dir("venvs")
 
     def sandbox_scratch(self) -> Path:
         """Host dir bound at ``/tmp``, keyed by workspace like sandbox_venv."""
-        return sandbox_cache_root() / "tmp" / hashlib.sha1(
-            str(self.workspace).encode()).hexdigest()[:12]
+        return self._workspace_cache_dir("tmp")
 
     def host_path(self, path: str) -> Path | None:
         """Host path for a path the tools run against, or None when this
@@ -1064,11 +1047,16 @@ class SandboxSession:
         if default_timeout is not None:
             self.default_timeout = default_timeout
 
-    async def _ensure_started(self) -> None:
-        argv = self._config.build_argv(["/bin/sh"])
+    def _shell_key(self) -> tuple[list[str], bool]:
         # The shim only affects the unsandboxed shell's env, not its argv;
         # in a container the argv already names it on PATH.
-        key = (argv, not self._config.use_sandbox and self._config.git_shim)
+        return (
+            self._config.build_argv(["/bin/sh"]),
+            not self._config.use_sandbox and self._config.git_shim,
+        )
+
+    async def _ensure_started(self) -> None:
+        key = self._shell_key()
         if self._proc is not None and self._proc.returncode is None:
             if self._argv == key:
                 return
@@ -1077,14 +1065,14 @@ class SandboxSession:
             await self.close()
             # close() drops the empty mountpoint dirs it created in the
             # worktree, so the argv has to be rebuilt after it.
-            argv = self._config.build_argv(["/bin/sh"])
-            key = (argv, not self._config.use_sandbox and self._config.git_shim)
+            key = self._shell_key()
         self._argv = key
+        argv, host_shim = key
         # Container mode sets PYTHONUNBUFFERED via --setenv (--clearenv drops
         # an inherited value); unsandboxed mode has no bwrap, so hand it to
         # the shell's own environment.
         env = {**os.environ, "PYTHONUNBUFFERED": "1"}
-        if not self._config.use_sandbox and self._config.git_shim:
+        if host_shim:
             # Unsandboxed mode has no container PATH to rewrite from the
             # inside, so prepend the same read-only git shim here: both modes
             # then enforce one policy, at execution time.
@@ -1214,7 +1202,7 @@ class SandboxSession:
         running command (and its children) immediately instead of waiting
         for the shell to exit cleanly."""
         if self._proc is None:
-            cleanup_mount_dirs_now()
+            _cleanup_mount_dirs()
             return
         try:
             if self._proc.stdin:
@@ -1230,7 +1218,7 @@ class SandboxSession:
             self._proc = None
             # bwrap has torn down its tmpfs/bind mounts by now; drop the
             # empty mountpoint dirs it created in the worktree.
-            cleanup_mount_dirs_now()
+            _cleanup_mount_dirs()
 
 
 @dataclass
@@ -1261,6 +1249,23 @@ class SandboxRuntime:
             shell=SandboxSession(config, default_timeout=settings.default_timeout),
             name=name, settings=settings,
         )
+
+    @classmethod
+    def open(
+        cls, workspace: Path, settings: SandboxSettings | None,
+        repo: WorkspaceState | None, *, name: str | None = None,
+        extra_refs: Iterable[str | RefSpec] | None = None,
+    ) -> SandboxRuntime:
+        """Build a runtime, degrading cleanly to tools-disabled when bwrap is
+        unavailable or settings are absent."""
+        if settings is None:
+            return cls(name=name)
+        try:
+            return cls.make(
+                workspace, settings, repo, name=name, extra_refs=extra_refs,
+            )
+        except SandboxUnavailable:
+            return cls(name=name, settings=settings)
 
     @property
     def use_sandbox(self) -> bool:

@@ -106,6 +106,61 @@ async def _make_session(host: Host, tmp_path, script) -> str:
     return session.name
 
 
+def test_draft_session_is_unlisted_until_first_message(tmp_path) -> None:
+    """A draft session (draft=True) is hosted so every slash command (/tools,
+    /diff, /mode, /filter, /model, /sandbox) uses the exact same endpoints,
+    yet stays unlisted and unpersisted until its first SendMessage promotes
+    it."""
+
+    async def go():
+        host = make_host(tmp_path)
+        ws = tmp_path / "ws"
+        ws.mkdir()
+        # Draft sessions must also work even when the configured model has no
+        # API key yet — only SendMessage needs the key.
+        host.config_path.write_text(json.dumps({
+            "models": {
+                "remote": {
+                    "base_url": "https://example.invalid/v1",
+                    "api_key_env": "MISSING_TEST_KEY_FOR_DRAFT",
+                    "model_id": "m",
+                },
+            },
+            "presets": {"default": {"model": "remote"}},
+        }))
+        request = protocol.CreateSessionRequest(
+            workspace=str(ws), draft=True, mode="plan",
+        )
+        draft = await host.create_session(request)
+        assert draft.draft is True
+        assert draft.mode == "plan"
+        assert await host.list_sessions() == []
+        assert host.stats().sessions == []
+        assert host.workspaces() == []
+        assert session_store.load_meta(draft.name) is None
+        # /tools and settings commands work on the draft without an API key.
+        await draft.tools_info()
+        await draft.execute(protocol.SetMode(mode="write"))
+        assert draft.mode == "write"
+        # Sending a message still requires the API key and does not promote on error.
+        with pytest.raises(SessionError, match="MISSING_TEST_KEY_FOR_DRAFT"):
+            await draft.execute(SendMessage(text="hi"))
+        assert draft.draft is True
+        assert await host.list_sessions() == []
+        # Once a client/key is present, SendMessage promotes the draft.
+        draft.api_key = "test-key"
+        draft._client = FakeClient([[ContentDelta(text="ok"), RoundComplete()]])
+        await draft.execute(SendMessage(text="hi"))
+        await draft.wait_idle()
+        assert draft.draft is False
+        listed = await host.list_sessions()
+        assert [s.name for s in listed] == [draft.name]
+        assert session_store.load_meta(draft.name) is not None
+        await draft.stop()
+
+    asyncio.run(go())
+
+
 def test_create_session_creates_missing_workspace(tmp_path) -> None:
     """A workspace path that doesn't exist yet is created (mkdir -p), not
     refused — starting a session on a brand-new directory is normal."""
@@ -129,11 +184,10 @@ def test_create_session_creates_missing_workspace(tmp_path) -> None:
     asyncio.run(go())
 
 
-def test_workspace_diff_needs_no_session(tmp_path, monkeypatch) -> None:
-    """A draft chat's /diff: tracking is per repo root, so the workspace
-    endpoint answers with the same payload a session's /diff would — and
-    the rows are labelled for no viewer (nothing is ``mine`` before a
-    session exists)."""
+def test_draft_session_diff_labels_rows_for_no_viewer(tmp_path, monkeypatch) -> None:
+    """A draft session's /diff uses the regular session diff endpoint while
+    labelling rows for no viewer (nothing is ``mine`` before a session has
+    sent a message)."""
 
     async def go():
         host = make_host(tmp_path)
@@ -170,36 +224,30 @@ def test_workspace_diff_needs_no_session(tmp_path, monkeypatch) -> None:
             state.file_diff = fake_text
             monkeypatch.setattr(host_mod, "open_workspace", fake_open)
             async with _unix_http(host.unix_socket) as http:
-                whole = await http.get(
-                    "/v1/workspaces/diff", params={"workspace": str(ws)},
+                created = await http.post(
+                    "/v1/sessions", json={"workspace": str(ws), "draft": True},
                 )
+                assert created.status_code == 201, created.text
+                name = created.json()["name"]
+                whole = await http.get(f"/v1/sessions/{name}/diff")
                 per_file = await http.get(
-                    "/v1/workspaces/diff",
-                    params={"workspace": str(ws), "path": "a.txt"},
+                    f"/v1/sessions/{name}/diff", params={"path": "a.txt"},
                 )
-                scoped = await http.get(
-                    "/v1/workspaces/diff",
-                    params={"workspace": str(ws), "scope": "mine"},
+                await http.post(
+                    f"/v1/sessions/{name}/commands",
+                    json={"type": "set_view_state", "view": {"diff_scope": "mine"}},
                 )
-                missing = await http.get(
-                    "/v1/workspaces/diff",
-                    params={"workspace": str(tmp_path / "nope")},
-                )
+                scoped = await http.get(f"/v1/sessions/{name}/diff")
             assert whole.status_code == 200, whole.text
             assert whole.json()["tracking"] is True
             assert whole.json()["files"][0]["path"] == "a.txt"
             assert whole.json()["text"] == ""
             assert per_file.status_code == 200, per_file.text
             assert per_file.json()["text"] == "diff for a.txt"
-            # The chip's scope rides the query, exactly as it does on a
-            # session's /diff.
             assert scoped.status_code == 200, scoped.text
             assert seen_scopes == ["all", "all", "mine"]
-            # A workspace that isn't there is no error: just nothing tracked.
-            assert missing.status_code == 200, missing.text
-            assert missing.json()["tracking"] is False
-            # Nothing was created or hosted: the panel needs no session.
-            assert host.sessions == {}
+            # Unlisted while still a draft.
+            assert await host.list_sessions() == []
         finally:
             task.cancel()
 
@@ -2118,8 +2166,8 @@ def test_tracking_failure_does_not_block_session_start(tmp_path) -> None:
 
 
 def test_draft_rebaseline_totals_come_from_the_rows(tmp_path, monkeypatch) -> None:
-    """A draft /accept or /reject has no session: its notice sums the diff
-    rows, the same number a session's command reports."""
+    """A draft session's /accept or /reject emits the same row-summed notice
+    as a started session."""
     class FakeState:
         root = tmp_path / "ws"
 
@@ -2137,15 +2185,25 @@ def test_draft_rebaseline_totals_come_from_the_rows(tmp_path, monkeypatch) -> No
     async def go():
         host = make_host(tmp_path)
         (tmp_path / "ws").mkdir()
-        monkeypatch.setattr(host, "open_workspace",
-                            lambda workspace: _resolved(FakeState()))
+        monkeypatch.setattr(
+            host, "open_workspace",
+            lambda workspace, **kw: _resolved(FakeState()),
+        )
         monkeypatch.setattr(host, "notify_workspace", lambda state: None)
-        accepted = await host.workspace_rebaseline(
-            str(tmp_path / "ws"), accept=True)
-        rejected = await host.workspace_rebaseline(
-            str(tmp_path / "ws"), accept=False)
-        assert "+2 -1" in accepted.notice
-        assert "+2 -1" in rejected.notice
+        draft = await host.create_session(protocol.CreateSessionRequest(
+            workspace=str(tmp_path / "ws"), draft=True,
+        ))
+        _, queue = draft.subscribe()
+        await draft.execute(protocol.Accept())
+        await draft.execute(protocol.Reject())
+        notices = []
+        while not queue.empty():
+            ev = queue.get_nowait()
+            if ev.type == "notice":
+                notices.append(ev.text)
+        assert any("+2 -1" in n and "accepted" in n for n in notices)
+        assert any("+2 -1" in n and "reverted" in n for n in notices)
+        await draft.stop()
 
     asyncio.run(go())
 

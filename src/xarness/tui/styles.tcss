@@ -190,7 +190,8 @@ DiffSummary.expanded #diff-panel {
 /* The scope chip: one click target on the summary line, always reading
    ``agent``. Its two-tone label is baked into rich spans (accent + muted),
    so the chip itself only carries the shared chrome. It underlines on its
-   own hover, so the whole summary bar does not underline with it. */
+   own hover alone — hovering the rest of the line leaves it plain (see the
+   .hovered rule below) — so the whole summary bar never underlines with it. */
 .diff-filter {
     width: auto;
     height: 1;
@@ -210,17 +211,16 @@ DiffSummary.expanded #diff-panel {
 
 /* A hovered row underlines ALL of its text: the row gets .hovered from
    DiffSummary.on_mouse_move (:hover only reaches one cell), and text-style
-   inherits into the cells. The summary line is one such row — its chip keeps
-   its italic/bold face while it underlines with the rest. */
-#diff-summary-row.hovered > Static,
+   inherits into the cells. The summary line is one such row, but only its
+   label and totals are listed here: the scope chip is left out, so it
+   underlines under the pointer itself (its own :hover rule above) and never
+   because the rest of the line is hovered. */
+#diff-summary-row.hovered > #diff-summary-add,
+#diff-summary-row.hovered > #diff-summary-del,
 .diff-row:hover,
 .diff-row.hovered,
 .diff-row.hovered > Static {
     text-style: underline;
-}
-
-#diff-summary-row.hovered > .diff-filter {
-    text-style: italic bold underline;
 }
 
 #diff-summary-row.hovered > #diff-summary-text {
@@ -258,7 +258,16 @@ DiffSummary.expanded #diff-body {
 }
 
 #diff-files {
+    /* Capped: past 16 rows the list scrolls under the summary line instead of
+       growing the panel off the top of the screen (the scrollbar visual stays
+       hidden app-wide; the wheel scrolls it, and DiffSummary keeps the active
+       row in view). */
     height: auto;
+    max-height: 16;
+    overflow-y: auto;
+    /* Textual shows a spurious horizontal scrollbar on scroll containers
+       even with no horizontal overflow; names ellipsize instead. */
+    overflow-x: hidden;
 }
 
 /* One click target in the list: a file row or an ignored-path group row. */

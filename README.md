@@ -390,7 +390,10 @@ changed (`Edited 2 files +26 -0`); click it to expand a per-file list
 (`name  [new]  [2]  agent  +N -M`), and click a row to read that
 file's unified diff. The expanded panel grows upward over the conversation
 (chat unmoved, summary line as its header) and never covers the input; the
-`/` and `@` lists open the same way, so typing never scrolls the chat. A
+`/` and `@` lists open the same way, so typing never scrolls the chat. Past
+16 rows the file list scrolls under the summary line instead of pushing the
+panel off the top of the screen (the wheel scrolls it; the arrow keys move
+the highlight and keep it in view). A
 row's numbers are always the patch it opens. The count between the name and
 the badge is how many sessions wrote the file, and the `agent` badge credits
 one of them — the last writer on a row that adds every session's edits up
@@ -414,12 +417,14 @@ The right of the summary line carries one chip reading `agent`; clicking
 it cycles the scope. With every session included the `age` is
 accent-colored and the `nt` dimmed; scoped to this session the whole word
 is accent-colored (see "One file, several agents" above for what each scope
-reports). The host builds the rows for the saved scope, so flipping the
-chip refetches the summary. The selection is saved with the session (not in
-the config file), so reopening it — later in this run or after a restart —
-shows the same scope, with a chip clicked in a draft carrying over to the
-session it starts. The chip stays a view filter: `/diff <path>`, `/accept`,
-`/reject` and the panel label's file count still see everything pending.
+reports). The chip underlines only under the pointer itself, never because
+the rest of the summary line is hovered. The host builds the rows for the
+saved scope, so flipping the chip refetches the summary. The selection is
+saved with the session (not in the config file), so reopening it — later in
+this run or after a restart — shows the same scope, with a chip clicked in
+a draft carrying over to the session it starts. The chip stays a view
+filter: `/diff <path>`, `/accept`, `/reject` and the panel label's file
+count still see everything pending.
 
 Tracking belongs to the workspace, not a session, so a draft (right after
 `/new`) can show `/diff` too: the panel reads the workspace's pending
@@ -872,7 +877,7 @@ time:
 
 | Command | Action |
 | --- | --- |
-| `/tools` | Browse the effective tools and manage MCP servers (enable/disable servers and tools, add a server) |
+| `/tools` | Browse the effective tools and manage MCP servers (enable/disable servers and tools, add a server; also before the first message) |
 | `/model` | Choose the model profile (idle only) |
 | `/sandbox` | Choose this session's sandbox profile, or `none` to run unsandboxed (idle only; also available before the first message) |
 | `/filter add <path>` / `/filter remove <path>` / `/filter list` | Add or remove a workspace path excluded from the sandbox mounts |

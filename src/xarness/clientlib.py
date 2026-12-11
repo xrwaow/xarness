@@ -88,41 +88,30 @@ class XarnessClient:
         self._http = http
 
     async def _send(
-        self, request: httpx.Request, *, stream: bool,
-    ) -> httpx.Response:
-        """Send one built request, folding transport errors into ClientError.
-
-        ``stream`` skips the wrap: the SSE reader owns its reconnect loop
-        and needs the raw httpx error."""
-        try:
-            return await self._http.send(request, stream=stream)
-        except httpx.HTTPError as exc:
-            if stream:
-                raise
-            raise ClientError(str(exc) or type(exc).__name__) from exc
-
-    async def _request(
         self, method: str, path: str, *, stream: bool = False, **kwargs: Any,
     ) -> httpx.Response:
         """Send one request; on a dead/unreachable socket, respawn the host
         and retry once.
 
-        The host exits when nothing is active (grace) — a client sitting on
-        a draft screen can outlive it, and the next request must
-        transparently bring the host back instead of surfacing a raw
-        ConnectError. ``stream=True`` connects here (unlike httpx.stream(),
-        whose request only goes out at __aenter__), so the retry covers SSE
-        too."""
+        ``stream=True`` keeps raw ``httpx.HTTPError`` propagating (the SSE
+        reader owns its reconnect loop); non-streaming requests fold transport
+        failures into :class:`ClientError`."""
         request = self._http.build_request(method, path, **kwargs)
-        try:
-            return await self._http.send(request, stream=stream)
-        except httpx.ConnectError:
-            await ensure_host()
-            return await self._send(request, stream=stream)
-        except httpx.HTTPError as exc:
-            if stream:
-                raise
-            raise ClientError(str(exc) or type(exc).__name__) from exc
+        for attempt in range(2):
+            try:
+                return await self._http.send(request, stream=stream)
+            except httpx.ConnectError:
+                if attempt == 0:
+                    await ensure_host()
+                    continue
+                if stream:
+                    raise
+                raise ClientError("connection failed") from None
+            except httpx.HTTPError as exc:
+                if stream:
+                    raise
+                raise ClientError(str(exc) or type(exc).__name__) from exc
+        raise AssertionError("unreachable")
 
     @classmethod
     async def connect_unix(
@@ -233,49 +222,12 @@ class XarnessClient:
 
     @staticmethod
     def _diff_params(path: str | None, author: str | None) -> dict[str, str]:
-        """The row-selecting query both /diff endpoints share (httpx would
-        send an unset one as an empty string, not omit it)."""
+        """The row-selecting query /diff uses (httpx would send an unset one
+        as an empty string, not omit it)."""
         return {
             key: value for key, value in (("path", path), ("author", author))
             if value
         }
-
-    async def workspace_diff(
-        self, workspace: str, path: str | None = None,
-        author: str | None = None, scope: protocol.DiffScope = "all",
-    ) -> protocol.DiffInfo:
-        """A workspace's pending changes with no session attached (a draft
-        chat's /diff): tracking is per repo root."""
-        return await self._get(
-            "/v1/workspaces/diff",
-            params={
-                "workspace": workspace, "scope": scope,
-                **self._diff_params(path, author),
-            },
-            model=protocol.DiffInfo,
-        )
-
-    async def _workspace_rebaseline(
-        self, workspace: str, accept: bool,
-    ) -> protocol.WorkspaceRebaselineResult:
-        """A draft chat's /accept or /reject, with no session to attach to:
-        tracking is per repo root."""
-        return await self._post(
-            "/v1/workspaces/accept" if accept else "/v1/workspaces/reject",
-            {"workspace": workspace}, model=protocol.WorkspaceRebaselineResult,
-        )
-
-    async def workspace_accept(
-        self, workspace: str,
-    ) -> protocol.WorkspaceRebaselineResult:
-        """Lock in the workspace's pending changes without creating a session."""
-        return await self._workspace_rebaseline(workspace, accept=True)
-
-    async def workspace_reject(
-        self, workspace: str,
-    ) -> protocol.WorkspaceRebaselineResult:
-        """Discard the workspace's pending changes without creating a session."""
-        return await self._workspace_rebaseline(workspace, accept=False)
 
     # ------------------------------------------------------------------
     # sessions
@@ -415,7 +367,7 @@ class XarnessClient:
     @asynccontextmanager
     async def _stream(self, path: str) -> AsyncIterator[httpx.Response]:
         """One SSE response, closed on every exit path."""
-        response = await self._request(
+        response = await self._send(
             "GET", path, headers={"Accept": "text/event-stream"}, stream=True,
         )
         try:
@@ -521,7 +473,7 @@ class XarnessClient:
         model: type[Any] | None = None, many: bool = False, **kwargs: Any,
     ) -> Any:
         """One typed request: send, check the status, optionally validate."""
-        data = self._json(await self._request(method, path, **kwargs))
+        data = self._json(await self._send(method, path, **kwargs))
         if model is None:
             return data
         return [model.model_validate(item) for item in data] if many \

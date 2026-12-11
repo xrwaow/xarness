@@ -162,7 +162,7 @@ function toolsSheetBody(info, act) {
   if (info.error) return [el('div', { class: 'sheet-note', text: info.error })];
   const nodes = [toolsHead('available tools', info.tools.length)];
   if (!info.tools.length)
-    nodes.push(el('div', { class: 'sheet-note', text: 'no tools yet — send a message to start the session' }));
+    nodes.push(el('div', { class: 'sheet-note', text: 'no tools available — check the sandbox profile' }));
   else {
     const mixed = info.tools.some((tool) => (tool.source || 'builtin') !== 'builtin');
     nodes.push(el('div', { class: 'tools-list', role: 'list' }, ...info.tools.map((tool) => toolItem(tool, mixed))));
@@ -186,6 +186,12 @@ function relativeTime(iso) {
   return minutes < 60 ? `${minutes}m` : `${Math.floor(minutes / 60)}h`;
 }
 const innermostDir = (path) => (path ? path.replace(/\/+$/, '').split('/').pop() || path : '');
+// A path is named by its end: the last segments, with an ellipsis where the
+// rest was — never the /home/you/... prefix that says nothing.
+const tailPath = (path) => {
+  const parts = path.replace(/\/+$/, '').split('/').filter(Boolean);
+  return parts.length > 2 ? `…/${parts.slice(-2).join('/')}` : path;
+};
 const shortName = (name) => (!name ? '' : name.includes('/') ? name.split('/').slice(-2).join('/') : name);
 const byRecent = (a, b) =>
   (Date.parse(b.last_user_message_at || b.updated_at || 0) || 0) -
@@ -268,6 +274,10 @@ class App {
       // snapshot lands (see viewStatus).
       pending: null,
       session: null,
+      // True while `session` is an unlisted draft hosted on the server so
+      // pre-session slash commands use the same session endpoints.
+      isDraft: false,
+      ensuringSession: null,
       config: null,
       sessions: [],
       workspaces: [],
@@ -323,6 +333,10 @@ class App {
       lastNoticeAt: 0,
       homeSig: null,
       sessionNodes: new Map(),
+      // Parent session names whose subagent branch was toggled by the user
+      // (value: true = expanded, false = collapsed). Unlisted parents default
+      // to expanded when live or when any child is live/current, else collapsed.
+      expandedFamilies: new Map(),
       homeNodes: new Map(),
       listAbort: null,
       listLive: false,
@@ -859,6 +873,9 @@ class App {
     this.sessionsSeq += 1;
     this.sessions = sessions;
     this.homeSig = null;
+    // The header title comes from the listing (a session's first message), so
+    // it lands here a moment after the session itself does.
+    this.renderTitle();
     const groups = sessionGroups(sessions);
     this.renderSessions(groups);
     this.renderHome(groups);
@@ -932,11 +949,36 @@ class App {
     if (entry.name === this.session) node.setAttribute('aria-current', 'true');
     else node.removeAttribute('aria-current');
     this.patchRow(node, entry);
+    const dot = node.querySelector('.session-dot');
+    if (dot) dot.dataset.state = entry.state;
     const adds = node.querySelector('.session-meta .adds');
     if (adds) adds.textContent = `+${entry.additions}`;
     const dels = node.querySelector('.session-meta .dels');
     if (dels) dels.textContent = `-${entry.deletions}`;
     return true;
+  }
+
+  /** Whether a parent session's subagent branch is open in the sidebar. */
+  familyExpanded(group) {
+    const rootName = group.root.name;
+    if (this.expandedFamilies.has(rootName)) return this.expandedFamilies.get(rootName);
+    // Open by default when the parent or any subagent is live or currently viewed.
+    if (group.root.active || rootName === this.session) return true;
+    return group.rows.slice(1).some(({ entry }) => entry.active || entry.name === this.session);
+  }
+
+  toggleFamily(rootName) {
+    const family = byId('session-list').querySelector(`.session-family[data-root="${CSS.escape(rootName)}"]`);
+    if (!family) return;
+    const next = family.classList.contains('collapsed');
+    this.expandedFamilies.set(rootName, next);
+    family.classList.toggle('collapsed', !next);
+    const toggle = family.querySelector('.session-sub-toggle');
+    if (toggle) {
+      toggle.setAttribute('aria-expanded', String(next));
+      const count = toggle.dataset.count || '';
+      toggle.title = `${count} subagent${count === '1' ? '' : 's'} — click to ${next ? 'collapse' : 'expand'}`;
+    }
   }
 
   /** The live cells every session row shares (sidebar and home). */
@@ -954,12 +996,29 @@ class App {
     const host = byId('session-list');
     const hasDiff = (entry) => !!(entry.tracking && (entry.additions || entry.deletions));
     const signature = JSON.stringify([
-      groupShape(groups, (entry) => [!!entry.parent_id, entry.workspace, hasDiff(entry)]),
+      groupShape(groups, (entry) => [!!entry.parent_id, entry.title || '', entry.workspace, hasDiff(entry)]),
       // the bucket changes at midnight even when the membership does not
       groups.map((group) => sessionBucket(group.root)),
     ]);
     if (host.dataset.signature === signature) {
       for (const entry of this.sessions) this.updateSessionRow(entry);
+      // Keep parent subagent-toggle live badges in sync with child states,
+      // and auto-expand if the user attached to a collapsed child.
+      for (const group of groups) {
+        if (group.rows.length <= 1) continue;
+        const family = host.querySelector(`.session-family[data-root="${CSS.escape(group.root.name)}"]`);
+        if (!family) continue;
+        const toggle = family.querySelector('.session-sub-toggle');
+        if (toggle) {
+          const liveKids = group.rows.slice(1).some(({ entry }) => entry.state === 'running' || entry.state === 'compacting' || entry.state === 'waiting' || entry.state === 'ask');
+          toggle.dataset.live = String(liveKids);
+        }
+        if (family.classList.contains('collapsed') && group.rows.slice(1).some(({ entry }) => entry.name === this.session)) {
+          family.classList.remove('collapsed');
+          this.expandedFamilies.set(group.root.name, true);
+          if (toggle) toggle.setAttribute('aria-expanded', 'true');
+        }
+      }
       return;
     }
     host.dataset.signature = signature;
@@ -986,12 +1045,27 @@ class App {
       if (!headed) head.appendChild(this.newChatButton());
       headed = true;
       host.appendChild(head);
-      for (const group of items)
-        for (const { entry, depth } of group.rows) {
-          const row = this.sessionRow(entry, depth);
-          this.sessionNodes.set(entry.name, row);
-          host.appendChild(row);
+      for (const group of items) {
+        const children = group.rows.slice(1);
+        const expanded = children.length ? this.familyExpanded(group) : false;
+        const family = el('div', {
+          class: `session-family${children.length ? ' has-children' : ''}${children.length && !expanded ? ' collapsed' : ''}`,
+          dataset: { root: group.root.name },
+        });
+        const rootRow = this.sessionRow(group.root, 0, children, expanded);
+        this.sessionNodes.set(group.root.name, rootRow);
+        family.appendChild(rootRow);
+        if (children.length) {
+          const branch = el('div', { class: 'session-children', role: 'group', 'aria-label': `Subagents of ${sessionLabel(group.root)}` });
+          for (const { entry, depth } of children) {
+            const childRow = this.sessionRow(entry, depth);
+            this.sessionNodes.set(entry.name, childRow);
+            branch.appendChild(childRow);
+          }
+          family.appendChild(branch);
         }
+        host.appendChild(family);
+      }
     };
     // Running sessions stay together at the top; everything else is filed by
     // when it was last used, so the list reads like a chat history.
@@ -1012,18 +1086,56 @@ class App {
     });
   }
 
-  sessionRow(entry, depth = 0) {
+  sessionRow(entry, depth = 0, children = [], expanded = true) {
     const tracked = entry.tracking && (entry.additions || entry.deletions),
-      state = entry.state;
+      state = entry.state,
+      isChild = depth > 0,
+      childId = isChild ? entry.name.split('/').pop() : null,
+      // For subagents, show the task title if available (e.g. from its first
+      // prompt) and fall back to its short agent id.
+      label = isChild ? (entry.title || childId) : sessionLabel(entry);
+    const liveKids = children.some(({ entry: c }) => c.state === 'running' || c.state === 'compacting' || c.state === 'waiting' || c.state === 'ask');
+    const subToggle = !isChild && children.length
+      ? el(
+          'span',
+          {
+            class: 'session-sub-toggle',
+            role: 'button',
+            tabindex: '0',
+            'aria-expanded': String(expanded),
+            dataset: { live: String(liveKids), count: String(children.length) },
+            title: `${children.length} subagent${children.length === 1 ? '' : 's'} — click to ${expanded ? 'collapse' : 'expand'}`,
+            on: {
+              click: (event) => {
+                event.stopPropagation();
+                this.toggleFamily(entry.name);
+              },
+              keydown: (event) => {
+                if (event.key === 'Enter' || event.key === ' ') {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  this.toggleFamily(entry.name);
+                }
+              },
+            },
+          },
+          el('span', { class: 'chev', 'aria-hidden': 'true', text: '▾' }),
+          el('span', { text: `${children.length}` }),
+        )
+      : null;
+
+    const showChildMeta = isChild && (tracked || state === 'running' || state === 'compacting' || state === 'ask' || state === 'waiting');
     return el(
       'button',
       {
-        class: `session-row${depth ? ' session-child' : ''}`,
+        class: `session-row${isChild ? ' session-child' : ''}`,
         type: 'button',
         role: 'listitem',
         dataset: { name: entry.name, active: String(!!entry.active), depth: String(depth) },
         'aria-current': entry.name === this.session ? 'true' : null,
-        title: entry.parent_id ? `${entry.name}\nsubagent of ${entry.parent_id}` : entry.name,
+        title: entry.parent_id
+          ? `${childId}${entry.title ? ` — ${entry.title}` : ''}\nsubagent of ${entry.parent_id}`
+          : entry.name,
         on: {
           click: () => {
             this.attach(entry.name);
@@ -1035,18 +1147,30 @@ class App {
       el(
         'span',
         { class: 'row-top' },
-        el('span', { class: 'session-name', text: sessionLabel(entry) }),
+        el('span', { class: 'session-dot', dataset: { state }, 'aria-hidden': 'true' }),
+        el('span', { class: 'session-name', text: label }),
+        isChild && entry.title && childId ? el('span', { class: 'session-sub-id', text: childId }) : null,
         el('span', { class: 'session-state', dataset: { state }, text: state }),
       ),
-      el(
-        'span',
-        { class: 'session-meta' },
-        el('span', { class: 'age', text: sessionWhen(entry) }),
-        entry.workspace ? el('span', { class: 'ws', text: innermostDir(entry.workspace) }) : null,
-        tracked && entry.additions ? el('span', { class: 'adds', text: `+${entry.additions}` }) : null,
-        tracked && entry.deletions ? el('span', { class: 'dels', text: `-${entry.deletions}` }) : null,
-        entry.parent_id ? el('span', { text: 'subagent' }) : null,
-      ),
+      !isChild
+        ? el(
+            'span',
+            { class: 'session-meta' },
+            el('span', { class: 'age', text: sessionWhen(entry) }),
+            entry.workspace ? el('span', { class: 'ws', text: innermostDir(entry.workspace) }) : null,
+            tracked && entry.additions ? el('span', { class: 'adds', text: `+${entry.additions}` }) : null,
+            tracked && entry.deletions ? el('span', { class: 'dels', text: `-${entry.deletions}` }) : null,
+            subToggle,
+          )
+        : showChildMeta
+          ? el(
+              'span',
+              { class: 'session-meta' },
+              el('span', { class: 'age', text: sessionWhen(entry) }),
+              tracked && entry.additions ? el('span', { class: 'adds', text: `+${entry.additions}` }) : null,
+              tracked && entry.deletions ? el('span', { class: 'dels', text: `-${entry.deletions}` }) : null,
+            )
+          : null,
     );
   }
 
@@ -1120,13 +1244,16 @@ class App {
   }
 
   // --------------------------------------------------------- attach/SSE
-  async attach(name) {
+  async attach(name, { draft = false } = {}) {
     if (!name) return;
     this.abortStream();
     this.session = name;
+    this.isDraft = draft;
     this.view.session = name;
-    this.setView('chat');
-    this.setHash(name);
+    if (!draft) {
+      this.setView('chat');
+      this.setHash(name);
+    }
     // The pushed listing row paints the header until the snapshot lands.
     this.status = null;
     this.renderChrome();
@@ -1225,6 +1352,7 @@ class App {
   detach() {
     this.abortStream();
     this.session = null;
+    this.isDraft = false;
     this.view.session = '';
     this.status = null;
     this.setHash(null);
@@ -1279,6 +1407,17 @@ class App {
     this.workspace = path || null;
     if (path) localStorage.setItem(STORAGE.workspace, path);
     else localStorage.removeItem(STORAGE.workspace);
+    // Switching folders on the home screen drops any draft session tied to
+    // the previous folder so the next command starts fresh in the new one.
+    if (this.isDraft) {
+      const stale = this.session;
+      this.abortStream();
+      this.session = null;
+      this.isDraft = false;
+      this.status = null;
+      this.view.session = '';
+      if (stale) void api.deleteSession(stale).catch(() => {});
+    }
     this.homeSig = null;
     this.renderChrome();
     this.renderHome();
@@ -1402,7 +1541,7 @@ class App {
   /** The landing view for a bare URL and for /new: what is running, what to
    * resume, and the folders a fresh session can start in. */
   renderHome(groups = null) {
-    if (this.session) {
+    if (this.session && !this.isDraft) {
       this.setView('chat');
       return;
     }
@@ -1488,7 +1627,7 @@ class App {
   }
 
   async deleteCurrent() {
-    const name = this.session;
+    const name = this.isDraft ? null : this.session;
     if (!name) {
       toast('no session to delete');
       return;
@@ -1521,7 +1660,7 @@ class App {
     this.syncCompacting(this.status?.state || 'idle');
     this.renderChrome();
     this.syncAsk();
-    this.refreshDiff();
+    if (!this.isDraft) this.refreshDiff();
     this.scrollToLatest();
     // Layout can still settle this frame (fonts, markdown, a taller composer):
     // re-pin, and fill the screen only if the window did not.
@@ -1564,7 +1703,7 @@ class App {
       this.log.scrollTop = this.followOutput
         ? this.log.scrollHeight
         : top + this.log.scrollHeight - height;
-      byId('jump').hidden = this.followOutput;
+      this.setJump(!this.followOutput);
     } catch (error) {
       if (this.session === name) this.addLine(`could not load earlier messages: ${error.message}`, 'warn');
       this.hasEarlier = false;
@@ -1758,7 +1897,7 @@ class App {
   detachFollow() {
     if (!this.followOutput) return;
     this.followOutput = false;
-    byId('jump').hidden = false;
+    this.setJump(true);
   }
 
   onScroll() {
@@ -1769,7 +1908,7 @@ class App {
     // scroll inside that window count, so a flick back to the bottom still
     // re-attaches while output keeps streaming.
     if (now - this.selfScrollAt < 150 && !(now < this.userScrollUntil)) {
-      byId('jump').hidden = this.followOutput;
+      this.setJump(!this.followOutput);
       return;
     }
     if (now < this.userScrollUntil) {
@@ -1778,7 +1917,7 @@ class App {
       else if (!this.followOutput && distance <= ATTACH_PX) this.followOutput = true;
     } else if (!this.followOutput && distance <= ATTACH_PX) this.followOutput = true;
     if (this.followOutput) this.scheduleScroll();
-    byId('jump').hidden = this.followOutput;
+    this.setJump(!this.followOutput);
     if (this.log.scrollTop < LOAD_EARLIER_PX) void this.loadEarlier();
   }
 
@@ -1790,7 +1929,7 @@ class App {
       if (!this.followOutput) return;
       this.selfScrollAt = performance.now();
       this.log.scrollTop = this.log.scrollHeight;
-      byId('jump').hidden = true;
+      this.setJump(false);
     });
   }
 
@@ -1799,7 +1938,36 @@ class App {
     this.userScrollUntil = 0;
     this.selfScrollAt = performance.now();
     this.log.scrollTop = this.log.scrollHeight;
-    byId('jump').hidden = true;
+    this.setJump(false);
+  }
+
+  /** Show or hide the way back to the tail. The placement is measured on the
+   * way in: the button is display:none while it is away, so it cannot measure
+   * itself from the gutter it would sit in. */
+  setJump(visible) {
+    const jump = byId('jump');
+    if (jump.hidden === !visible) return;
+    jump.hidden = !visible;
+    if (visible) this.syncJumpPlacement();
+  }
+
+  // Beside the input row when the window leaves a gutter there for it (the
+  // centred column does not reach the right edge), over the log when it does
+  // not. The row's own centre, measured, so a taller composer — an ask bar, a
+  // multi-line draft — carries the button with the input.
+  syncJumpPlacement() {
+    const main = byId('main'),
+      jump = byId('jump'),
+      bar = byId('inputbar').getBoundingClientRect(),
+      frame = main.getBoundingClientRect(),
+      // the 14px inset plus air on either side of the button
+      side = frame.right - bar.right > jump.offsetWidth + 30;
+    main.dataset.jump = side ? 'side' : 'above';
+    if (side)
+      document.documentElement.style.setProperty(
+        '--jump-bottom',
+        `${Math.round(frame.bottom - (bar.top + bar.bottom) / 2)}px`,
+      );
   }
 
   trackViewport() {
@@ -1852,6 +2020,8 @@ class App {
     const composer = byId('composer');
     let current = -1;
     const apply = () => {
+      // the button beside the input rides its height, so it moves with it
+      if (!byId('jump').hidden) this.syncJumpPlacement();
       const height = Math.max(0, Math.round(composer.offsetHeight));
       if (height === current) return;
       current = height;
@@ -1913,51 +2083,81 @@ class App {
       totalOut = status.usage_total?.output_tokens || 0;
     const bar = byId('statusbar');
     const { effort, modelText, label } = effortLabel(status);
+    const sbName = sandboxLabel(status);
+    const sbOff = status.use_sandbox === false;
+    const sbIcon = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    sbIcon.setAttribute('viewBox', '0 0 16 16');
+    sbIcon.setAttribute('class', 'sb-icon');
+    sbIcon.setAttribute('aria-hidden', 'true');
+    sbIcon.setAttribute('fill', 'none');
+    sbIcon.setAttribute('stroke', 'currentColor');
+    sbIcon.setAttribute('stroke-width', '1.5');
+    sbIcon.setAttribute('stroke-linecap', 'round');
+    sbIcon.setAttribute('stroke-linejoin', 'round');
+    sbIcon.innerHTML = sbOff
+      ? '<path d="M8 2.2 13 4.3v3.5c0 3.1-2.1 5.3-5 6.2-2.9-.9-5-3.1-5-6.2V4.3L8 2.2Z"/><path d="M3 13 13 3"/>'
+      : '<path d="M8 2.2 13 4.3v3.5c0 3.1-2.1 5.3-5 6.2-2.9-.9-5-3.1-5-6.2V4.3L8 2.2Z"/>';
+    const sep = () => el('span', { class: 'foot-sep', 'aria-hidden': 'true', text: '·' });
     replace(
       bar,
-      el('button', {
-        class: 'model',
-        type: 'button',
-        text: modelText || '—',
-        title: `${status.model_name ? `${label} (${status.model_name})` : label || 'model'} — switch model`,
-        on: { click: () => this.pickModel() },
-      }),
-      el('button', {
-        class: 'effort',
-        type: 'button',
-        text: effort,
-        title: 'reasoning effort — click to change (off: never sent · auto: the provider default)',
-        on: { click: () => this.pickEffort() },
-      }),
-      el('button', {
-        class: 'mode',
-        type: 'button',
-        dataset: { mode: status.mode },
-        text: status.mode,
-        title:
-          status.mode === 'write'
-            ? 'write mode — click to switch to plan (read-only)'
-            : 'plan (read-only) mode — click to switch to write',
-        on: { click: () => this.toggleMode() },
-      }),
-      el('button', {
-        class: 'sandbox', type: 'button',
-        dataset: { sandbox: status.use_sandbox === false ? 'none' : 'on' },
-        text: `sandbox ${sandboxLabel(status)}`,
-        title: status.use_sandbox === false
-          ? 'tools run unsandboxed on the host — click to choose a sandbox'
-          : `sandbox ${sandboxLabel(status)} — click to change`,
-        on: { click: () => this.pickSandbox() },
-      }),
       el(
         'span',
-        { class: 'ctx', title: `context ${formatTokens(used)} of ${formatTokens(max)}` },
-        `ctx ${formatTokens(used)}/${formatTokens(max)}`,
+        { class: 'foot-controls' },
+        el('button', {
+          class: 'model',
+          type: 'button',
+          text: modelText || '—',
+          title: `${status.model_name ? `${label} (${status.model_name})` : label || 'model'} — switch model`,
+          on: { click: () => this.pickModel() },
+        }),
+        el('button', {
+          class: 'effort',
+          type: 'button',
+          text: effort,
+          title: 'reasoning effort — click to change (off: never sent · auto: the provider default)',
+          on: { click: () => this.pickEffort() },
+        }),
+        sep(),
+        el('button', {
+          class: 'mode',
+          type: 'button',
+          dataset: { mode: status.mode },
+          text: status.mode,
+          title:
+            status.mode === 'write'
+              ? 'write mode — click to switch to plan (read-only)'
+              : 'plan (read-only) mode — click to switch to write',
+          on: { click: () => this.toggleMode() },
+        }),
+        sep(),
+        el(
+          'button',
+          {
+            class: 'sandbox',
+            type: 'button',
+            dataset: { sandbox: sbOff ? 'none' : 'on' },
+            title: sbOff
+              ? 'tools run unsandboxed on the host — click to choose a sandbox'
+              : `sandbox: ${sbName} — click to change`,
+            on: { click: () => this.pickSandbox() },
+          },
+          sbIcon,
+          el('span', { text: sbOff ? 'no sandbox' : sbName }),
+        ),
       ),
       el(
         'span',
-        { class: 'io', title: `total input ${formatTokens(totalIn)} · total output ${formatTokens(totalOut)}` },
-        ` · ↑${formatTokens(totalIn)} ↓${formatTokens(totalOut)}`,
+        { class: 'foot-metrics' },
+        el(
+          'span',
+          { class: 'ctx', title: `context ${formatTokens(used)} of ${formatTokens(max)}` },
+          `${formatTokens(used)}/${formatTokens(max)}`,
+        ),
+        el(
+          'span',
+          { class: 'io', title: `total input ${formatTokens(totalIn)} · total output ${formatTokens(totalOut)}` },
+          `↑${formatTokens(totalIn)} ↓${formatTokens(totalOut)}`,
+        ),
       ),
     );
     bar.title = [
@@ -2003,19 +2203,27 @@ class App {
       folder = status.workspace || '',
       dir = innermostDir(folder),
       subagent = this.session?.includes('/') ? this.session.split('/').pop() : null,
-      name = this.session ? subagent || shortName(this.session) : 'new chat';
+      // The session's own name is a uuid; the listing carries the title made
+      // from its first user message, which is what /sessions and the sidebar
+      // show for it too.
+      title = this.sessions.find((entry) => entry.name === this.session)?.title,
+      name = this.session ? title || subagent || shortName(this.session) : 'new chat',
+      // Attached, the subtitle is the folder's short name. A draft names the
+      // folder its first message will start the session in, not the word
+      // "draft": the status bar and the composer are already showing values.
+      sub = subagent
+        ? `subagent · ${dir || 'the host\u2019s folder'}`
+        : this.session
+          ? dir
+          : tailPath(folder) || 'the host\u2019s folder';
     document.title = `xarness ${this.session ? name : dir || 'new chat'}`;
     byId('title').textContent = name;
     byId('title').title = this.session || folder || 'new chat';
-    // Attached, the subtitle is the folder's short name. A draft names the
-    // folder its first message will start the session in, not the word
-    // "draft": the status bar and the composer are already showing values.
-    byId('subtitle').textContent = this.session
-      ? subagent
-        ? `subagent · ${dir || 'the host\u2019s folder'}`
-        : dir
-      : folder || 'the host\u2019s folder';
-    byId('subtitle').title = subagent ? `${this.session} · ${folder}` : folder;
+    // The folder reads from its end (see tailPath); the tooltip keeps it whole.
+    const subtitle = byId('subtitle'),
+      tip = subagent ? `${this.session} · ${folder}` : folder;
+    if (subtitle.title !== tip) subtitle.title = tip;
+    if (subtitle.textContent !== sub) subtitle.textContent = sub;
   }
 
   // ------------------------------------------------------------ tab badge
@@ -2236,13 +2444,10 @@ class App {
     }
   }
 
-  /** One DiffInfo: the attached session's, or — in a draft chat — the
-   * workspace's own (tracking is per repo root, so it needs no session). */
-  loadDiff({ path, author } = {}) {
-    if (this.session) return api.diff(this.session, { path, author });
-    const workspace = this.startWorkspace();
-    if (!workspace) return Promise.resolve(null);
-    return api.workspaceDiff(workspace, { path, author, scope: this.diffScope });
+  /** One DiffInfo from the attached (or newly hosted draft) session. */
+  async loadDiff({ path, author } = {}) {
+    if (!(await this.ensureSession({ draft: true }))) return null;
+    return api.diff(this.session, { path, author });
   }
 
   showDiffSummary(info) {
@@ -2253,9 +2458,10 @@ class App {
       this.diffPatch = null;
       this.diffExpanded.clear();
     } else if (this.diffPatch) {
-      const path = this.diffPatch.path;
+      const { path, author } = this.diffPatch;
       const listed =
-        (info.files || []).some((file) => file.path === path) || (info.groups || []).some((group) => group.prefix === path);
+        (info.files || []).some((file) => file.path === path && (file.author ?? null) === (author ?? null)) ||
+        (author == null && (info.groups || []).some((group) => group.prefix === path));
       if (!listed) this.diffPatch = null;
     }
     if (this.status?.view?.diff_scope) this.diffScope = this.status.view.diff_scope;
@@ -2425,8 +2631,9 @@ class App {
       kind = file.kind;
     node.title = file.path;
     node.onclick = () => this.openPatch(file.path, file.author ?? null);
-    if (this.diffPatch?.path === file.path) node.setAttribute('aria-current', 'true');
-    else node.removeAttribute('aria-current');
+    if (this.diffPatch?.path === file.path && (this.diffPatch.author ?? null) === (file.author ?? null)) {
+      node.setAttribute('aria-current', 'true');
+    } else node.removeAttribute('aria-current');
     path.textContent = file.path;
     isNew.textContent = 'new';
     isNew.hidden = !file.is_new;
@@ -2444,8 +2651,9 @@ class App {
     const [path, badge, count] = node.children;
     node.title = group.prefix;
     node.onclick = () => this.openPatch(group.prefix, null);
-    if (this.diffPatch?.path === group.prefix) node.setAttribute('aria-current', 'true');
-    else node.removeAttribute('aria-current');
+    if (this.diffPatch?.path === group.prefix && this.diffPatch.author == null) {
+      node.setAttribute('aria-current', 'true');
+    } else node.removeAttribute('aria-current');
     path.textContent = group.prefix;
     badge.className = `badge ${group.kind}`;
     badge.textContent = group.section;
@@ -2473,8 +2681,30 @@ class App {
   }
 
   toggleDiffSection(section) {
-    if (this.diffExpanded.has(section)) this.diffExpanded.delete(section);
-    else this.diffExpanded.add(section);
+    if (this.diffExpanded.has(section)) {
+      this.diffExpanded.delete(section);
+      if (this.diffPatch && this.diff) {
+        const { path, author } = this.diffPatch;
+        const scope = this.diffScope;
+        const isInline = (item) => item.kind === 'mine' || (item.kind === 'agent' && scope === 'all');
+        const folded =
+          (this.diff.files || []).some(
+            (file) =>
+              file.path === path &&
+              (file.author ?? null) === (author ?? null) &&
+              file.section === section &&
+              !isInline(file),
+          ) ||
+          (author == null &&
+            (this.diff.groups || []).some(
+              (group) => group.prefix === path && group.section === section && !isInline(group),
+            ));
+        if (folded) {
+          this.diffPatch = null;
+          this.renderDiffView();
+        }
+      }
+    } else this.diffExpanded.add(section);
     this.renderDiffBar();
   }
 
@@ -2503,8 +2733,8 @@ class App {
       return;
     }
     const focusInside = panel.contains(document.activeElement);
-    const samePath = panel.dataset.path === patch.path;
-    const position = samePath ? (panel.querySelector('.diffview-body')?.scrollTop ?? 0) : 0;
+    const samePatch = panel.dataset.path === patch.path && panel.dataset.author === (patch.author ?? '');
+    const position = samePatch ? (panel.querySelector('.diffview-body')?.scrollTop ?? 0) : 0;
     const tree = diffTree(patch.text);
     const file = tree.files[0];
     const notes = file?.notes || [];
@@ -2536,6 +2766,7 @@ class App {
     replace(panel, head, body);
     panel.hidden = false;
     panel.dataset.path = patch.path;
+    panel.dataset.author = patch.author ?? '';
     body.scrollTop = position;
     if (focusInside) body.focus({ preventScroll: true });
   }
@@ -2557,11 +2788,7 @@ class App {
     this.diffPatch = null;
     this.renderDiffView();
     this.renderDiffBar();
-    if (!this.session) {
-      // A draft has no session to save the choice on (it rides out on the
-      // create request); the workspace endpoint builds its rows anyway.
-      return this.refreshDiff();
-    }
+    if (!(await this.ensureSession({ draft: true }))) return;
     try {
       const result = await api.command(
         this.session, { type: 'set_view_state', view: { diff_scope: scope } });
@@ -2579,17 +2806,18 @@ class App {
   }
 
   async openPatch(path, author) {
-    if (this.diffPatch?.path === path) {
+    const normalizedAuthor = author ?? null;
+    if (this.diffPatch?.path === path && (this.diffPatch.author ?? null) === normalizedAuthor) {
       this.closePatch();
       return;
     }
     try {
-      const info = await this.loadDiff({ path, author });
+      const info = await this.loadDiff({ path, author: normalizedAuthor });
       if (!info || !String(info.text || '').trim()) {
         this.addLine(`no pending changes for ${path}`, 'warn');
         return;
       }
-      this.diffPatch = { path, author, text: info.text };
+      this.diffPatch = { path, author: normalizedAuthor, text: info.text };
       this.diffOpen = true;
       this.renderDiffBar();
       this.renderDiffView();
@@ -2615,15 +2843,12 @@ class App {
   }
 
   async accept() {
-    if (this.session) {
-      this.postCommand({ type: 'accept' });
-      return;
-    }
-    await this.workspaceRebaseline('accept');
+    this.postCommand({ type: 'accept' }, { ensureDraft: true });
   }
 
   async reject() {
-    const info = this.session ? this.diff : this.diff || (await this.loadDiff().catch(() => null));
+    if (!(await this.ensureSession({ draft: true }))) return;
+    const info = this.diff || (await this.loadDiff().catch(() => null));
     const drift = (info?.files || []).filter((file) => file.kind === 'drift');
     if (drift.length) {
       const ok = await showConfirm({
@@ -2635,25 +2860,7 @@ class App {
       });
       if (!ok) return;
     }
-    if (this.session) this.postCommand({ type: 'reject' });
-    else await this.workspaceRebaseline('reject');
-  }
-
-  /** A draft's /accept or /reject: tracking is per workspace, so the host
-   * rebaselines the folder the first message would start in. */
-  async workspaceRebaseline(kind) {
-    const workspace = this.startWorkspace();
-    if (!workspace) return this.addLine(`/${kind}: no workspace`, 'error');
-    try {
-      const result =
-        kind === 'accept' ? await api.workspaceAccept(workspace) : await api.workspaceReject(workspace);
-      if (result?.notice) this.addLine(result.notice, result.level || 'info');
-      this.diffPatch = null;
-      this.diffOpen = false;
-      if (this.diff) void this.refreshDiff();
-    } catch (error) {
-      this.addLine(`/${kind} failed: ${error.message}`, 'error');
-    }
+    this.postCommand({ type: 'reject' });
   }
   // ------------------------------------------------------------- commands
   /** Settings (mode, effort, model, sandbox) are idle-only — the host refuses
@@ -2666,8 +2873,8 @@ class App {
     return true;
   }
 
-  postCommand(command) {
-    this.commandQueue.push(command);
+  postCommand(command, { ensureDraft = false } = {}) {
+    this.commandQueue.push({ command, ensureDraft });
     void this.drainCommands();
   }
 
@@ -2676,8 +2883,9 @@ class App {
     this.draining = true;
     try {
       while (this.commandQueue.length) {
-        const command = this.commandQueue.shift();
+        const { command, ensureDraft } = this.commandQueue.shift();
         try {
+          if (ensureDraft && !this.session && !(await this.ensureSession({ draft: true }))) continue;
           await this.sendCommand(command);
         } catch (error) {
           this.addLine(error.message || String(error), 'error');
@@ -2692,33 +2900,60 @@ class App {
     return this.session ? api.command(this.session, command) : null;
   }
 
-  async ensureSession() {
-    if (this.session) return true;
-    const request = {
+  /** The create request the draft sends when hosting a session. */
+  draftRequest({ draft = false } = {}) {
+    return {
       workspace: this.startWorkspace() || undefined,
       model: this.draftModel || undefined,
       cot_strength: this.draftEffort || undefined,
       sandbox: this.draftSandbox || undefined,
       use_sandbox: this.draftUseSandbox ?? undefined,
+      mode: this.draftMode,
+      draft,
       view: { diff_scope: this.diffScope },
     };
-    try {
-      const summary = await api.createSession(request);
-      this.draftModel = null;
-      localStorage.removeItem(STORAGE.model);
-      this.draftEffort = null;
-      localStorage.removeItem(STORAGE.effort);
-      this.draftSandbox = null;
-      this.draftUseSandbox = null;
-      this.attach(summary.name);
-      if (this.draftMode !== 'write') this.postCommand({ type: 'set_mode', mode: this.draftMode });
-      this.draftMode = 'write';
-      await this.pollSessions();
+  }
+
+  async ensureSession({ draft = false } = {}) {
+    if (this.session) {
+      if (!draft && this.isDraft) {
+        this.isDraft = false;
+        this.setView('chat');
+        this.setHash(this.session);
+      }
       return true;
-    } catch (error) {
-      this.addLine(`could not start a session: ${error.message}`, 'error');
-      return false;
     }
+    if (this.ensuringSession) {
+      const ok = await this.ensuringSession;
+      if (ok && !draft && this.isDraft) {
+        this.isDraft = false;
+        this.setView('chat');
+        this.setHash(this.session);
+      }
+      return ok;
+    }
+    const run = (async () => {
+      try {
+        const summary = await api.createSession(this.draftRequest({ draft }));
+        this.draftModel = null;
+        localStorage.removeItem(STORAGE.model);
+        this.draftEffort = null;
+        localStorage.removeItem(STORAGE.effort);
+        this.draftSandbox = null;
+        this.draftUseSandbox = null;
+        this.draftMode = 'write';
+        this.attach(summary.name, { draft });
+        if (!draft) await this.pollSessions();
+        return true;
+      } catch (error) {
+        this.addLine(`could not start a session: ${error.message}`, 'error');
+        return false;
+      } finally {
+        this.ensuringSession = null;
+      }
+    })();
+    this.ensuringSession = run;
+    return run;
   }
 
   resizeInput() {
@@ -2852,13 +3087,13 @@ class App {
 
   toggleMode() {
     if (this.busyRefusal()) return;
+    const mode = this.viewStatus.mode === 'write' ? 'plan' : 'write';
     if (!this.session) {
-      this.draftMode = this.draftMode === 'write' ? 'plan' : 'write';
+      this.draftMode = mode;
       this.renderStatus();
       this.renderBars();
-      return;
     }
-    this.postCommand({ type: 'set_mode', mode: this.viewStatus.mode === 'write' ? 'plan' : 'write' });
+    this.postCommand({ type: 'set_mode', mode }, { ensureDraft: true });
   }
 
   async undo() {
@@ -2900,12 +3135,12 @@ class App {
     }));
     const choice = await showPicker({ title: 'Switch model', rows });
     if (!choice) return;
-    if (this.session) this.postCommand({ type: 'switch_model', name: choice });
-    else {
+    if (!this.session) {
       this.draftModel = choice;
       localStorage.setItem(STORAGE.model, choice);
       this.renderStatus();
     }
+    this.postCommand({ type: 'switch_model', name: choice }, { ensureDraft: true });
     try {
       this.config = await api.setDefaultProfile(choice);
       this.renderInfo();
@@ -2928,10 +3163,12 @@ class App {
     }));
     const choice = await showPicker({ title: 'Reasoning effort', rows });
     if (!choice) return;
-    if (this.session) return this.postCommand({ type: 'set_effort', effort: choice });
-    this.draftEffort = choice;
-    localStorage.setItem(STORAGE.effort, choice);
-    this.renderStatus();
+    if (!this.session) {
+      this.draftEffort = choice;
+      localStorage.setItem(STORAGE.effort, choice);
+      this.renderStatus();
+    }
+    this.postCommand({ type: 'set_effort', effort: choice }, { ensureDraft: true });
   }
 
   async pickSandbox() {
@@ -2945,21 +3182,24 @@ class App {
     }));
     rows.push({ id: SANDBOX_NONE, label: 'none', current: status.use_sandbox === false,
       detail: 'run tools unsandboxed on the host' });
+    const live = this.session && !this.isDraft;
     const choice = await showPicker({
-      title: this.session ? 'Sandbox profile' : 'Sandbox for the new session',
-      text: this.session ? 'Applies when the session is idle.' : '', rows,
+      title: live ? 'Sandbox profile' : 'Sandbox for the new session',
+      text: live ? 'Applies when the session is idle.' : '', rows,
     });
     if (!choice) return;
-    if (this.session) {
-      return this.postCommand(choice === SANDBOX_NONE
-        ? { type: 'set_sandbox', use_sandbox: false }
-        : { type: 'set_sandbox', name: choice });
+    if (!this.session) {
+      if (choice === SANDBOX_NONE) this.draftUseSandbox = false;
+      else Object.assign(this, { draftSandbox: choice, draftUseSandbox: null });
+      this.renderStatus();
+      this.renderInfo();
     }
-    // Draft chat: the first message carries these choices into the request.
-    if (choice === SANDBOX_NONE) this.draftUseSandbox = false;
-    else Object.assign(this, { draftSandbox: choice, draftUseSandbox: null });
-    this.renderStatus();
-    this.renderInfo();
+    this.postCommand(
+      choice === SANDBOX_NONE
+        ? { type: 'set_sandbox', use_sandbox: false }
+        : { type: 'set_sandbox', name: choice },
+      { ensureDraft: true },
+    );
   }
 
   filterCommand(arg) {
@@ -2972,10 +3212,6 @@ class App {
   }
 
   async openFilter() {
-    if (!this.session) {
-      this.addLine('/filter: send a message first — filters are per session', 'warn');
-      return;
-    }
     const filters = this.viewStatus.filter_list || [];
     const rows = [
       { id: 'add', label: '+ add a path…', detail: filters.length ? 'exclude another path' : 'exclude a path' },
@@ -2994,17 +3230,17 @@ class App {
         placeholder: '/home/me/project/secrets',
         note: 'Excluded from the sandbox mounts in this session.',
       });
-      if (path) this.postCommand({ type: 'filter', path, add: true });
+      if (path) this.postCommand({ type: 'filter', path, add: true }, { ensureDraft: true });
       return;
     }
-    this.postCommand({ type: 'filter', path: choice.slice('remove:'.length), add: false });
+    this.postCommand({ type: 'filter', path: choice.slice('remove:'.length), add: false }, { ensureDraft: true });
   }
 
   handleFilter(arg) {
     const [action = 'list', ...rest] = arg.split(/\s+/),
       path = rest.join(' ').trim();
-    if (action === 'add' && path) this.postCommand({ type: 'filter', path, add: true });
-    else if (action === 'remove' && path) this.postCommand({ type: 'filter', path, add: false });
+    if (action === 'add' && path) this.postCommand({ type: 'filter', path, add: true }, { ensureDraft: true });
+    else if (action === 'remove' && path) this.postCommand({ type: 'filter', path, add: false }, { ensureDraft: true });
     else if (action === 'list') {
       const filters = this.viewStatus.filter_list || [];
       this.addLine(
@@ -3085,10 +3321,7 @@ class App {
   }
 
   async openTools() {
-    if (!this.session) {
-      this.addLine('send a message first — the tool set is built with the session', 'error');
-      return;
-    }
+    if (!(await this.ensureSession({ draft: true }))) return;
     const body = el('div', { class: 'tools-sheet' });
     let title = 'tools',
       polls = 0,

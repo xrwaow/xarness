@@ -198,12 +198,7 @@ async def _run_git(
         raise GitWorktreeError(f"git {' '.join(args)} timed out") from None
     if not text:
         return proc.returncode or 0, stdout, stderr
-    return proc.returncode or 0, _text(stdout), _text(stderr)
-
-
-def _text(data: bytes) -> str:
-    """git output as text; undecodable bytes are replaced, never raised."""
-    return data.decode(errors="replace")
+    return proc.returncode or 0, stdout.decode(errors="replace"), stderr.decode(errors="replace")
 
 
 # ----------------------------------------------------------------------
@@ -491,25 +486,30 @@ def _harness_pathspecs(root: Path) -> list[str]:
     return specs
 
 
+async def _ls_files(
+    root: Path, env: dict[str, str] | None, args: list[str],
+    *, rstrip_slash: bool = False,
+) -> tuple[str, ...]:
+    """Run ``git ls-files ... -z`` and return non-empty paths (empty on error)."""
+    rc, out, _ = await _run_git(["ls-files", *args, "-z"], cwd=root, env=env)
+    if rc != 0:
+        return ()
+    return tuple(
+        p.rstrip("/") if rstrip_slash else p for p in out.split("\0") if p
+    )
+
+
 async def xarness_ignored_paths(
     root: Path, env: dict[str, str] | None = None,
 ) -> tuple[str, ...]:
     """Repo-root-relative paths ``.xarness/ignore`` ignores right now
-    (directories collapsed to one entry, no trailing slash).
-
-    ``git check-ignore`` cannot read an arbitrary pattern file, so the file is
-    resolved through ``ls-files --exclude-from``. Called on every snapshot, so
-    editing it mid-session takes effect on the next one."""
+    (directories collapsed to one entry, no trailing slash)."""
     if not (root / _XARNESS_IGNORE).is_file():
         return ()
-    rc, out, _ = await _run_git(
-        ["ls-files", "-o", "-i", "--exclude-from", _XARNESS_IGNORE,
-         "--directory", "-z"],
-        cwd=root, env=env,
+    return await _ls_files(
+        root, env, ["-o", "-i", "--exclude-from", _XARNESS_IGNORE, "--directory"],
+        rstrip_slash=True,
     )
-    if rc != 0:
-        return ()
-    return tuple(p.rstrip("/") for p in out.split("\0") if p)
 
 
 async def ignored_listing(
@@ -517,14 +517,11 @@ async def ignored_listing(
 ) -> tuple[str, ...]:
     """The workspace's ignored paths right now.
 
-    Collapsed per directory by default (about a millisecond on a large
-    tree); ``collapsed=False`` returns every file, for the per-group counts
-    the diff payload reports. Harness defaults and ``.xarness/ignore`` are
-    applied as extra exclude files/patterns; repo rules (``.gitignore``
-    including nested ones, ``.git/info/exclude``, global excludes) come from
-    ``--exclude-standard``."""
+    Collapsed per directory by default; ``collapsed=False`` returns every
+    file for per-group counts. Applies repo rules, harness defaults, and
+    ``.xarness/ignore``."""
     args = [
-        "ls-files", "-o", "-i", "--exclude-standard",
+        "-o", "-i", "--exclude-standard",
         "--exclude-from", str(harness_ignore_file()),
     ]
     if (root / "Cargo.toml").is_file():
@@ -533,20 +530,12 @@ async def ignored_listing(
         args += ["--exclude-from", _XARNESS_IGNORE]
     if collapsed:
         args.append("--directory")
-    args.append("-z")
-    rc, out, _ = await _run_git(args, cwd=root, env=env)
-    if rc != 0:
-        return ()
-    return tuple(p.rstrip("/") for p in out.split("\0") if p)
+    return await _ls_files(root, env, args, rstrip_slash=True)
 
 
-async def _changed_paths(root: Path, env: dict[str, str]) -> list[str]:
+async def _changed_paths(root: Path, env: dict[str, str]) -> tuple[str, ...]:
     """Changed/untracked, non-ignored paths (git's stat cache does it)."""
-    rc, out, _ = await _run_git(
-        ["ls-files", "-m", "-o", "--exclude-standard", "-z"],
-        cwd=root, env=env,
-    )
-    return [rel for rel in out.split("\0") if rel] if rc == 0 else []
+    return await _ls_files(root, env, ["-m", "-o", "--exclude-standard"])
 
 
 def _is_regular(path: Path) -> bool:
@@ -766,7 +755,7 @@ async def snapshot_tree(
                     root, env, ["update-index", "-z", "--index-info"],
                     "".join(f"0 {null_sha} 0\t{p}\0" for p in seeded).encode(),
                 )
-        return await _write_tree(root, env)
+        return (await _git_run(root, env, ["write-tree"])).strip()
 
     with _reusable_index() as index_file:
         # A persistent index is shared by every snapshot of the workspace:
@@ -790,14 +779,6 @@ async def snapshot_tree(
             except FileNotFoundError:
                 pass
             return await _capture(index_file)
-
-
-async def _write_tree(root: Path, env: dict[str, str]) -> str:
-    """Record the index as a tree, reporting git's reason when it refuses."""
-    rc, out, err = await _run_git(["write-tree"], cwd=root, env=env)
-    if rc != 0:
-        raise GitWorktreeError(f"git write-tree failed: {err.strip()}")
-    return out.strip()
 
 
 async def tree_entry(
@@ -835,7 +816,7 @@ async def read_blob(repo: RepoStore, sha: str) -> bytes:
     )
     if rc != 0:
         raise GitWorktreeError(
-            f"could not read blob {sha[:8]}: {_text(err).strip()}"
+            f"could not read blob {sha[:8]}: {err.decode(errors='replace').strip()}"
         )
     return out
 
@@ -929,14 +910,12 @@ def _parse_status_z(out: str) -> list[tuple[str, str]]:
     return changes
 
 
-def _parse_numstat_z(out: str) -> list[DiffFile]:
-    """Parse ``git diff --numstat -z`` into :class:`DiffFile` rows.
-
-    Renames are ``add\\tdel\\t\\0old\\0new\\0``; the destination path is
+def _parse_numstat_fields(fields: list[str], start: int = 0) -> list[DiffFile]:
+    """Parse NUL-split ``git diff --numstat -z`` fields into :class:`DiffFile`
+    rows. Renames are ``add\\tdel\\t\\0old\\0new\\0``; the destination path is
     reported (a rename shows up as one row, like the UI expects)."""
-    fields = out.split("\0")
     files: list[DiffFile] = []
-    index = 0
+    index = start
     while index < len(fields):
         entry = fields[index]
         index += 1
@@ -959,53 +938,34 @@ def _parse_numstat_z(out: str) -> list[DiffFile]:
     return files
 
 
-async def _diff_tree_pair(repo: RepoStore, base_tree: str, other_tree: str, *extra: str) -> str:
-    """Raw ``git diff`` between two snapshot trees.
-
-    Both sides are tree objects, so the user's index is never touched. ``-M``
-    is passed explicitly so rename detection works regardless of the user's
-    diff.renames config. Paths are repo-root relative; nothing is filtered."""
-    root = repo.root
-    return await _git_run(
-        root, repo.git_env(), ["diff", "-M", base_tree, other_tree, *extra],
-        error="git diff failed",
-    )
-
-
-async def _diff_trees(repo: RepoStore, *extra: str, current: str | None = None) -> str:
-    """Diff the workspace's current state (tracked, uncommitted, and
-    untracked-not-ignored files) against the session's baseline tree."""
-    if current is None:
-        current = await repo.observe()
-    return await _diff_tree_pair(repo, repo.baseline_tree, current, *extra)
-
-
 # Snapshot trees and recorded blobs are immutable, so their diffs never
 # change once the objects exist: /diff reads the same few tree pairs on every
-# poll and a recorded provenance pair never moves at all. Remember those
-# results for the life of the process. Two LRUs keep tree-wide diffs and
-# per-blob stats from evicting each other; the values are immutable, so no
-# caller can corrupt them.
+# poll and a recorded provenance pair never moves at all. Two LRUs keep
+# tree-wide diffs and per-blob stats from evicting each other.
 _MEMO_LIMIT = 512
-_tree_memo: OrderedDict[tuple, Any] = OrderedDict()
-_blob_memo: OrderedDict[tuple, Any] = OrderedDict()
 
 
-def _memo_get(memo: OrderedDict[tuple, Any], key: tuple) -> Any:
-    """One cached value, refreshing its LRU position (None when absent)."""
-    value = memo.get(key)
-    if value is not None:
-        memo.move_to_end(key)
-    return value
+class _Lru:
+    def __init__(self, limit: int = _MEMO_LIMIT) -> None:
+        self._data: OrderedDict[tuple, Any] = OrderedDict()
+        self._limit = limit
+
+    def get(self, key: tuple) -> Any:
+        value = self._data.get(key)
+        if value is not None:
+            self._data.move_to_end(key)
+        return value
+
+    def put(self, key: tuple, value: Any) -> Any:
+        self._data[key] = value
+        self._data.move_to_end(key)
+        while len(self._data) > self._limit:
+            self._data.popitem(last=False)
+        return value
 
 
-def _memo_put(memo: OrderedDict[tuple, Any], key: tuple, value: Any) -> Any:
-    """Remember one entry (evicting the least recently used) and return it."""
-    memo[key] = value
-    memo.move_to_end(key)
-    while len(memo) > _MEMO_LIMIT:
-        memo.popitem(last=False)
-    return value
+_tree_memo = _Lru()
+_blob_memo = _Lru()
 
 
 def _parse_diff_z(out: str) -> tuple[list[DiffFile], frozenset[str]]:
@@ -1013,8 +973,7 @@ def _parse_diff_z(out: str) -> tuple[list[DiffFile], frozenset[str]]:
 
     Git writes the raw records first, then the numstat ones. Each raw record
     is a ``:mode mode sha sha STATUS`` header followed by its path (two paths
-    for a rename/copy); the status letter is all we need here (``A`` marks a
-    file created against the base tree)."""
+    for a rename/copy); ``A`` marks a file created against the base tree."""
     fields = out.split("\0")
     created: set[str] = set()
     index = 0
@@ -1022,36 +981,27 @@ def _parse_diff_z(out: str) -> tuple[list[DiffFile], frozenset[str]]:
         status = fields[index].rsplit(" ", 1)[-1]
         index += 1
         index += 2 if status[:1] in ("R", "C") else 1
-        path = fields[index - 1]
         if status[:1] == "A":
-            created.add(path)
-    return _parse_numstat_z("\0".join(fields[index:])), frozenset(created)
-
-
-async def _diff_stat_between(
-    repo: RepoStore, base_tree: str, other_tree: str,
-) -> tuple[tuple[DiffFile, ...], frozenset[str]]:
-    """Cached ``(rows, new paths)`` between two snapshot trees, from ONE
-    ``git diff`` (``--numstat`` and ``--raw`` together)."""
-    key = ("numstat", base_tree, other_tree)
-    cached = _memo_get(_tree_memo, key)
-    if cached is None:
-        out = await _diff_tree_pair(
-            repo, base_tree, other_tree, "--numstat", "--raw", "-z",
-        )
-        cached = _memo_put(_tree_memo, key, _parse_diff_z(out))
-    return cached
+            created.add(fields[index - 1])
+    return _parse_numstat_fields(fields, index), frozenset(created)
 
 
 async def tree_diff_stat(
     repo: RepoStore, base_tree: str, other_tree: str,
 ) -> list[DiffFile]:
     """Per-file +/- counts between two snapshot trees, with ``is_new`` set
-    relative to ``base_tree``."""
-    files, created = await _diff_stat_between(repo, base_tree, other_tree)
-    return [
-        replace(file, is_new=file.path in created) for file in files
-    ]
+    relative to ``base_tree``. Cached per tree pair."""
+    key = ("numstat", base_tree, other_tree)
+    cached = _tree_memo.get(key)
+    if cached is None:
+        out = await _git_run(
+            repo.root, repo.git_env(),
+            ["diff", "-M", base_tree, other_tree, "--numstat", "--raw", "-z"],
+            error="git diff failed",
+        )
+        cached = _tree_memo.put(key, _parse_diff_z(out))
+    files, created = cached
+    return [replace(file, is_new=file.path in created) for file in files]
 
 
 async def git_diff(
@@ -1061,8 +1011,33 @@ async def git_diff(
     baseline tree, optionally limited to one path. Pass ``current`` (a
     snapshot sha) when the caller already has one, so /diff <path> snapshots
     the workspace only once."""
-    extra: tuple[str, ...] = ("--", path) if path else ()
-    return await _diff_trees(repo, *extra, current=current)
+    if current is None:
+        current = await repo.observe()
+    extra = ["--", path] if path else []
+    return await _git_run(
+        repo.root, repo.git_env(),
+        ["diff", "-M", repo.baseline_tree, current, *extra],
+        error="git diff failed",
+    )
+
+
+def _rewrite_diff_headers(
+    out: str, path: str, *, rewrite_sides: bool = False,
+) -> str:
+    """Rewrite ``diff --git`` (and optionally ``---``/``+++``) header lines to
+    name ``path`` so synthetic patches render like ordinary file diffs."""
+    lines = out.splitlines()
+    for index, line in enumerate(lines):
+        if line.startswith("@@"):
+            break
+        if line.startswith("diff --git "):
+            lines[index] = f"diff --git a/{path} b/{path}"
+        elif rewrite_sides and line.startswith(("--- ", "+++ ")):
+            side = "a" if line.startswith("--- ") else "b"
+            lines[index] = f"{line[:4]}{side}/{path}"
+        elif not line.startswith(("index ", "--- ", "+++ ", "new file ", "deleted file ")):
+            break
+    return "\n".join(lines) + ("\n" if lines else "")
 
 
 # Patches one ignored group's /diff lists before it says "… N more files".
@@ -1085,38 +1060,25 @@ async def ignored_diff(repo: RepoStore, prefix: str) -> str:
     if target.is_dir():
         listing = await ignored_listing(root, env, collapsed=False)
         paths = [path for path in listing if path.startswith(prefix)]
-        header = prefix
     elif target.is_file():
-        paths, header = [prefix], prefix
+        paths = [prefix]
     else:
         return ""
     shown = paths[:_IGNORED_PATCHES]
-    patches = [
-        await _added_patch(root, env, path, header) for path in shown
-        if not (root / path).is_symlink()
-    ]
+    patches: list[str] = []
+    for path in shown:
+        if (root / path).is_symlink():
+            continue
+        rc, out, err = await _run_git(
+            ["diff", "--no-index", "--no-color", "--", os.devnull, path],
+            cwd=root, env=env,
+        )
+        if rc > 1:
+            raise GitWorktreeError(f"git diff failed: {err.strip()}")
+        patches.append(_rewrite_diff_headers(out, prefix))
     if len(paths) > len(shown):
         patches.append(f"… {len(paths) - len(shown)} more files\n")
     return "".join(patches)
-
-
-async def _added_patch(
-    root: Path, env: dict[str, str], path: str, header: str,
-) -> str:
-    """One path's ``/dev/null`` diff, its header naming ``header``."""
-    rc, out, err = await _run_git(
-        ["diff", "--no-index", "--no-color", "--", os.devnull, path],
-        cwd=root, env=env,
-    )
-    if rc > 1:
-        raise GitWorktreeError(f"git diff failed: {err.strip()}")
-    lines = out.splitlines()
-    for index, line in enumerate(lines):
-        if line.startswith("diff --git "):
-            lines[index] = f"diff --git a/{header} b/{header}"
-        elif not line.startswith(("index ", "--- ", "+++ ")):
-            break
-    return "\n".join(lines) + ("\n" if lines else "")
 
 
 # The empty blob has to exist in the store before it can be diffed against:
@@ -1130,10 +1092,11 @@ async def _blob_pair(
     """The pair to diff, with an absent side mapped to the empty blob."""
     if base and other:
         return base, other
-    empty = _memo_get(_tree_memo, ("empty", repo.root))
+    empty = _tree_memo.get(("empty", repo.root))
     if empty is None:
-        empty = _memo_put(
-            _tree_memo, ("empty", repo.root), await write_blob(repo, b""))
+        empty = _tree_memo.put(
+            ("empty", repo.root), await write_blob(repo, b""),
+        )
     return base or empty, other or empty
 
 
@@ -1147,19 +1110,19 @@ async def blob_diff_stat(
     just before an agent's first write and just after its last one, so an
     earlier agent's hunks in the same file are not credited to it."""
     first, second = await _blob_pair(repo, base, other)
-    key = ("blobstat", path, first, second)
     if first == second:
         return 0, 0
-    cached = _memo_get(_blob_memo, key)
+    key = ("blobstat", path, first, second)
+    cached = _blob_memo.get(key)
     if cached is not None:
         return cached
     out = await _git_run(
         repo.root, repo.git_env(),
         ["diff", "--numstat", "-z", first, second], error="git diff failed",
     )
-    files = _parse_numstat_z(out)
-    stat = (files[0].additions, files[0].deletions) if files else (0, 0)
-    return _memo_put(_blob_memo, key, stat)
+    files = _parse_numstat_fields(out.split("\0"))
+    counts = (files[0].additions, files[0].deletions) if files else (0, 0)
+    return _blob_memo.put(key, counts)
 
 
 async def blob_diff_text(
@@ -1175,16 +1138,7 @@ async def blob_diff_text(
         repo.root, repo.git_env(),
         ["diff", "--no-color", first, second], error="git diff failed",
     )
-    lines = out.splitlines()
-    for index, line in enumerate(lines):
-        if line.startswith("@@"):
-            break
-        if line.startswith("diff --git "):
-            lines[index] = f"diff --git a/{path} b/{path}"
-        elif line.startswith(("--- ", "+++ ")):
-            side = "a" if line.startswith("--- ") else "b"
-            lines[index] = f"{line[:4]}{side}/{path}"
-    return "\n".join(lines) + ("\n" if lines else "")
+    return _rewrite_diff_headers(out, path, rewrite_sides=True)
 
 
 async def merge_texts(
@@ -1211,7 +1165,7 @@ async def merge_texts(
         )
         if rc < 0:
             raise GitWorktreeError(
-                f"git merge-file failed: {_text(err).strip()}"
+                f"git merge-file failed: {err.decode(errors='replace').strip()}"
             )
         if rc > 0:
             return None  # rc is the number of conflicted hunks

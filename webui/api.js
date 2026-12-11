@@ -107,24 +107,6 @@ export class Api {
     return this.get('/v1/workspaces/refs', { workspace });
   }
 
-  /** Pending changes of a workspace, with no session attached (a draft
-   * chat's /diff: tracking is per repo root). */
-  workspaceDiff(workspace, { path, author, scope } = {}) {
-    return this.get('/v1/workspaces/diff', { workspace, path, author, scope });
-  }
-
-  /** A draft chat's /accept: lock in the workspace's pending changes
-   * without creating a session. */
-  workspaceAccept(workspace) {
-    return this.request('POST', '/v1/workspaces/accept', { json: { workspace } });
-  }
-
-  /** A draft chat's /reject: discard the workspace's pending changes
-   * without creating a session. */
-  workspaceReject(workspace) {
-    return this.request('POST', '/v1/workspaces/reject', { json: { workspace } });
-  }
-
   workspaces() {
     return this.get('/v1/workspaces');
   }

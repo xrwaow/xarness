@@ -182,7 +182,7 @@ class ToolsScreen(ModalScreen[None]):
             )
         else:
             top.mount(Static(
-                "no tools yet — send a message to start the session",
+                "no tools available — check the sandbox profile",
                 classes="tools-empty", markup=False,
             ))
 

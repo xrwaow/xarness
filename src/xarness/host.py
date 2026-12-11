@@ -49,17 +49,16 @@ from .errors import SessionError
 from .gitwork import GitWorktreeError
 from .probe import peek, probe_profile, resolve_max_context
 from .protocol import ServerInfo, ServerStats, SessionSummary
-from .sandbox import SandboxConfig, SandboxRuntime, SandboxUnavailable, ref_infos
+from .sandbox import SandboxConfig, SandboxRuntime, ref_infos
 from .session import Session, SessionParts
 from .tools import report_tool_usage
-from .util import parse_range, same_path, utcnow_iso as _utcnow
+from .util import Coalescer, parse_range, same_path, utcnow_iso as _utcnow
 from .workspace import (
     WorkspaceState,
     change_workspace_ref,
     has_workspace_state,
     load_workspace_refs,
     open_workspace,
-    rebaseline,
 )
 
 LOG = logging.getLogger(__name__)
@@ -111,6 +110,10 @@ SOCKET_POLL_SECONDS = 0.01
 # default: reaching the agent's shell from the network is a deliberate choice.
 DEFAULT_WEB_HOST = "127.0.0.1"
 DEFAULT_WEB_PORT = 8765
+
+
+# Sentinel pushed onto SSE queues on shutdown so streaming responses return.
+STREAM_CLOSE = object()
 
 
 @dataclass(frozen=True)
@@ -187,10 +190,8 @@ class Host:
         # session list is pushed, not polled, so another session's state
         # reaches the UI as it changes.
         self._watchers: list[asyncio.Queue[Any]] = []
-        # Workspace-row ids with a pending cached-stats refresh, and the one
-        # debounce task per workspace (see _schedule_stats).
-        self._stats_dirty: set[int] = set()
-        self._stats_tasks: dict[int, asyncio.Task[None]] = {}
+        # One trailing debouncer per workspace state (see _schedule_stats).
+        self._stats_coalescers: dict[int, Coalescer] = {}
         # Repo root -> (monotonic time, diff) for the per-session summaries of
         # saved (unhosted) sessions. Short-lived on purpose: see
         # SAVED_STATS_TTL_SECONDS.
@@ -225,13 +226,7 @@ class Host:
         small meta block, never the full conversation."""
         best = None
         for meta in session_store.load_metas().values():
-            if not meta.workspace:
-                continue
-            try:
-                same = Path(meta.workspace).resolve() == workspace.resolve()
-            except OSError:
-                continue
-            if not same:
+            if not same_path(meta.workspace, workspace):
                 continue
             if best is None or (meta.updated_at or "") > (best.updated_at or ""):
                 best = meta
@@ -314,7 +309,9 @@ class Host:
         try:
             api_key = resolve_api_key(profile)
         except ConfigError as exc:
-            raise SessionError(str(exc)) from exc
+            if not request.draft:
+                raise SessionError(str(exc)) from exc
+            api_key = None
         # Which model this session's subagents run. "same" borrows the
         # spawning agent's model (an override may have picked another one);
         # unset falls back to the preset's own model, which is usually what
@@ -337,7 +334,7 @@ class Host:
             try:
                 workspace_state = await self.open_workspace(
                     ws, allow_init=not request.no_init_repo,
-                    persist=not request.no_session,
+                    persist=not request.no_session and not request.draft,
                 )
             except (GitWorktreeError, OSError) as exc:
                 # Tracking is best-effort: a workspace that cannot be
@@ -347,14 +344,10 @@ class Host:
                 LOG.warning("change tracking off for %s: %s", ws, exc)
                 workspace_state = None
 
-        try:
-            sandbox = SandboxRuntime.make(
-                ws, settings, workspace_state, name=sandbox_key,
-                extra_refs=workspace_refs,
-            )
-        except SandboxUnavailable:
-            # Tools disabled, chat works.
-            sandbox = SandboxRuntime(name=sandbox_key, settings=settings)
+        sandbox = SandboxRuntime.open(
+            ws, settings, workspace_state, name=sandbox_key,
+            extra_refs=workspace_refs,
+        )
 
         return SessionParts(
             workspace=ws,
@@ -375,11 +368,41 @@ class Host:
                 if workspace_state is not None else None
             ),
             notify_state=self._session_state_changed,
+            on_promote=self._promote_session,
             spawn_subagent=self.spawn_subagent,
         )
 
     # ------------------------------------------------------------------
     # session management
+
+    def _register_session(self, session: Session, *, persist: bool = False) -> None:
+        """Host a constructed session, kick off background MCP/facts probes,
+        and broadcast it to session-list watchers.
+
+        Draft sessions stay unlisted and unpersisted (and defer MCP startup
+        until /tools or their first message) until :meth:`_promote_session`
+        promotes them."""
+        self.sessions[session.name] = session
+        session.ensure_facts()
+        if session.draft:
+            return
+        session.ensure_mcp()
+        if persist:
+            session._persist()
+        self._broadcast_session(session)
+        self._schedule_stats(session.workspace_state)
+
+    async def _promote_session(self, session: Session) -> None:
+        """Promote a draft session on its first user message: enable
+        persistence, start MCP, and publish it to session-list watchers."""
+        if session.workspace_state is not None and not session.no_save:
+            session.workspace_state.enable_persistence()
+        session.ensure_mcp()
+        session.ensure_facts()
+        if not session.no_save:
+            session._persist()
+        self._broadcast_session(session)
+        self._schedule_stats(session.workspace_state)
 
     async def create_session(
         self, request: protocol.CreateSessionRequest,
@@ -388,24 +411,14 @@ class Host:
         parts = await self._build_parts(request, session_name=name)
         session = Session(
             **parts.session_kwargs(name),
+            mode=request.mode,
             no_save=request.no_session,
+            draft=request.draft,
             view=request.view,
         )
-        self.sessions[name] = session
-        # MCP may take its whole startup timeout on a broken server, so it
-        # starts in the background: the create response and the first
-        # snapshot must not wait for a handshake. A turn awaits it.
-        session.ensure_mcp()
-        session.ensure_facts()
-        if not request.no_session:
-            # Durable from creation: the session shows up as saved in /sessions
-            # and survives a host crash before the first turn.
-            session._persist()
-        self._broadcast_session(session)
-        # A new row carries no totals until a diff runs; schedule one so a
-        # watching client does not see it appear as +0 -0 while its workspace
-        # has pending work.
-        self._schedule_stats(session.workspace_state)
+        self._register_session(
+            session, persist=not request.no_session and not request.draft,
+        )
         if request.first_message:
             await session.execute(
                 protocol.SendMessage(text=request.first_message),
@@ -455,18 +468,10 @@ class Host:
             except ConfigError as exc:
                 raise SessionError(str(exc)) from exc
         state = parent.workspace_state
-        try:
-            sandbox = (
-                SandboxRuntime.make(
-                    parent.workspace, parent.sandbox.settings, state,
-                    name=parent.sandbox.name,
-                    extra_refs=parent.workspace_refs,
-                ) if parent.sandbox.settings is not None else SandboxRuntime()
-            )
-        except SandboxUnavailable:
-            # Tools disabled, chat works (same fallback as _build_parts).
-            sandbox = SandboxRuntime(
-                name=parent.sandbox.name, settings=parent.sandbox.settings)
+        sandbox = SandboxRuntime.open(
+            parent.workspace, parent.sandbox.settings, state,
+            name=parent.sandbox.name, extra_refs=parent.workspace_refs,
+        )
         child = Session(
             name=name,
             workspace=parent.workspace,
@@ -489,13 +494,7 @@ class Host:
             notify_state=self._session_state_changed,
             report_usage=report_tool_usage,
         )
-        self.sessions[name] = child
-        child.ensure_mcp()
-        child.ensure_facts()
-        if not parent.no_save:
-            child._persist()
-        self._broadcast_session(child)
-        self._schedule_stats(child.workspace_state)
+        self._register_session(child, persist=not parent.no_save)
         try:
             await child.execute(protocol.SendMessage(text=prompt))
             await child.wait_idle()
@@ -550,16 +549,7 @@ class Host:
             saved_sandbox_settings=state.sandbox_settings,
         )
         session = Session.load(name, parts=parts, state=state)
-        self.sessions[name] = session
-        # Background: a slow/broken MCP server must not delay the attach
-        # snapshot (the first turn awaits the same task).
-        session.ensure_mcp()
-        session.ensure_facts()
-        self._broadcast_session(session)
-        # Opening a saved row must not drop its totals to zero: the row the
-        # client already shows was computed from the saved baseline, this
-        # session's own cache starts empty. One diff fixes the second frame.
-        self._schedule_stats(session.workspace_state)
+        self._register_session(session)
         return session
 
     async def delete_session(self, name: str) -> protocol.DeleteResult:
@@ -595,9 +585,10 @@ class Host:
             return
         self.sessions.pop(session.name, None)
         await session.shutdown(notice=notice)
-        # The session is still saved, so its row does not leave the list: it
-        # becomes the saved meta row (state ``saved``, ``hosted`` false).
-        self._broadcast_released(session.name)
+        if not session.draft:
+            # The session is still saved, so its row does not leave the list: it
+            # becomes the saved meta row (state ``saved``, ``hosted`` false).
+            self._broadcast_released(session.name)
 
     def notify_workspace(self, workspace: WorkspaceState) -> None:
         """Nudge a workspace's one debounced refresh (session list + /diff).
@@ -625,11 +616,13 @@ class Host:
         recency-sorted list (see :func:`xarness.util.parse_range`)."""
         summaries: list[SessionSummary] = []
         for session in self.sessions.values():
-            if not same_path(session.workspace, workspace):
+            if session.draft or not same_path(session.workspace, workspace):
                 continue
             summaries.append(session.summary())
         if active is None or active is False:
-            hosted_names = set(self.sessions)
+            hosted_names = {
+                name for name, s in self.sessions.items() if not s.draft
+            }
             for name, meta in session_store.load_metas().items():
                 if name in hosted_names:
                     continue
@@ -667,7 +660,7 @@ class Host:
             # Never tracked here: no baseline, nothing pending to report.
             return meta
         additions, deletions = self._subtree_totals(
-            info, self._subtree(name, self._family_children()),
+            info, self._subtree(name, self._children_by_parent(include_saved=True)),
         )
         return meta.model_copy(update={
             "tracking": info.tracking,
@@ -733,8 +726,8 @@ class Host:
         Mutating tools already call :meth:`notify_workspace`, which schedules
         the diff-total refresh, so a state change only needs the push. A
         session the host has already dropped (it emits while shutting down)
-        is skipped: its row was replaced or removed by the teardown path."""
-        if self.sessions.get(session.name) is session:
+        or an unlisted draft is skipped."""
+        if not session.draft and self.sessions.get(session.name) is session:
             self._broadcast_session(session)
 
     # ------------------------------------------------------------------
@@ -742,11 +735,7 @@ class Host:
 
     def _schedule_stats(self, state: WorkspaceState | None) -> None:
         """Coalesce one workspace refresh: snapshot, listing totals and the
-        pending-diff frame for every attached session.
-
-        Worth doing when someone watches the session list or an agent in
-        this repo has a client attached. The debounce collapses a burst of
-        tool writes into one snapshot served to all of them."""
+        pending-diff frame for every attached session."""
         if state is None:
             return
         if not self._watchers and not any(
@@ -755,24 +744,14 @@ class Host:
         ):
             return
         key = id(state)
-        self._stats_dirty.add(key)
-        task = self._stats_tasks.get(key)
-        if task is not None and not task.done():
-            return
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            return  # no loop (a sync test): the next request can refresh
-        self._stats_tasks[key] = loop.create_task(self._stats_loop(state))
-
-    async def _stats_loop(self, state: WorkspaceState) -> None:
-        try:
-            while id(state) in self._stats_dirty:
-                self._stats_dirty.discard(id(state))
-                await asyncio.sleep(STATS_DEBOUNCE_SECONDS)
-                await self._refresh_stats(state)
-        finally:
-            self._stats_tasks.pop(id(state), None)
+        coalescer = self._stats_coalescers.get(key)
+        if coalescer is None:
+            coalescer = Coalescer(
+                lambda: self._refresh_stats(state),
+                delay=STATS_DEBOUNCE_SECONDS,
+            )
+            self._stats_coalescers[key] = coalescer
+        coalescer.trigger()
 
     def _hosted_workspace_states(self) -> list[WorkspaceState]:
         """Every hosted workspace once (sessions in one repo share a state)."""
@@ -781,14 +760,6 @@ class Host:
             for session in self.sessions.values()
             if session.workspace_state is not None
         }.values())
-
-    @staticmethod
-    async def _pending_diff(state: WorkspaceState) -> protocol.DiffInfo:
-        """One worktree snapshot and diff: the pending rows this workspace
-        contributes to the listing, with one row per author (``mine``)."""
-        return await state.diff(
-            None, current=await state.observe(), scope="mine",
-        )
 
     async def refresh_stats(self) -> None:
         """Recompute the cached listing totals for every hosted workspace.
@@ -823,22 +794,23 @@ class Host:
         # The same diff answers a saved session's hover in this repo.
         self._saved_stats[str(state.root)] = (time.monotonic(), info)
         for session in sessions:
-            additions, deletions = self._subtree_totals(
-                info, self._subtree(session.name, children),
-            )
-            if (additions, deletions) != (
-                session.pending_additions, session.pending_deletions,
-            ):
-                session.pending_additions = additions
-                session.pending_deletions = deletions
-                self._broadcast_session(session)
+            if not session.draft:
+                additions, deletions = self._subtree_totals(
+                    info, self._subtree(session.name, children),
+                )
+                if (additions, deletions) != (
+                    session.pending_additions, session.pending_deletions,
+                ):
+                    session.pending_additions = additions
+                    session.pending_deletions = deletions
+                    self._broadcast_session(session)
             if not session.clients_attached:
                 continue
             # Per-session labels (mine vs agent) and the saved scope come
             # from the same snapshot tree; the tree diff is memoized.
             try:
                 summary = await state.diff(
-                    session.name, current=current,
+                    None if session.draft else session.name, current=current,
                     scope=session.view.diff_scope,
                 )
             except Exception as exc:  # noqa: BLE001 - a diff failure must not break the broadcast loop
@@ -873,21 +845,12 @@ class Host:
             state = await self.open_workspace(Path(key))
             if state is None:
                 return None
-            info = await self._pending_diff(state)
+            info = await state.diff(None, current=await state.observe(), scope="mine")
         except Exception as exc:  # noqa: BLE001 - a git failure must not break a hover
             LOG.warning("saved-session stats failed for %s: %s", key, exc)
             return None
         self._saved_stats[key] = (now, info)
         return info
-
-    def _family_children(self) -> dict[str, list[str]]:
-        """Every known parent -> children link, hosted or only on disk, so a
-        saved session's totals include the subagents it left behind."""
-        children = self._children_by_parent()
-        for name, meta in session_store.load_metas().items():
-            if meta.parent_id and name not in self.sessions:
-                children.setdefault(meta.parent_id, []).append(name)
-        return children
 
     @staticmethod
     def _subtree_totals(
@@ -903,12 +866,18 @@ class Host:
                 deletions += row.deletions
         return additions, deletions
 
-    def _children_by_parent(self) -> dict[str, list[str]]:
-        """Hosted sessions indexed by the parent that spawned them."""
+    def _children_by_parent(
+        self, *, include_saved: bool = False,
+    ) -> dict[str, list[str]]:
+        """Parent -> children links across hosted (and optionally saved) sessions."""
         children: dict[str, list[str]] = {}
         for session in self.sessions.values():
             if session.parent_id:
                 children.setdefault(session.parent_id, []).append(session.name)
+        if include_saved:
+            for name, meta in session_store.load_metas().items():
+                if meta.parent_id and name not in self.sessions:
+                    children.setdefault(meta.parent_id, []).append(name)
         return children
 
     @staticmethod
@@ -923,18 +892,10 @@ class Host:
                     pending.append(child)
         return subtree
 
-    @staticmethod
-    def _workspace_ref_infos(
-        workspace: Path, specs: list[str],
-    ) -> list[protocol.RefInfo]:
-        return ref_infos(SandboxConfig.resolve_auto_refs(workspace, specs))
-
     def workspace_refs(self, workspace: str) -> list[protocol.RefInfo]:
         """Canonical workspace refs, without hosting a session."""
         ws = Path(workspace).expanduser().resolve()
-        return self._workspace_ref_infos(
-            ws, load_workspace_refs(ws),
-        )
+        return ref_infos(SandboxConfig.resolve_auto_refs(ws, load_workspace_refs(ws)))
 
     async def update_workspace_refs(
         self, update: protocol.WorkspaceRefUpdate,
@@ -962,57 +923,7 @@ class Host:
                     )
                     continue
                 await session.apply_ref_specs(specs)
-        return self._workspace_ref_infos(ws, specs)
-
-    async def workspace_diff(
-        self, workspace: str, *, path: str | None = None,
-        author: str | None = None, scope: protocol.DiffScope = "all",
-    ) -> protocol.DiffInfo:
-        """A workspace's pending changes, hosting no session: tracking is
-        per repo root, so a draft chat's /diff needs none. Rows are labelled
-        for no viewer — a chat that has not started has written nothing."""
-        ws = Path(workspace).expanduser().resolve()
-        if not ws.is_dir():
-            return protocol.DiffInfo(tracking=False)
-        try:
-            state = await self.open_workspace(ws)
-            if state is None:
-                return protocol.DiffInfo(tracking=False)
-            return await state.diff_info(
-                None, path=path, author=author, scope=scope,
-            )
-        except (GitWorktreeError, OSError):
-            # Best-effort, as at session start: a workspace that cannot be
-            # snapshotted just has no pending changes to show.
-            return protocol.DiffInfo(tracking=False)
-
-    async def workspace_rebaseline(
-        self, workspace: str, *, accept: bool,
-    ) -> protocol.WorkspaceRebaselineResult:
-        """Lock in or discard a workspace's pending changes, hosting no
-        session (a draft chat's /accept and /reject).
-
-        Tracking is per repo root, so this needs no session any more than a
-        draft's /diff does. Every agent already working here is told the
-        baseline moved, exactly as a session's own /accept does."""
-        verb = "/accept" if accept else "/reject"
-        ws = Path(workspace).expanduser().resolve()
-        if not ws.is_dir():
-            raise SessionError(f"{verb}: workspace does not exist: {ws}")
-        try:
-            state = await self.open_workspace(ws)
-            if state is None:
-                raise SessionError(
-                    f"{verb}: no change tracking for this workspace (it "
-                    "isn't a git repo, or tracking setup failed)"
-                )
-            result = await rebaseline(state, accept=accept)
-        except (GitWorktreeError, OSError) as exc:
-            raise SessionError(f"{verb} failed: {exc}") from exc
-        self.notify_workspace(state)
-        return protocol.WorkspaceRebaselineResult(
-            notice=result.notice, level=result.level,
-        )
+        return ref_infos(SandboxConfig.resolve_auto_refs(ws, specs))
 
     def server_info(self) -> ServerInfo:
         return ServerInfo(
@@ -1025,7 +936,7 @@ class Host:
         )
 
     def stats(self) -> ServerStats:
-        sessions = [s.summary() for s in self.sessions.values()]
+        sessions = [s.summary() for s in self.sessions.values() if not s.draft]
         return ServerStats(
             host=self.server_info(),
             started_at=self._started_at_wall,
@@ -1098,11 +1009,15 @@ class Host:
         counts: dict[str, int] = {}
         active: dict[str, int] = {}
         for session in self.sessions.values():
+            if session.draft:
+                continue
             path = str(session.workspace)
             counts[path] = counts.get(path, 0) + 1
             if session.is_active:
                 active[path] = active.get(path, 0) + 1
-        hosted_names = set(self.sessions)
+        hosted_names = {
+            name for name, s in self.sessions.items() if not s.draft
+        }
         for name, meta in session_store.load_metas().items():
             # Hosted sessions are persisted at creation; skip them so they
             # aren't double-counted (as list_sessions already does).
@@ -1192,7 +1107,7 @@ class Host:
         self._stopping.add(task)
         server.should_exit = True
         try:
-            await asyncio.wait_for(task, timeout=5)
+            await asyncio.wait_for(task, timeout=2.0)
         except (TimeoutError, asyncio.CancelledError):
             task.cancel()
 
@@ -1215,12 +1130,20 @@ class Host:
         actually up — printing a URL before that would advertise something
         a failed bind never served."""
         HOST_DIR.mkdir(parents=True, mode=0o700, exist_ok=True)
+        loop = asyncio.get_running_loop()
+        sigs = []
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            try:
+                loop.add_signal_handler(sig, self._shutdown_event.set)
+                sigs.append(sig)
+            except (NotImplementedError, RuntimeError, ValueError):
+                pass
         server, server_task = await _start_unix_server(self)
         self._record("unix", server, server_task)
         try:
             if web is not None:
                 await self.enable_web(web)
-            self._reaper = asyncio.get_running_loop().create_task(self._reap())
+            self._reaper = loop.create_task(self._reap())
             if on_ready is not None:
                 on_ready()
             while True:
@@ -1234,17 +1157,25 @@ class Host:
                 if await self._wait_for_stop(stats_interval):
                     break
         finally:
+            for sig in sigs:
+                loop.remove_signal_handler(sig)
             if self._reaper is not None:
                 self._reaper.cancel()
                 self._reaper = None
             # A pending stats refresh must not outlive the host (and must
             # not touch a workspace whose session is stopping below).
-            for task in self._stats_tasks.values():
-                task.cancel()
-            self._stats_tasks.clear()
-            self._stats_dirty.clear()
-            for listener in list(self._listeners.values()):
-                await self._stop_listener(listener)
+            for coalescer in list(self._stats_coalescers.values()):
+                await coalescer.cancel()
+            self._stats_coalescers.clear()
+            for q in list(self._watchers):
+                q.put_nowait(STREAM_CLOSE)
+            for s in list(self.sessions.values()):
+                for q in list(s._subscribers):
+                    q.put_nowait(STREAM_CLOSE)
+            await asyncio.gather(
+                *(self._stop_listener(l) for l in list(self._listeners.values())),
+                return_exceptions=True,
+            )
             self._listeners.clear()
             self.web = None
             for session in list(self.sessions.values()):
@@ -1433,11 +1364,13 @@ async def _serve_uvicorn(config, *, wait_for):
     """Start one uvicorn server on the running loop and wait until it is up.
 
     ``wait_for`` returns a socket path to chmod 0600 once bound (the unix
-    listener), or None for TCP."""
+    listener), or None for TCP. Uses ``_serve`` so uvicorn does not overwrite
+    the host's own signal handlers."""
     import uvicorn
 
+    config.timeout_graceful_shutdown = 1
     server = uvicorn.Server(config)
-    task = asyncio.get_running_loop().create_task(server.serve())
+    task = asyncio.get_running_loop().create_task(server._serve())
     loop = asyncio.get_running_loop()
     deadline = loop.time() + 10.0
     while not server.started:
@@ -1626,7 +1559,13 @@ def run_foreground(*, web: WebListen | None = None) -> None:
         try:
             # Piped: lines, not a screen. The web listener still gets its
             # banner, once it is really up.
-            print("\n".join(_host_intro(host.server_info())), flush=True)
+            info = host.server_info()
+            print(
+                f"xarness host: pid {info.pid}, protocol v{info.protocol_version}\n"
+                f"  socket: {info.unix_socket}\n"
+                "  docs:   (unix socket) GET /v1/health, /v1/server/stats, /docs",
+                flush=True,
+            )
             asyncio.run(host.serve(
                 stats_interval=1.0 if web is None else 10.0,
                 web=web,
@@ -1798,15 +1737,6 @@ def _print_live_stats() -> None:
         f"  {_format_stats(stats)}",
         flush=True,
     )
-
-
-def _host_intro(info: ServerInfo) -> list[str]:
-    """The first lines a piped foreground host prints: who it is and where."""
-    return [
-        f"xarness host: pid {info.pid}, protocol v{info.protocol_version}",
-        f"  socket: {info.unix_socket}",
-        "  docs:   (unix socket) GET /v1/health, /v1/server/stats, /docs",
-    ]
 
 
 # ---------------------------------------------------------------------------

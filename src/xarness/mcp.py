@@ -525,24 +525,27 @@ class _Client:
         session creation for the full per-call budget."""
         return min(START_TIMEOUT, max(1.0, self.settings.timeout))
 
-    async def request(
-        self, method: str, params: dict[str, Any], *, timeout: float,
-    ) -> Any:
-        raise NotImplementedError
+    def _rpc_body(
+        self, method: str, params: dict[str, Any], *, with_id: bool = True,
+    ) -> tuple[int | None, dict[str, Any]]:
+        """Build one JSON-RPC 2.0 request or notification payload."""
+        body: dict[str, Any] = {"jsonrpc": "2.0", "method": method, "params": params}
+        if not with_id:
+            return None, body
+        self._next_id += 1
+        body["id"] = self._next_id
+        return self._next_id, body
 
-    async def notify(self, method: str, params: dict[str, Any]) -> None:
-        raise NotImplementedError
-
-    async def close(self) -> None:
-        raise NotImplementedError
-
-    @property
-    def alive(self) -> bool:
-        raise NotImplementedError
-
-    def exit_detail(self) -> str:
-        """A one-line reason for the UI (the manager reports it)."""
-        raise NotImplementedError
+    @staticmethod
+    def _rpc_exception(error: Any) -> McpError:
+        """Turn a JSON-RPC ``error`` field into an :class:`McpError`."""
+        if isinstance(error, dict):
+            return McpError(
+                str(error.get("message") or error or "RPC error"),
+                rpc_code=error.get("code"),
+                rpc_data=error.get("data"),
+            )
+        return McpError(str(error or "RPC error"))
 
     async def list_tools(self) -> list[dict[str, Any]]:
         tools: list[dict[str, Any]] = []
@@ -696,10 +699,7 @@ class _StdioClient(_Client):
                 if future is None or future.done():
                     continue
                 if "error" in message:
-                    error = message.get("error") or {}
-                    future.set_exception(McpError(
-                        f"{error.get('message') or error or 'RPC error'}"
-                    ))
+                    future.set_exception(self._rpc_exception(message.get("error")))
                 else:
                     future.set_result(message.get("result"))
         except asyncio.CancelledError:
@@ -747,15 +747,12 @@ class _StdioClient(_Client):
     async def request(
         self, method: str, params: dict[str, Any], *, timeout: float,
     ) -> Any:
-        self._next_id += 1
-        request_id = self._next_id
+        request_id, payload = self._rpc_body(method, params)
+        assert request_id is not None
         future: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
         self._pending[request_id] = future
         try:
-            await self._write({
-                "jsonrpc": "2.0", "id": request_id,
-                "method": method, "params": params,
-            })
+            await self._write(payload)
             return await asyncio.wait_for(future, timeout=timeout)
         finally:
             # A timeout or a cancelled tool call must not leave the future
@@ -763,7 +760,7 @@ class _StdioClient(_Client):
             self._pending.pop(request_id, None)
 
     async def notify(self, method: str, params: dict[str, Any]) -> None:
-        await self._write({"jsonrpc": "2.0", "method": method, "params": params})
+        await self._write(self._rpc_body(method, params, with_id=False)[1])
 
 
 class _HttpClient(_Client):
@@ -944,27 +941,13 @@ class _HttpClient(_Client):
     async def _request_once(
         self, method: str, params: dict[str, Any], *, timeout: float,
     ) -> Any:
-        self._next_id += 1
-        request_id = self._next_id
-        messages = await self._post(
-            {
-                "jsonrpc": "2.0", "id": request_id,
-                "method": method, "params": params,
-            },
-            timeout=timeout,
-        )
+        request_id, payload = self._rpc_body(method, params)
+        messages = await self._post(payload, timeout=timeout)
         for message in messages:
             if str(message.get("id")) != str(request_id):
                 continue  # a server-initiated notification or a stale reply
-            error = message.get("error")
-            if error:
-                if isinstance(error, dict):
-                    raise McpError(
-                        str(error.get("message") or error),
-                        rpc_code=error.get("code"),
-                        rpc_data=error.get("data"),
-                    )
-                raise McpError(f"{error}")
+            if error := message.get("error"):
+                raise self._rpc_exception(error)
             return message.get("result")
         self._last_error = f"{method}: no response"
         raise McpError(self._last_error)
@@ -986,7 +969,7 @@ class _HttpClient(_Client):
         # a strict server may still answer with an error status; `_post`
         # turns that into an McpError, which start() surfaces.
         await self._post(
-            {"jsonrpc": "2.0", "method": method, "params": params},
+            self._rpc_body(method, params, with_id=False)[1],
             timeout=self.startup_timeout,
         )
 

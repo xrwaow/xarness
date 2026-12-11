@@ -133,20 +133,7 @@ class SessionImageStore:
     def load(self, image_id: str) -> bytes | None:
         if not self.persist:
             return self._memory.get(image_id)
-        try:
-            return _blob_path(self.name, image_id).read_bytes()
-        except (OSError, ValueError):
-            return None
-
-    def attachment(self, ref: ImageRef) -> ImageAttachment | None:
-        data = self.load(ref.id)
-        if data is None:
-            return None
-        return ImageAttachment(
-            name=ref.name, mime=ref.mime,
-            data_b64=base64.b64encode(data).decode("ascii"),
-            width=ref.width, height=ref.height,
-        )
+        return load_blob(self.name, image_id)
 
     def store(self, data: bytes) -> str:
         """Store raw uploaded bytes under their content hash; returns the id.
@@ -157,6 +144,16 @@ class SessionImageStore:
         image_id = hashlib.sha256(data).hexdigest()
         self._write(image_id, data)
         return image_id
+
+    def enable_persistence(self) -> None:
+        """Promote an in-memory draft image store to disk, flushing any
+        blobs uploaded before the first message."""
+        if self.persist:
+            return
+        self.persist = True
+        for image_id, data in list(self._memory.items()):
+            self._write(image_id, data)
+        self._memory.clear()
 
     def _write(self, image_id: str, data: bytes) -> None:
         if self.persist:

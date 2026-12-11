@@ -63,34 +63,38 @@ def line_count(text: str) -> int:
     return text.count("\n") + (0 if text.endswith("\n") else 1) if text else 0
 
 
-def path_arg(args_text: str) -> str:
-    value = json_tool_args(args_text).get("path")
+def _str_arg(args: dict, args_text: str, key: str, unescape: bool = False) -> str | None:
+    """Read a string field from parsed ``args``, salvaging from partial JSON."""
+    value = args.get(key)
     if isinstance(value, str):
         return value
-    return partial_string(args_text, "path") or ""
+    return partial_string(args_text, key, unescape=unescape)
+
+
+def path_arg(args_text: str) -> str:
+    return _str_arg(json_tool_args(args_text), args_text, "path") or ""
 
 
 def command_arg(args_text: str, unescape: bool = True) -> str:
-    args = json_tool_args(args_text)
-    value = args.get("command")
-    if isinstance(value, str):
-        return value
-    return partial_string(args_text, "command", unescape=unescape) or ""
+    return _str_arg(
+        json_tool_args(args_text), args_text, "command", unescape=unescape,
+    ) or ""
 
 
-def write_loc(args_text: str) -> int | None:
-    content = json_tool_args(args_text).get("content")
+def write_loc(args_text: str, args: dict | None = None) -> int | None:
+    parsed = json_tool_args(args_text) if args is None else args
+    content = parsed.get("content")
     if isinstance(content, str):
         return line_count(content)
     raw = partial_string(args_text, "content")
     return None if raw is None else line_count(raw.replace("\\\\", "").replace("\\n", "\n"))
 
 
-def edit_totals(args_text: str) -> tuple[int, int] | None:
+def edit_totals(args_text: str, args: dict | None = None) -> tuple[int, int] | None:
     """The ``+adds -dels`` one call's edits make, or None when nothing is
     countable yet. The same ``difflib`` count git and the TUI use, so a row
     cannot show two different numbers."""
-    args = json_tool_args(args_text)
+    args = json_tool_args(args_text) if args is None else args
     edits = args.get("edits")
     if not isinstance(edits, list):
         old, new = args.get("old_string"), args.get("new_string")
@@ -156,19 +160,19 @@ def display_name(tool_name: str) -> str:
     return f"{server} · {tool}" if tool else server
 
 
-def arg_detail(args_text: str) -> str:
+def arg_detail(args_text: str, args: dict | None = None) -> str:
     """A short, human argument for the one-line row.
 
     Common MCP tools name a file/query/url first; otherwise fall back to the
     compact JSON. Still-streaming JSON is salvaged for those same keys so the
     live row fills in as the model types."""
-    args = json_tool_args(args_text)
+    args = json_tool_args(args_text) if args is None else args
     for key in (
         "path", "file_path", "filename", "query", "url", "pattern",
         "command", "name", "prompt", "message",
     ):
-        value = args.get(key) or partial_string(args_text, key, unescape=True)
-        if isinstance(value, str) and value:
+        value = _str_arg(args, args_text, key, unescape=True)
+        if value:
             return " ".join(value.split())
     try:
         return json.dumps(args, ensure_ascii=False) if args else ""
@@ -177,11 +181,7 @@ def arg_detail(args_text: str) -> str:
 
 
 def bash_line(args_text: str) -> str:
-    """The command as one line, shared by the live and settled labels.
-
-    Not ``splitlines()[0]``: a command that opens with a blank line or spans
-    several lines would otherwise render as a bare "Running run_bash" while
-    it executes, only naming the command after it settled."""
+    """The command as one line, shared by the live and settled labels."""
     return " ".join(command_arg(args_text).split())
 
 
@@ -207,19 +207,21 @@ def derived(tool_name: str, args_text: str) -> Derived:
     ``+N path`` for a write, ``+A -D path`` for an edit, the command for
     bash, the path (and window) for a read, and the first meaningful
     argument otherwise (an MCP tool, a subagent prompt)."""
+    args = json_tool_args(args_text)
     if tool_name == "write_file":
-        path, loc = path_arg(args_text), write_loc(args_text)
+        path = _str_arg(args, args_text, "path") or ""
+        loc = write_loc(args_text, args)
         detail = " ".join(
             p for p in (f"+{loc}" if loc is not None else "", path) if p)
         return Derived(detail, loc or 0, 0, path)
     if tool_name == "edit_file":
-        path = path_arg(args_text)
-        adds, dels = edit_totals(args_text) or (0, 0)
+        path = _str_arg(args, args_text, "path") or ""
+        adds, dels = edit_totals(args_text, args) or (0, 0)
         counts = f"+{adds} -{dels}" if adds or dels else ""
         return Derived(" ".join(p for p in (counts, path) if p), adds, dels,
                        path)
     if tool_name == "read_file":
-        path, args = path_arg(args_text), json_tool_args(args_text)
+        path = _str_arg(args, args_text, "path") or ""
         ranges = [
             f"{key}={args[key]}" for key in ("start_line", "end_line")
             if args.get(key) is not None
@@ -227,5 +229,6 @@ def derived(tool_name: str, args_text: str) -> Derived:
         detail = f"{path} [{', '.join(ranges)}]" if ranges else path
         return Derived(detail.strip(), 0, 0, path)
     if tool_name == "run_bash":
-        return Derived(bash_line(args_text), 0, 0)
-    return Derived(arg_detail(args_text), 0, 0)
+        cmd = _str_arg(args, args_text, "command", unescape=True) or ""
+        return Derived(" ".join(cmd.split()), 0, 0)
+    return Derived(arg_detail(args_text, args), 0, 0)

@@ -136,6 +136,23 @@ _RUN_BASH_INSTEAD = (
 )
 
 
+def _prepare_text_path(
+    sandbox: SandboxConfig, raw_path: str, *, write: bool, consequence: str,
+) -> tuple[str, str] | ToolResult:
+    """Validate a text-file tool's path and refuse unrepresentable targets.
+
+    Returns ``(normalized_path, target_path)`` on success, or a refusal
+    :class:`ToolResult`."""
+    path, error = sandbox.normalize_tool_path(raw_path, write=write)
+    if error is not None:
+        return _denied(error)
+    assert path is not None
+    target = sandbox.tool_path(path)
+    if refusal := _refuse_unrepresentable(sandbox, path, target, consequence):
+        return refusal
+    return path, target
+
+
 def _refuse_unrepresentable(
     sandbox: SandboxConfig, path: str, target: str, consequence: str,
 ) -> ToolResult | None:
@@ -377,13 +394,8 @@ class ToolRegistry:
 
     @staticmethod
     def _schema_of(tool: Tool) -> dict[str, Any]:
-        """The provider-facing ``parameters`` object for one tool.
-
-        Generated from the args model and flattened for local servers (see
-        :meth:`_flatten_schema`, which also drops every ``title``)."""
-        schema = tool.args_model.model_json_schema()
-        defs = schema.pop("$defs", {})
-        return ToolRegistry._flatten_schema(schema, defs)
+        """The provider-facing ``parameters`` object for one tool."""
+        return flatten_json_schema(tool.args_model.model_json_schema())
 
     def register(self, tool: Tool) -> None:
         self._tools[tool.name] = tool
@@ -551,16 +563,13 @@ def _make_read_tool(sandbox: SandboxConfig, default_timeout: float) -> Tool:
         ReadFileArgs,
     )
     async def read_file(args: ReadFileArgs) -> ToolResult:
-        path, error = sandbox.normalize_tool_path(args.path)
-        if error is not None:
-            return _denied(error)
-        target = sandbox.tool_path(path)
-
-        if refusal := _refuse_unrepresentable(
-            sandbox, path, target,
-            "read_file returns text, so it cannot show these bytes.",
-        ):
-            return refusal
+        prepared = _prepare_text_path(
+            sandbox, args.path, write=False,
+            consequence="read_file returns text, so it cannot show these bytes.",
+        )
+        if isinstance(prepared, ToolResult):
+            return prepared
+        path, target = prepared
 
         start = args.start_line
         end = args.end_line
@@ -686,16 +695,13 @@ def _make_write_tool(sandbox: SandboxConfig, default_timeout: float) -> Tool:
     )
     async def write_file(args: WriteFileArgs) -> ToolResult:
         content = args.content
-        path, error = sandbox.normalize_tool_path(args.path, write=True)
-        if error is not None:
-            return _denied(error)
-
-        target = sandbox.tool_path(path)
-        if refusal := _refuse_unrepresentable(
-            sandbox, path, target,
-            "write_file writes text and would replace these bytes.",
-        ):
-            return refusal
+        prepared = _prepare_text_path(
+            sandbox, args.path, write=True,
+            consequence="write_file writes text and would replace these bytes.",
+        )
+        if isinstance(prepared, ToolResult):
+            return prepared
+        path, target = prepared
         # One bwrap spawn, not two: report whether the file existed before
         # ("created" vs "overwrote") and write it in the same shell. The
         # content travels on stdin (tee), so no quoting issues.
@@ -803,23 +809,19 @@ def _make_edit_tool(sandbox: SandboxConfig, default_timeout: float) -> Tool:
         EditFileArgs,
     )
     async def edit_file(args: EditFileArgs) -> ToolResult:
-        path, error = sandbox.normalize_tool_path(args.path, write=True)
-        if error is not None:
-            return _denied(error)
-
         edits = args.edits
         if not edits:
             return _bad("'edits' must be a non-empty list")
         for index, edit in enumerate(edits, 1):
             if not edit.old_string:
                 return _bad(f"edit {index} needs a non-empty 'old_string'")
-
-        target = sandbox.tool_path(path)
-        if refusal := _refuse_unrepresentable(
-            sandbox, path, target,
-            "edit_file replaces text and cannot edit these bytes.",
-        ):
-            return refusal
+        prepared = _prepare_text_path(
+            sandbox, args.path, write=True,
+            consequence="edit_file replaces text and cannot edit these bytes.",
+        )
+        if isinstance(prepared, ToolResult):
+            return prepared
+        path, target = prepared
 
         read_result = await run_in_sandbox(
             sandbox, ["cat", "--", target], timeout=default_timeout)
@@ -1205,23 +1207,24 @@ def mcp_tools(manager: McpManager) -> list[Tool]:
     return [tool_for(meta) for meta in manager.tool_specs()]
 
 
+def flatten_json_schema(raw: dict[str, Any]) -> dict[str, Any]:
+    """Flatten a JSON schema (inlining ``$defs``/``definitions`` and optional
+    ``anyOf: [..., null]``) for small local servers."""
+    schema = copy.deepcopy(raw)
+    defs = schema.pop("$defs", {}) or schema.pop("definitions", {})
+    return ToolRegistry._flatten_schema(schema, defs)
+
+
 def _mcp_schema(input_schema: dict[str, Any]) -> dict[str, Any]:
     """Make a server's input schema palatable to the provider's tool API.
 
-    The registry's flattener already exists for pydantic schemas (local
-    servers reject ``$ref``/``$defs``), so reuse it rather than writing a
-    second dialect. Anything that is not a usable JSON object schema falls
-    back to an empty object schema (the server still validates the call).
-    """
+    Anything that is not a usable JSON object schema falls back to an empty
+    object schema (the server still validates the call)."""
     empty: dict[str, Any] = {"type": "object", "properties": {}}
     if not isinstance(input_schema, dict) or not input_schema:
         return empty
-    schema = copy.deepcopy(input_schema)
-    defs = schema.pop("$defs", {}) or schema.pop("definitions", {})
     try:
-        flat = ToolRegistry._flatten_schema(schema, defs)
+        flat = flatten_json_schema(input_schema)
     except Exception:  # noqa: BLE001 - an un-flattenable schema degrades to an empty object schema
         return empty
-    if not isinstance(flat, dict):
-        return empty
-    return {"type": "object", "properties": {}, **flat}
+    return {"type": "object", "properties": {}, **flat} if isinstance(flat, dict) else empty

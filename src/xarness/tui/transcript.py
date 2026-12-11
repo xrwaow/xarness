@@ -32,6 +32,7 @@ from functools import singledispatch
 from pathlib import Path
 from typing import ClassVar
 
+from markdown_it import MarkdownIt
 from rich import box
 from rich.cells import cell_len
 from rich.console import Console
@@ -82,7 +83,7 @@ from .tool_view import (
 )
 from .widgets import highlight_code
 
-_FENCE_RE = re.compile(r"```.*?```", re.DOTALL)
+_MD_PARSER = MarkdownIt().enable("strikethrough").enable("table")
 
 # Live tool output is capped so a runaway command cannot pin megabytes in the
 # transcript; the full output is still persisted on the result message.
@@ -93,11 +94,47 @@ UNDO_LABEL = "↩ undo to here"
 
 
 def split_settled(text: str) -> tuple[str, str]:
-    """Split at the end of the last complete fenced block: (settled, tail)."""
-    last_end = 0
-    for match in _FENCE_RE.finditer(text):
-        last_end = match.end()
-    return text[:last_end], text[last_end:]
+    """Split completed top-level markdown blocks from the streaming tail.
+
+    Only inspects complete lines (up to the last newline) so partial lines keep
+    accumulating in ``live``. A heading, horizontal rule, or closed fence
+    settles immediately; any other block (paragraph, list, quote, table)
+    settles once followed by another block or a blank line.
+    """
+    if "\n" not in text:
+        return "", text
+    lines = text.splitlines(keepends=True)
+    if text.endswith("\n"):
+        complete_lines, trailing = lines, ""
+    else:
+        complete_lines, trailing = lines[:-1], lines[-1]
+    if not complete_lines:
+        return "", text
+    complete = "".join(complete_lines)
+    top = [
+        t for t in _MD_PARSER.parse(complete)
+        if t.level == 0 and t.nesting >= 0 and t.map
+    ]
+    if not top:
+        return "", text
+    last = top[-1]
+    if last.type == "fence":
+        end_line = complete_lines[last.map[1] - 1].lstrip()
+        closed = (
+            last.map[1] - last.map[0] >= 2
+            and end_line.startswith(last.markup)
+            and end_line.strip().strip(last.markup[0]) == ""
+        )
+        settle_to = last.map[1] if closed else last.map[0]
+    elif last.type in ("heading_open", "hr"):
+        settle_to = last.map[1]
+    elif not complete_lines[-1].strip():
+        settle_to = len(complete_lines)
+    else:
+        settle_to = last.map[0]
+    if settle_to <= 0:
+        return "", text
+    return "".join(complete_lines[:settle_to]), "".join(complete_lines[settle_to:]) + trailing
 
 
 class ToolStatus(Enum):
@@ -184,8 +221,11 @@ class AssistantItem(TranscriptItem):
     finalized: bool = False
 
     def append_delta(self, text: str) -> None:
-        """Fold a delta into the live tail, settling any closed fence."""
+        """Fold a delta into the live tail, settling completed markdown blocks
+        as soon as a newline arrives."""
         self.live += text
+        if "\n" not in text:
+            return
         settled, remainder = split_settled(self.live)
         if settled:
             self.chunks.append(settled)
@@ -829,6 +869,30 @@ def render_strips(renderable, width: int) -> list[Strip]:
 _LOGICAL_WIDTH = 4096
 
 
+@dataclass(frozen=True)
+class RowCopy:
+    """How one rendered strip row behaves when copied.
+
+    * ``starts``: ``True`` when the row opens a logical line, ``False`` when
+      it is a soft-wrap continuation of the row above.
+    * ``chrome``: leading layout cells to drop when the selection covers them
+      (the presenter's 1-cell gutter, or the 2-cell ``› `` / hanging indent on
+      a user message).
+    * ``skip``: pure layout padding (user box top/bottom): never copied.
+    * ``source``: ``(block_id, markdown)`` for blocks whose on-screen form
+      diverges from the LLM's markdown (blockquotes, tables). Selecting the
+      block copies the original markdown once instead of box-drawing or ``▌``.
+    """
+
+    starts: bool = True
+    chrome: int = 0
+    skip: bool = False
+    source: tuple[int, str] | None = None
+
+    def shift(self, chrome: int) -> RowCopy:
+        return RowCopy(self.starts, self.chrome + chrome, self.skip, self.source)
+
+
 def _align_rows(visual: list[str], logical: list[str]) -> list[bool]:
     """Map visual rows onto logical rows: ``True`` where a visual row starts
     a new logical line, ``False`` where it is a soft-wrap continuation.
@@ -862,43 +926,35 @@ def _align_rows(visual: list[str], logical: list[str]) -> list[bool]:
     return starts
 
 
-def render_tagged(renderable, width: int) -> tuple[list[Strip], list[bool]]:
-    """``render_strips`` plus a per-row flag: ``True`` when the row starts a
-    new logical line, ``False`` when it is a soft-wrap continuation of the row
-    above (the copy path pastes such a line as one line, not two).
-
-    A ``Text`` is exact: rich wraps each ``\\n``-separated line independently,
-    so rendering the split pieces is identical to rendering the whole, and
-    ``Text.split`` keeps the styles. Markdown has no line boundaries to read
-    back, so its rows are tagged by :func:`_align_rows`; anything else
-    (tables, headings) copies per-row.
-    """
+def render_tagged(renderable, width: int) -> tuple[list[Strip], list[RowCopy]]:
+    """``render_strips`` plus per-row :class:`RowCopy` metadata so copying can
+    undo soft wraps and recover markdown sources."""
     if isinstance(renderable, Text):
         strips: list[Strip] = []
-        starts: list[bool] = []
+        tags: list[RowCopy] = []
         for piece in renderable.split():
             rows = render_strips(piece, width)
             strips += rows
-            starts += [True] + [False] * (len(rows) - 1)
-        return strips, starts
+            tags += [RowCopy(True)] + [RowCopy(False)] * (len(rows) - 1)
+        return strips, tags
     strips = render_strips(renderable, width)
     if isinstance(renderable, RichMarkdown):
         logical = render_strips(renderable, _LOGICAL_WIDTH)
-        return strips, _align_rows(
+        flags = _align_rows(
             [s.text.rstrip() for s in strips],
             [s.text.rstrip() for s in logical],
         )
-    return strips, [True] * len(strips)
+        return strips, [RowCopy(f) for f in flags]
+    return strips, [RowCopy()] * len(strips)
 
 
 @dataclass(frozen=True)
 class TaggedPresentation(Presentation):
-    """A :class:`~textual_flowview.Presentation` that also carries, per strip
-    row, whether it starts a logical line. ``present`` tags rows as it renders
-    and the view's copy path reads the flags back off the cached presentation,
-    so they always belong to the strips on screen (whatever width/revision)."""
+    """A :class:`~textual_flowview.Presentation` that also carries per-row
+    :class:`RowCopy` metadata. ``present`` tags rows as it renders and the
+    view's copy path reads them back off the cached presentation."""
 
-    starts: tuple[bool, ...] = ()
+    copy: tuple[RowCopy, ...] = ()
 
 
 _RENDER_LOG = Path("~/.local/state/xarness/tui-render.log").expanduser()
@@ -1019,7 +1075,7 @@ class Presenter:
         # (visible as words losing their final letter).
         item_width = width if item.full_width else max(1, width - 1)
         try:
-            strips, starts = render_item(item, self, entry, item_width)
+            strips, copy = render_item(item, self, entry, item_width)
         except Exception as exc:
             # FlowView only surfaces `{type}: {exc}` — without the traceback
             # a render bug is undebuggable. Log the full trace (re-raise so
@@ -1040,14 +1096,16 @@ class Presenter:
             strips = [
                 Strip.join([inset, s]).adjust_cell_length(width) for s in strips
             ]
+            copy = [c.shift(1) for c in copy]
         # Vertical rhythm (the old widget CSS is ignored here — the presenter
         # paints raw strips, so it owns the spacing):
         if item.full_width:
             # Old UserMessage CSS: `padding: 1 0` (surface-coloured blank row
             # inside the box, above and below the text).
             pad = Strip.blank(width, Style(bgcolor=theme.PALETTE["surface"]))
+            pad_copy = RowCopy(skip=isinstance(item, UserItem))
             strips = [pad, *strips, pad]
-            starts = [True, *starts, True]
+            copy = [pad_copy, *copy, pad_copy]
         leading = item.leading_blanks(self._previous_item(entry))
         if leading:
             # Styled: unstyled filler cells make the selection highlighter
@@ -1055,7 +1113,7 @@ class Presenter:
             strips = [
                 Strip.blank(width, base_style) for _ in range(leading)
             ] + strips
-            starts = [True] * leading + starts
+            copy = [RowCopy()] * leading + copy
         # Give every cell an explicit palette base (fg AND bg). Cell styles
         # win, so user pads, diff tints and syntax colors are kept. The
         # drag-selection highlight is unaffected: ChatFlowView.render_line
@@ -1068,7 +1126,7 @@ class Presenter:
             # messages, outside the box.
             self._hits[entry.id] = (leading, _undo_span(strips))
         return TaggedPresentation(
-            height=len(strips), strips=strips, starts=tuple(starts),
+            height=len(strips), strips=strips, copy=tuple(copy),
         )
 
     def _previous_item(self, entry) -> object | None:
@@ -1086,7 +1144,7 @@ class Presenter:
 
     # -- user ---------------------------------------------------------------
 
-    def _user(self, entry, width: int) -> tuple[list[Strip], list[bool]]:
+    def _user(self, entry, width: int) -> tuple[list[Strip], list[RowCopy]]:
         item: UserItem = entry.item
         key = (self.epoch, width, item.text, item.undo_armed, len(item.images))
 
@@ -1108,7 +1166,7 @@ class Presenter:
             # CSS: `background: $c-surface`), padded to the full view width.
             bg = Style(bgcolor=p["surface"])
             strips: list[Strip] = []
-            starts: list[bool] = []
+            copy: list[RowCopy] = []
             for i, r in enumerate(rows):
                 block, flags = _prefix_strips(*render_tagged(r, width - 2), width)
                 if i == 0:
@@ -1117,8 +1175,8 @@ class Presenter:
                         block[0].crop(2, width),
                     ])
                 strips.extend(s.apply_style(bg) for s in block)
-                starts.extend(flags)
-            return strips, starts
+                copy.extend(c.shift(2) for c in flags)
+            return strips, copy
 
         return _cached(self, entry, key, build)
 
@@ -1138,11 +1196,11 @@ class Presenter:
 
     # -- assistant ------------------------------------------------------------
 
-    def _assistant(self, entry, width: int) -> tuple[list[Strip], list[bool]]:
+    def _assistant(self, entry, width: int) -> tuple[list[Strip], list[RowCopy]]:
         item: AssistantItem = entry.item
         p = theme.PALETTE
         body: list[Strip] = []
-        starts: list[bool] = []
+        copy: list[RowCopy] = []
         chunks = self._chunks.setdefault(entry.id, {})
         if len(chunks) > 2_000:
             chunks.clear()
@@ -1156,21 +1214,21 @@ class Presenter:
                 cached = _settled_tagged(chunk, width, pad_leading=pad_leading)
                 chunks[key] = cached
             body.extend(cached[0])
-            starts.extend(cached[1])
+            copy.extend(cached[1])
         tail = item.live.rstrip()
         if tail:
-            tail_strips, tail_starts = render_tagged(
+            tail_strips, tail_copy = render_tagged(
                 Text(tail, style=p["text"]), width,
             )
             body.extend(tail_strips)
-            starts.extend(tail_starts)
+            copy.extend(tail_copy)
         # No marker, no indent: markdown and plan text start flush at the
         # left edge (tool and CoT rows keep their dot).
-        return body, starts
+        return body, copy
 
     # -- thinking ---------------------------------------------------------
 
-    def _thinking(self, entry, width: int) -> tuple[list[Strip], list[bool]]:
+    def _thinking(self, entry, width: int) -> tuple[list[Strip], list[RowCopy]]:
         item: ThinkingItem = entry.item
         p = theme.PALETTE
         now = time.monotonic()
@@ -1215,7 +1273,7 @@ class Presenter:
 
     # -- tool call ----------------------------------------------------------
 
-    def _tool(self, entry, width: int) -> tuple[list[Strip], list[bool]]:
+    def _tool(self, entry, width: int) -> tuple[list[Strip], list[RowCopy]]:
         item: ToolItem = entry.item
         p = theme.PALETTE
         label = item.name
@@ -1275,7 +1333,7 @@ class Presenter:
 
     # -- the pending strip ---------------------------------------------------
 
-    def _shimmering(self, item: PendingItem, width: int) -> tuple[list[Strip], list[bool]]:
+    def _shimmering(self, item: PendingItem, width: int) -> tuple[list[Strip], list[RowCopy]]:
         p = theme.PALETTE
         # The running time is drawn dimmed, like a settled block's detail:
         # only the label sweeps.
@@ -1293,7 +1351,7 @@ class Presenter:
 
     # -- one-liners -----------------------------------------------------------
 
-    def _line(self, item: LineItem, width: int) -> tuple[list[Strip], list[bool]]:
+    def _line(self, item: LineItem, width: int) -> tuple[list[Strip], list[RowCopy]]:
         p = theme.PALETTE
         color_key = {
             "error": "error", "warn": "warning", "success": "success",
@@ -1303,7 +1361,7 @@ class Presenter:
         text = Text(f"{glyph}{item.text}", style=p[color_key])
         return render_tagged(text, width)
 
-    def _footer(self, item: TurnSummaryItem, width: int) -> tuple[list[Strip], list[bool]]:
+    def _footer(self, item: TurnSummaryItem, width: int) -> tuple[list[Strip], list[RowCopy]]:
         """The per-turn footer: wall time and ``↑in ↓out`` token spend."""
         text = f"Worked for {format_duration(item.total)}"
         if item.busy is not None and item.idle is not None:
@@ -1415,78 +1473,89 @@ class _Markdown(RichMarkdown):
     )
 
 
-_HEADING_LINE_RE = re.compile(r"(?m)^(?=#{1,6}[ \t])")
+# Blocks whose rendered form diverges from the LLM's markdown (box-drawing
+# tables, '▌' quotes) carry their verbatim markdown source for copy.
+_RAW_COPY_TOKENS = frozenset({"blockquote_open", "table_open"})
+_block_seq = 0
 
 
 def _settled_tagged(
     text: str, width: int, *, pad_leading: bool = False,
-) -> tuple[list[Strip], list[bool]]:
-    """Render a settled assistant chunk: markdown prose plus code fences.
+) -> tuple[list[Strip], list[RowCopy]]:
+    """Render a settled assistant chunk: markdown blocks plus code fences.
 
-    rich.markdown's inter-block blank lines are dropped so prose stays
-    contiguous, except that headings get one blank line above and code blocks
-    one above and below. Headings are split into their own parts so that blank
-    can be inserted independently of rich's version-specific heading layout.
-    Bare fences stay uncolored. ``pad_leading`` controls whether a block on
-    the chunk's first line gets top padding (False for an answer's first
-    line). Returns the strips plus, per strip, whether it starts a logical
-    line (see :func:`render_tagged`), so a copy can undo the terminal's soft
-    wraps.
+    Parsed into top-level markdown-it blocks so headings get a blank line
+    above, code fences get one above and below (with bare fences left
+    uncolored), and blockquotes/tables carry their verbatim markdown source
+    on their :class:`RowCopy` metadata for copy. ``pad_leading`` controls
+    whether a block on the chunk's first line gets top padding (False for an
+    answer's first line).
     """
-    # (renderable, is_prose, blank_line_before); code blocks always get a
-    # blank line after as well.
-    parts: list[tuple[object, bool, bool]] = []
-    pos = 0
-
-    def add_prose(chunk: str) -> None:
-        prose = chunk.strip("\n")
-        if not prose.strip():
-            return
-        # rich.markdown collapses single newlines into spaces; make them
-        # hard breaks so "line1\nline2" renders as two lines.
-        prose = re.sub(r"(?<!\n)\n(?!\n)", "  \n", prose)
-        seen_content = pad_leading or bool(parts)
-        for segment in _HEADING_LINE_RE.split(prose):
-            if not segment.strip():
-                continue
-            is_heading = _HEADING_LINE_RE.match(segment) is not None
-            parts.append((_Markdown(segment), True, is_heading and seen_content))
-            seen_content = True
-
-    for match in re.finditer(r"```([^\n`]*)\n(.*?)```", text, re.DOTALL):
-        add_prose(text[pos: match.start()])
-        language = match.group(1).strip()
-        code = match.group(2)
-        # Bare fences stay plain: pygments would guess a lexer and paint
-        # prose-like blocks in arbitrary token colors.
-        body = highlight_code(code, language=language) if language else Text(code)
-        # No blank above a block that opens the answer.
-        parts.append((body, False, pad_leading or bool(parts)))
-        pos = match.end()
-    add_prose(text[pos:])
-
+    global _block_seq
+    lines = text.splitlines()
+    tokens = _MD_PARSER.parse(text)
     strips: list[Strip] = []
-    starts: list[bool] = []
-    for part, is_prose, pad_top in parts:
+    copy: list[RowCopy] = []
+    seen_content = pad_leading
+
+    for idx, token in enumerate(tokens):
+        if token.level != 0 or token.nesting < 0 or not token.map:
+            continue
+        raw = "\n".join(lines[token.map[0]:token.map[1]]).strip("\n")
+        is_fence = token.type == "fence"
+        if is_fence:
+            language = token.info.strip()
+            part = (
+                highlight_code(token.content, language=language)
+                if language else Text(token.content)
+            )
+            source = None
+            pad_top = seen_content
+        else:
+            if not raw.strip():
+                continue
+            # rich.markdown collapses single newlines into spaces; make them
+            # hard breaks so "line1\nline2" renders as two lines.
+            part = _Markdown(re.sub(r"(?<!\n)\n(?!\n)", "  \n", raw))
+            has_raw_child = token.type in _RAW_COPY_TOKENS
+            if not has_raw_child and token.nesting == 1:
+                for child in tokens[idx + 1:]:
+                    if child.level == 0:
+                        break
+                    if child.type in _RAW_COPY_TOKENS:
+                        has_raw_child = True
+                        break
+            if has_raw_child:
+                _block_seq += 1
+                source = (_block_seq, raw)
+            else:
+                source = None
+            pad_top = token.type == "heading_open" and seen_content
+
         rendered, flags = render_tagged(part, width)
-        if is_prose:
-            # rich.markdown emits a blank line between every block
-            # (paragraphs, headings, lists...). Drop all blank strips so
-            # prose renders contiguously.
-            pairs = [(s, f) for s, f in zip(rendered, flags) if s.text.strip()]
-        else:  # code keeps its inner layout, minus the outer blank rows
+        if is_fence:  # code keeps its inner layout, minus the outer blank rows
             keep = [i for i, s in enumerate(rendered) if s.text.strip()]
             pairs = list(zip(rendered, flags))[keep[0]:keep[-1] + 1] if keep else []
+        else:
+            # Drop rich.markdown's inter-block blank strips so prose stays
+            # contiguous.
+            pairs = [(s, f) for s, f in zip(rendered, flags) if s.text.strip()]
+        if not pairs:
+            continue
+        seen_content = True
         # Never stack two gap rows (e.g. code bottom padding + heading top).
-        if pad_top and pairs and (not strips or strips[-1].text.strip()):
+        if pad_top and (not strips or strips[-1].text.strip()):
             strips.append(Strip.blank(width))
-            starts.append(True)
-        strips += [s for s, _ in pairs]
-        starts += [f for _, f in pairs]
-        if not is_prose and pairs:
+            copy.append(RowCopy())
+        strips.extend(s for s, _ in pairs)
+        copy.extend(
+            RowCopy(f.starts, f.chrome, f.skip, source) if source is not None else f
+            for _, f in pairs
+        )
+        if is_fence:
             strips.append(Strip.blank(width))
-            starts.append(True)
-    return strips, starts
+            copy.append(RowCopy())
+    return strips, copy
 
 
 def _tool_head(item: ToolItem, view: ToolCallView) -> Text:
@@ -1505,47 +1574,47 @@ def _tool_head(item: ToolItem, view: ToolCallView) -> Text:
 
 
 @singledispatch
-def render_item(item, presenter, entry, width: int) -> tuple[list[Strip], list[bool]]:
+def render_item(item, presenter, entry, width: int) -> tuple[list[Strip], list[RowCopy]]:
     return render_tagged(Text(repr(item)), width)
 
 
 @render_item.register
-def _(item: UserItem, presenter, entry, width: int) -> tuple[list[Strip], list[bool]]:
+def _(item: UserItem, presenter, entry, width: int) -> tuple[list[Strip], list[RowCopy]]:
     return presenter._user(entry, width)
 
 
 @render_item.register
-def _(item: AssistantItem, presenter, entry, width: int) -> tuple[list[Strip], list[bool]]:
+def _(item: AssistantItem, presenter, entry, width: int) -> tuple[list[Strip], list[RowCopy]]:
     return presenter._assistant(entry, width)
 
 
 @render_item.register
-def _(item: ThinkingItem, presenter, entry, width: int) -> tuple[list[Strip], list[bool]]:
+def _(item: ThinkingItem, presenter, entry, width: int) -> tuple[list[Strip], list[RowCopy]]:
     return presenter._thinking(entry, width)
 
 
 @render_item.register
-def _(item: ToolItem, presenter, entry, width: int) -> tuple[list[Strip], list[bool]]:
+def _(item: ToolItem, presenter, entry, width: int) -> tuple[list[Strip], list[RowCopy]]:
     return presenter._tool(entry, width)
 
 
 @render_item.register
-def _(item: PendingItem, presenter, entry, width: int) -> tuple[list[Strip], list[bool]]:
+def _(item: PendingItem, presenter, entry, width: int) -> tuple[list[Strip], list[RowCopy]]:
     return presenter._shimmering(item, width)
 
 
 @render_item.register
-def _(item: LineItem, presenter, entry, width: int) -> tuple[list[Strip], list[bool]]:
+def _(item: LineItem, presenter, entry, width: int) -> tuple[list[Strip], list[RowCopy]]:
     return presenter._line(item, width)
 
 
 @render_item.register
-def _(item: TurnSummaryItem, presenter, entry, width: int) -> tuple[list[Strip], list[bool]]:
+def _(item: TurnSummaryItem, presenter, entry, width: int) -> tuple[list[Strip], list[RowCopy]]:
     return presenter._footer(item, width)
 
 
 @render_item.register
-def _(item: DividerItem, presenter, entry, width: int) -> tuple[list[Strip], list[bool]]:
+def _(item: DividerItem, presenter, entry, width: int) -> tuple[list[Strip], list[RowCopy]]:
     return render_tagged(Text(item.text, style=theme.PALETTE["accent"]), width)
 
 
@@ -1571,18 +1640,18 @@ def _cached(presenter, entry, key, build):
 
 
 def _prefix_strips(
-    strips: list[Strip], starts: list[bool], width: int,
+    strips: list[Strip], tags: list[RowCopy], width: int,
     prefix_seg: Segment | None = None,
-) -> tuple[list[Strip], list[bool]]:
+) -> tuple[list[Strip], list[RowCopy]]:
     """Prefix already-rendered body strips (rendered at ``width - 2``) with a
     two-cell column to ``width``: a blank indent when ``prefix_seg`` is None
     (the hanging indent under a marker row), otherwise the given two-cell
     segment — e.g. the '│ ' expand bar of an expanded tool body. Row for
-    row, so the logical-line flags carry over unchanged."""
+    row, so the copy metadata carries over unchanged."""
     prefix = Strip.blank(2) if prefix_seg is None else Strip([prefix_seg], 2)
     return (
         [Strip.join([prefix, s]).adjust_cell_length(width) for s in strips],
-        starts,
+        tags,
     )
 
 

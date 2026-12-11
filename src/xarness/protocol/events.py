@@ -19,7 +19,7 @@ from .views import DiffInfo, SessionSummary, Snapshot, Status
 # Bumped whenever a wire model changes shape incompatibly. The client's
 # connect-time check shuts down a stale host rather than sending it a
 # command its older command union would reject with a 422.
-PROTOCOL_VERSION = 26
+PROTOCOL_VERSION = 27
 
 # Error convention: every route fails with HTTP 4xx (400 bad request, 404
 # missing session/path), commands included — a rejected command raises

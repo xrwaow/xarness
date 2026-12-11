@@ -112,14 +112,6 @@ class Filter(CommandBase):
     add: bool
 
 
-class Ref(CommandBase):
-    """Add/remove an external reference path for the session's workspace."""
-
-    type: Literal["ref"] = "ref"
-    path: str
-    add: bool
-
-
 class SetMcpServerScope(CommandBase):
     """Set where one MCP server's on/off choice lives (idle only).
 
@@ -154,7 +146,7 @@ class AddMcpServer(McpServerSpec):
 Command = Annotated[
     SendMessage | Cancel | AnswerAsk | DiscardQueued | FlushQueued | Rollback
     | Compact | Accept | Reject | SetMode | SetViewState | SwitchModel
-    | SetEffort | SetSandbox | Filter | Ref | SetMcpServerScope
+    | SetEffort | SetSandbox | Filter | SetMcpServerScope
     | SetMcpToolEnabled | AddMcpServer,
     Field(discriminator="type"),
 ]
@@ -183,7 +175,14 @@ class CreateSessionRequest(BaseModel):
 
     ``sandbox`` names a sandbox profile; ``use_sandbox``/``network``/``gpu``/
     ``enable_tracking`` are the tri-state CLI overrides (None = keep the
-    profile's value, which is also what an absent flag sends)."""
+    profile's value, which is also what an absent flag sends).
+
+    ``draft=True`` creates a real hosted :class:`Session` that is neither
+    listed in ``GET /v1/sessions`` nor persisted until its first
+    ``send_message`` promotes it — so every pre-session slash command
+    (``/tools``, ``/diff``, ``/accept``, ``/reject``, ``/model``, ``/effort``,
+    ``/sandbox``, ``/mode``, ``/filter``) uses the exact same session
+    endpoints as a started chat."""
 
     workspace: str | None = None
     model: str | None = None
@@ -192,12 +191,14 @@ class CreateSessionRequest(BaseModel):
     cot_strength: str | None = None
     sandbox: str | None = None
     preset: str | None = None
+    mode: Mode = "write"
     no_init_repo: bool = False
     use_sandbox: bool | None = None
     network: bool | None = None
     gpu: bool | None = None
     enable_tracking: bool | None = None
     no_session: bool = False
+    draft: bool = False
     first_message: str | None = None
     # The view state the creating client had selected, so a session started
     # from a narrowed view keeps that view.

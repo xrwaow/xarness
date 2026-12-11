@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -125,3 +127,61 @@ def parse_range(spec: str | None, total: int) -> tuple[int, int]:
     start, stop = text.split(":")
     start = min(max(bound(start, 0), 0), total)
     return start, min(max(bound(stop, total), start), total)
+
+
+class Coalescer:
+    """Coalesce repeated triggers into one trailing async run at a time.
+
+    A trigger arriving while ``fn`` is running sets the dirty flag so one
+    more run follows instead of dropping the update. ``delay`` > 0 turns it
+    into a trailing debounce (sleeping before each run)."""
+
+    def __init__(
+        self, fn: Callable[[], Awaitable[None]], *, delay: float = 0.0,
+    ) -> None:
+        self._fn = fn
+        self._delay = delay
+        self._dirty = False
+        self._task: asyncio.Task[None] | None = None
+
+    def trigger(self) -> None:
+        self._dirty = True
+        if self._task is not None and not self._task.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._task = loop.create_task(self._run())
+
+    async def _run(self) -> None:
+        try:
+            while self._dirty:
+                self._dirty = False
+                if self._delay:
+                    await asyncio.sleep(self._delay)
+                await self._fn()
+        finally:
+            self._task = None
+
+    async def flush(self) -> None:
+        """Wait for any in-flight run to finish."""
+        if self._task is not None:
+            try:
+                await self._task
+            except asyncio.CancelledError:
+                pass
+            self._task = None
+
+    async def cancel(self) -> None:
+        """Cancel any pending/in-flight run and wait for it to unwind."""
+        self._dirty = False
+        task = self._task
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):  # noqa: S110,BLE001
+                pass
+        self._task = None
+

@@ -38,17 +38,25 @@ import os
 import shutil
 import sqlite3
 from bisect import bisect_left
-from collections.abc import Collection, Iterable
+from collections.abc import Awaitable, Callable, Collection, Iterable
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from .gitwork import TurnCheckpoint
+    from .sandbox import SandboxConfig
 
 from . import gitwork, session_store
 from .errors import SessionError
-from .protocol.views import DiffFileInfo, DiffGroup, DiffInfo, DiffScope
+from .protocol.views import (
+    DiffFileInfo,
+    DiffGroup,
+    DiffInfo,
+    DiffScope,
+    WorkspaceRebaselineResult,
+)
 from .util import utcnow_iso
 
 # Tools whose successful call is recorded as a workspace event.
@@ -185,6 +193,75 @@ class WorkspaceState:
                 _write_event(db, self.root, event)
         self.events.append(event)
 
+    async def observe_tool_call(
+        self,
+        *,
+        session: str,
+        turn: str | None,
+        tool: str,
+        arguments_json: str,
+        workspace: Path,
+        sandbox: SandboxConfig | None = None,
+    ) -> Callable[[], Awaitable[None]] | None:
+        """Capture the "before" state for a mutating tool call and return an
+        async recorder to invoke once the tool finishes.
+
+        Returns None for read-only tools or targets outside this repo."""
+        if tool in _EXPLICIT_WRITES:
+            target = _write_target(self.root, workspace, sandbox, arguments_json)
+            if target is None:
+                return None
+            return partial(self._record_write, session, turn, tool, *target)
+        if tool != "run_bash":
+            return None
+        before = await self.observe()
+        ignored_before = await self.ignored()
+        return partial(self._record_bash, session, turn, tool, before, ignored_before)
+
+    async def _record_write(
+        self, session: str, turn: str | None, tool: str,
+        path: str, before: bytes | None,
+    ) -> None:
+        """Log one explicit write with the blob shas of its own delta.
+
+        Runs under the workspace lock so an event lands entirely before or
+        entirely after an ``/accept`` or ``/reject``."""
+        async with self.lock:
+            try:
+                after: bytes | None = (self.root / path).read_bytes()
+            except OSError:
+                after = None
+            try:
+                writes = () if before == after else ((
+                    path,
+                    None if before is None else await gitwork.write_blob(self, before),
+                    None if after is None else await gitwork.write_blob(self, after),
+                ),)
+            except gitwork.GitWorktreeError:
+                writes = ()
+            self.record(
+                session=session, tool=tool, turn=turn,
+                paths=(path,), auto=(), writes=writes,
+            )
+
+    async def _record_bash(
+        self, session: str, turn: str | None, tool: str,
+        before: str, ignored_before: tuple[str, ...],
+    ) -> None:
+        """Log what one shell command changed from the snapshots around it."""
+        async with self.lock:
+            try:
+                after = await self.observe(locked=True)
+                ignored_after = await self.ignored()
+            except gitwork.GitWorktreeError:
+                return
+            files = await gitwork.tree_diff_stat(self, before, after)
+            self.record(
+                session=session, tool=tool, turn=turn,
+                paths=tuple(f.path for f in files),
+                auto=tuple(sorted(set(ignored_after) - set(ignored_before))),
+            )
+
     def _sync_events(self) -> None:
         """Re-read the persisted log before using it: it belongs to the
         workspace, not to this process, so a second window (or a ``xarness
@@ -244,37 +321,11 @@ class WorkspaceState:
                 last_writer[path] = event.session
         return chains, last_writer
 
-    async def diff(
+    def _event_index(
         self,
-        viewer: str | Collection[str] | None = None,
-        current: str | None = None,
-        path: str | None = None,
-        scope: DiffScope = "all",
-    ) -> DiffInfo:
-        """Every pending change since the baseline, labelled for ``viewer``.
-
-        Rows and groups are identical for every session; only the label of
-        paths the viewer wrote itself differs (``mine``). A viewer may be a
-        set of session names (a session plus its subagents), so /sessions can
-        report the work a parent delegated. Explicit writes win over bash,
-        another session's events are never drift, and any path no event
-        covers is drift.
-
-        ``scope`` picks the granularity a shared file is reported in:
-        ``"all"`` is one row per path counting its whole pending change,
-        ``"mine"`` one row per author (the viewer's own delta leading, every
-        other session's in the foldable ``agent`` section). Either way a
-        row's counts are exactly the patch ``file_diff(path, author)``
-        returns for it; the workspace totals are the sum over ``files``.
-
-        With ``path``, only that path's rows are built and no groups are
-        listed: /diff <path> wants one row next to one diff, not the tree."""
-        current = current or await self.observe()
-        self._sync_events()
-        stat = await gitwork.tree_diff_stat(self, self.baseline_tree, current)
-        # Pending path -> the sessions that wrote it explicitly, in event
-        # order so ``authors`` has one meaning everywhere. Only
-        # write_file/edit_file count: bash changes and drift have no author.
+    ) -> tuple[dict[str, list[str]], set[str], set[str]]:
+        """Partition pending events into (explicit writers per path, bash paths,
+        event-created auto groups)."""
         explicit: dict[str, list[str]] = {}
         bash: set[str] = set()
         event_auto: set[str] = set()
@@ -287,14 +338,68 @@ class WorkspaceState:
                         names.append(event.session)
             else:
                 bash.update(event.paths)
+        return explicit, bash, event_auto
+
+    async def _ignored_groups(
+        self,
+        current_ignored: tuple[str, ...],
+        explicit: dict[str, list[str]],
+        event_auto: set[str],
+        viewer_names: tuple[str, ...],
+    ) -> list[DiffGroup]:
+        """Pending ignored-path directory groups not already in ``self.auto``."""
+        fresh = [group for group in current_ignored if group not in set(self.auto)]
+        if not fresh:
+            return []
+        uncollapsed = await gitwork.ignored_listing(
+            self.root, self.git_env(), collapsed=False,
+        )
+        buckets: dict[str, list[str]] = {}
+        for candidate in uncollapsed:
+            buckets.setdefault(candidate.split("/", 1)[0], []).append(candidate)
+        groups: list[DiffGroup] = []
+        for group in fresh:
+            under = [
+                p for p in buckets.get(group.split("/", 1)[0], ())
+                if p == group or p.startswith(group + "/")
+            ]
+            editors = [explicit[p] for p in under if p in explicit]
+            if editors:
+                kind = (
+                    "mine" if any(n in e for e in editors for n in viewer_names)
+                    else "agent"
+                )
+            else:
+                kind = "auto" if group in event_auto else "drift"
+            prefix = group + "/" if (self.root / group).is_dir() else group
+            groups.append(DiffGroup(prefix=prefix, files=max(len(under), 1), kind=kind))
+        return groups
+
+    async def diff(
+        self,
+        viewer: str | Collection[str] | None = None,
+        current: str | None = None,
+        path: str | None = None,
+        scope: DiffScope = "all",
+    ) -> DiffInfo:
+        """Every pending change since the baseline, labelled for ``viewer``.
+
+        ``scope`` picks the granularity for shared files: ``"all"`` is one row
+        per path counting its whole pending change; ``"mine"`` is one row per
+        author. With ``path``, only that path's rows are built and no groups
+        are listed."""
+        current = current or await self.observe()
+        self._sync_events()
+        stat = await gitwork.tree_diff_stat(self, self.baseline_tree, current)
+        explicit, bash, event_auto = self._event_index()
+        chains, last_writer = self.provenance()
+        viewer_names = (
+            () if viewer is None else
+            (viewer,) if isinstance(viewer, str) else tuple(viewer)
+        )
 
         def is_mine(editors: Collection[str]) -> bool:
-            if viewer is None:
-                return False
-            names = (viewer,) if isinstance(viewer, str) else viewer
-            return any(name in editors for name in names)
-
-        chains, last_writer = self.provenance()
+            return any(name in editors for name in viewer_names)
 
         def kind_of(editors: Collection[str] | None, bash_touched: bool) -> str:
             if editors:
@@ -302,53 +407,41 @@ class WorkspaceState:
             return "agent" if bash_touched else "drift"
 
         async def path_rows(
-            path: str, is_new: bool, pending: tuple[int, int] | None,
+            p: str, is_new: bool, pending: tuple[int, int] | None,
         ) -> list[DiffFileInfo]:
-            """The rows one path contributes.
-
-            ``pending`` is its change against the baseline, None for a path no
-            tree holds (an ignored one): then the span of the recorded writes
-            is the whole change."""
-            by_session = chains.get(path)
+            by_session = chains.get(p)
             if by_session:
                 names = tuple(by_session)
                 if scope == "all":
-                    whole = pending
-                    if whole is None:
-                        whole = await gitwork.blob_diff_stat(
-                            self, path, by_session[names[0]][0],
-                            by_session[names[-1]][1],
-                        )
-                    # Every agent's edits (and anything else pending in the
-                    # file) in one row: what git reports for the path. The
-                    # badge names no single delta, so it follows the last
-                    # writer — the one the file is now as they left it.
+                    adds, dels = pending or await gitwork.blob_diff_stat(
+                        self, p, *_whole_span(by_session),
+                    )
                     return [DiffFileInfo(
-                        path=path, additions=whole[0], deletions=whole[1],
-                        is_new=is_new,
-                        kind=kind_of((last_writer[path],), path in bash),
+                        path=p, additions=adds, deletions=dels, is_new=is_new,
+                        kind=kind_of((last_writer[p],), p in bash),
                         authors=names,
                     )]
-                rows = []
-                for name in names:
-                    before, after = by_session[name]
-                    additions, deletions = await gitwork.blob_diff_stat(
-                        self, path, before, after,
-                    )
-                    rows.append(DiffFileInfo(
-                        path=path, additions=additions, deletions=deletions,
-                        # "New" means no baseline copy for this span.
+                return [
+                    DiffFileInfo(
+                        path=p, additions=adds, deletions=dels,
                         is_new=before is None,
                         kind="mine" if is_mine((name,)) else "agent",
                         author=name, authors=names,
-                    ))
-                return rows
-            editors = explicit.get(path)
-            additions, deletions = pending or (0, 0)
+                    )
+                    for name, (before, after), (adds, dels) in zip(
+                        names,
+                        (by_session[n] for n in names),
+                        await asyncio.gather(*(
+                            gitwork.blob_diff_stat(self, p, *by_session[n])
+                            for n in names
+                        )),
+                    )
+                ]
+            editors = explicit.get(p)
+            adds, dels = pending or (0, 0)
             return [DiffFileInfo(
-                path=path, additions=additions, deletions=deletions,
-                is_new=is_new, kind=kind_of(editors, path in bash),
-                authors=tuple(editors or ()),
+                path=p, additions=adds, deletions=dels, is_new=is_new,
+                kind=kind_of(editors, p in bash), authors=tuple(editors or ()),
             )]
 
         built = await asyncio.gather(*(
@@ -359,47 +452,15 @@ class WorkspaceState:
         current_ignored = await self.ignored()
         tracked = {f.path for f in files}
         for candidate in explicit:
-            # An explicit write to an ignored path never enters a tree (so it
-            # has no stat row) and has no baseline copy, but it is still that
-            # agent's pending edit. Accept folds the path into `auto` and
-            # clears the event, so it stops showing there; reject lists it as
-            # unrestorable.
-            if candidate in tracked or (path is not None and candidate != path):
-                continue
-            if _is_ignored(candidate, current_ignored):
+            if candidate not in tracked and (path is None or candidate == path) \
+                    and _is_ignored(candidate, current_ignored):
                 files.extend(await path_rows(candidate, True, None))
-        groups: list[DiffGroup] = []
-        known = set(self.auto)
-        fresh = [
-            group for group in current_ignored
-            if path is None and group not in known
-        ]
-        if fresh:
-            # One uncollapsed listing buys every group's file count, and
-            # one bucket per top-level segment keeps that scan from being
-            # O(groups × files).
-            uncollapsed = await gitwork.ignored_listing(
-                self.root, self.git_env(), collapsed=False,
+        groups = (
+            await self._ignored_groups(
+                current_ignored, explicit, event_auto, viewer_names,
             )
-            buckets: dict[str, list[str]] = {}
-            for candidate in uncollapsed:
-                buckets.setdefault(candidate.split("/", 1)[0], []).append(
-                    candidate)
-            for group in fresh:
-                under = [
-                    path for path in buckets.get(group.split("/", 1)[0], ())
-                    if path == group or path.startswith(group + "/")
-                ]
-                editors = [explicit[p] for p in under if p in explicit]
-                if editors:
-                    kind = "mine" if any(is_mine(e) for e in editors) else "agent"
-                elif group in event_auto:
-                    kind = "auto"
-                else:
-                    kind = "drift"
-                count = max(len(under), 1)
-                prefix = group + "/" if (self.root / group).is_dir() else group
-                groups.append(DiffGroup(prefix=prefix, files=count, kind=kind))
+            if path is None else []
+        )
         return DiffInfo(files=files, groups=groups)
 
     async def diff_info(
@@ -445,9 +506,8 @@ class WorkspaceState:
                 # An ignored path has no baseline copy, so its whole pending
                 # change is the log's own span (what its combined row counts)
                 # rather than "everything, added from nothing".
-                names = tuple(by_session)
                 return await gitwork.blob_diff_text(
-                    self, path, by_session[names[0]][0], by_session[names[-1]][1],
+                    self, path, *_whole_span(by_session),
                 )
             return await gitwork.ignored_diff(self, path)
         return await gitwork.git_diff(self, path, current=current)
@@ -581,16 +641,21 @@ class WorkspaceState:
 
     # -- persistence ----------------------------------------------------
 
-    def save(self) -> None:
-        """Write this workspace's row: the trees as columns, and only the
-        exclusion rows that changed."""
-        if not self.persist:
-            return
+    def _flush(self, *, include_events: bool = False) -> None:
         with session_store.connection() as db:
             _write(db, self.root, baseline_tree=self.baseline_tree,
                    head_tree=self.head_tree)
             _sync_excludes(db, self.root, self.auto, self.oversized,
                            self.binary)
+            if include_events:
+                for event in self.events:
+                    _write_event(db, self.root, event)
+
+    def save(self) -> None:
+        """Write this workspace's row: the trees as columns, and only the
+        exclusion rows that changed."""
+        if self.persist:
+            self._flush()
 
     def enable_persistence(self) -> None:
         """A saved session joined a workspace a --no-session run created: turn
@@ -598,30 +663,51 @@ class WorkspaceState:
         row without its events)."""
         if self.persist:
             return
-        with session_store.connection() as db:
-            _write(db, self.root, baseline_tree=self.baseline_tree,
-                   head_tree=self.head_tree)
-            _sync_excludes(db, self.root, self.auto, self.oversized,
-                           self.binary)
-            for event in self.events:
-                _write_event(db, self.root, event)
+        self._flush(include_events=True)
         # Only once the row is there: a failed flush stays in-memory-only (and
         # is retried by the next saved session that joins this workspace).
         self.persist = True
 
 
-@dataclass(slots=True)
-class RebaselineResult:
-    """What a rebaseline did, as the one notice both command paths show."""
+def _whole_span(
+    by_session: dict[str, tuple[str | None, str | None]],
+) -> tuple[str | None, str | None]:
+    """The (first before, last after) blob span across all authors of a path."""
+    spans = tuple(by_session.values())
+    return spans[0][0], spans[-1][1]
 
-    notice: str
-    level: str = "info"
-    unrestorable: tuple[str, ...] = ()
+
+def _write_target(
+    repo_root: Path, workspace: Path, sandbox: SandboxConfig | None,
+    arguments_json: str,
+) -> tuple[str, bytes | None] | None:
+    """``(repo path, before bytes)`` of an edit_file/write_file target, read
+    before the tool runs. None when the arguments do not name a file inside
+    the repo."""
+    try:
+        args = json.loads(arguments_json)
+    except (TypeError, ValueError):
+        return None
+    path = args.get("path") if isinstance(args, dict) else None
+    if not isinstance(path, str) or not path:
+        return None
+    if sandbox is not None:
+        rel_path, error = sandbox.normalize_tool_path(path, write=True)
+        if error is None and rel_path is not None:
+            path = rel_path
+    try:
+        rel = (workspace / path).resolve().relative_to(repo_root).as_posix()
+    except ValueError:
+        return None
+    try:
+        return rel, (repo_root / rel).read_bytes()
+    except OSError:
+        return rel, None
 
 
 async def rebaseline(
     state: WorkspaceState, *, accept: bool, viewer: str | None = None,
-) -> RebaselineResult:
+) -> WorkspaceRebaselineResult:
     """Lock in or discard a workspace's pending changes — the ONE
     implementation behind a session's /accept and /reject and a draft's
     workspace-level endpoints.
@@ -634,8 +720,8 @@ async def rebaseline(
     if accept:
         await state.accept()
         if not summary.files:
-            return RebaselineResult(
-                "accepted: no pending changes — baseline reset; /diff now "
+            return WorkspaceRebaselineResult(
+                notice="accepted: no pending changes — baseline reset; /diff now "
                 "measures from here"
             )
         detail = ""
@@ -660,10 +746,10 @@ async def rebaseline(
         )
         if viewer is not None:
             notice += " and /undo can no longer revert them"
-        return RebaselineResult(notice)
+        return WorkspaceRebaselineResult(notice=notice)
     unrestorable = tuple(await state.reject())
     if not summary.files and not summary.groups:
-        return RebaselineResult("rejected: nothing to discard")
+        return WorkspaceRebaselineResult(notice="rejected: nothing to discard")
     drift = sum(1 for row in summary.files if row.kind == "drift")
     detail = f" (including {drift} drift file(s))" if drift else ""
     adds, dels = summary.totals()
@@ -671,14 +757,15 @@ async def rebaseline(
         f"rejected: {len(summary.files)} file(s) "
         f"+{adds} -{dels} since the last accept were reverted{detail}"
     )
-    level = "info"
     if unrestorable:
-        notice += (
-            f"; {len(unrestorable)} ignored file(s) edited by agents "
-            "were not restored: " + ", ".join(unrestorable[:5])
+        return WorkspaceRebaselineResult(
+            notice=notice + (
+                f"; {len(unrestorable)} ignored file(s) edited by agents "
+                "were not restored: " + ", ".join(unrestorable[:5])
+            ),
+            level="warn",
         )
-        level = "warn"
-    return RebaselineResult(notice, level=level, unrestorable=unrestorable)
+    return WorkspaceRebaselineResult(notice=notice)
 
 
 def _parse_writes(
@@ -981,18 +1068,24 @@ def has_workspace_state(workspace: Path | str) -> bool:
         return False
 
 
+def _read_json_col(workspace: Path | str, index: int, expected: type) -> Any:
+    """Decode one JSON column (2=refs, 3=settings) from ``workspaces``."""
+    row = _row(Path(workspace).expanduser().resolve())
+    if row is None or not row[index]:
+        return expected()
+    try:
+        value = json.loads(row[index])
+    except json.JSONDecodeError:
+        return expected()
+    return value if isinstance(value, expected) else expected()
+
+
 def load_workspace_refs(workspace: Path | str) -> list[str]:
     """Reference paths saved for this workspace (shared by its sessions)."""
-    row = _row(Path(workspace).expanduser().resolve())
-    if row is None:
-        return []
-    try:
-        refs = json.loads(row[2] or "[]")
-    except json.JSONDecodeError:
-        return []
-    if not isinstance(refs, list):
-        return []
-    return [ref for ref in refs if isinstance(ref, str) and ref.strip()]
+    return [
+        ref for ref in _read_json_col(workspace, 2, list)
+        if isinstance(ref, str) and ref.strip()
+    ]
 
 
 def save_workspace_refs(workspace: Path | str, refs: list[str]) -> None:
@@ -1009,12 +1102,7 @@ def save_workspace_refs(workspace: Path | str, refs: list[str]) -> None:
 
 def load_workspace_mcp_servers(workspace: Path | str) -> set[str]:
     """Servers whose global setting is off but which are on here."""
-    row = _row(Path(workspace).expanduser().resolve())
-    try:
-        saved = json.loads(row[3] or "{}") if row is not None else {}
-    except json.JSONDecodeError:
-        return set()
-    servers = saved.get("mcp") if isinstance(saved, dict) else None
+    servers = _read_json_col(workspace, 3, dict).get("mcp")
     return (
         {name for name in servers if isinstance(name, str) and name}
         if isinstance(servers, list) else set()
@@ -1027,14 +1115,7 @@ def save_workspace_mcp_servers(
     """Persist the servers kept on only here; an empty set clears the key."""
     names = sorted({name for name in servers if name})
     root = Path(workspace).expanduser().resolve()
-    settings: dict[str, Any] = {}
-    row = _row(root)
-    if row is not None:
-        try:
-            loaded = json.loads(row[3] or "{}")
-            settings = loaded if isinstance(loaded, dict) else {}
-        except json.JSONDecodeError:
-            pass
+    settings = _read_json_col(root, 3, dict)
     if names:
         settings["mcp"] = names
     else:

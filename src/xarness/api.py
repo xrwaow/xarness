@@ -28,7 +28,7 @@ from fastapi.staticfiles import StaticFiles
 
 from . import __version__, protocol, session_store
 from .config import ConfigError
-from .host import DEFAULT_WEB_HOST, DEFAULT_WEB_PORT, Host, WebListen
+from .host import DEFAULT_WEB_HOST, DEFAULT_WEB_PORT, STREAM_CLOSE, Host, WebListen
 from .images import sniff_mime
 from .protocol import (
     CommandResult,
@@ -336,9 +336,8 @@ def sessions_router(host: Host) -> APIRouter:
     )
     async def put_image(name: str, image_id: str, request: Request) -> Response:
         session = await _session_or_load(host, name)
-        # Cap the body BEFORE reading it: an unbounded upload would let one
-        # request balloon the host's memory. The check after the read below
-        # still guards a lying or missing content-length.
+        # Cap the body BEFORE reading it (content-length) and again after
+        # (guards a lying or missing header).
         length = request.headers.get("content-length") or ""
         if length.isdigit() and int(length) > MAX_IMAGE_UPLOAD:
             raise HTTPException(
@@ -353,17 +352,12 @@ def sessions_router(host: Host) -> APIRouter:
                 status_code=413,
                 detail=f"image too large: {len(data)} bytes (limit {MAX_IMAGE_UPLOAD})",
             )
-        # Hash first, store second: a mismatched body must not write a blob
-        # under an id nothing will ever reference.
         digest = hashlib.sha256(data).hexdigest()
         if digest != image_id:
             raise HTTPException(
                 status_code=400,
                 detail=f"body hash {digest} does not match the requested id {image_id}",
             )
-        # Through the session's store: a no_save session keeps the blob in
-        # memory (and visible to the provider round) instead of on disk.
-        # The write (with its up-to-20 MB fsync) runs off the event loop.
         await asyncio.to_thread(session.images.store, data)
         return Response(status_code=201)
 
@@ -468,49 +462,6 @@ def meta_router(host: Host) -> APIRouter:
         body: protocol.WorkspaceRefUpdate,
     ) -> list[protocol.RefInfo]:
         return await host.update_workspace_refs(body)
-
-    async def _workspace_rebaseline(
-        body: protocol.WorkspaceRebaselineRequest, accept: bool,
-    ) -> protocol.WorkspaceRebaselineResult:
-        """A draft chat's /accept or /reject: tracking is per repo root, so
-        a chat that has not started can rebaseline the workspace itself."""
-        return await host.workspace_rebaseline(body.workspace, accept=accept)
-
-    @router.post(
-        "/workspaces/accept",
-        response_model=protocol.WorkspaceRebaselineResult,
-        summary="Lock in a workspace's pending changes (no session needed)",
-    )
-    async def workspace_accept(
-        body: protocol.WorkspaceRebaselineRequest,
-    ) -> protocol.WorkspaceRebaselineResult:
-        return await _workspace_rebaseline(body, accept=True)
-
-    @router.post(
-        "/workspaces/reject",
-        response_model=protocol.WorkspaceRebaselineResult,
-        summary="Discard a workspace's pending changes (no session needed)",
-    )
-    async def workspace_reject(
-        body: protocol.WorkspaceRebaselineRequest,
-    ) -> protocol.WorkspaceRebaselineResult:
-        """See :func:`_workspace_rebaseline`."""
-        return await _workspace_rebaseline(body, accept=False)
-
-    @router.get(
-        "/workspaces/diff",
-        response_model=protocol.DiffInfo,
-        summary="Pending changes of a workspace (no session needed)",
-    )
-    async def workspace_diff(
-        workspace: str, path: str | None = None, author: str | None = None,
-        scope: protocol.DiffScope = "all",
-    ) -> protocol.DiffInfo:
-        """A draft chat's /diff: tracking lives with the repo root, so the
-        panel works before a session exists."""
-        return await host.workspace_diff(
-            workspace, path=path, author=author, scope=scope,
-        )
 
     @router.get("/health", response_model=ServerInfo, summary="Host health and protocol version")
     async def health() -> ServerInfo:
@@ -664,10 +615,13 @@ async def _queue_frames(
     queue: asyncio.Queue[Any], stop_on: tuple[type, ...] = (),
 ) -> AsyncIterator[str]:
     """The `event` half of an SSE stream: one frame per subscriber queue
-    item, ending when a ``stop_on`` event has been sent (a deleted session
-    has nothing left to stream)."""
+    item, ending when the host signals shutdown (``STREAM_CLOSE``) or a
+    ``stop_on`` event has been sent (a deleted session has nothing left to
+    stream)."""
     while True:
         event = await queue.get()
+        if event is STREAM_CLOSE:
+            return
         yield _sse("event", event)
         if stop_on and isinstance(event, stop_on):
             return

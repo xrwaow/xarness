@@ -1087,3 +1087,25 @@ The web shell no longer derives anything the host already knows.
   and its query parameter are gone; a listing request still never runs git.
 
 The service-worker cache name moved to `xarness-ui-v67`.
+
+## Round: the header names the chat, and the jump button rides the input
+
+- **The title is the first user message.** The header used to show the
+  session's own name, which is a uuid; it now shows the listing's `title` —
+  the opening of the first message, the same label the sidebar and
+  `/sessions` use. A session attached from `#s=` renames itself as soon as
+  its pushed summary lands, and a subagent falls back to its `agent-N`.
+- **The folder is read from its end.** A draft's subtitle used to be the
+  whole path, so a narrow header showed `/home/you/...` and cut the folder
+  it was naming. It now carries the last two segments with an ellipsis in
+  front (`…/projects/xarness`), and the tooltip keeps the path whole. A
+  session still names its folder the short way, like its sidebar row.
+- **The jump button sits beside the input, not above it.** Right aligned to
+  the window in both placements and always outside the composer; on a window
+  whose centred column leaves a gutter wide enough for it, it drops to the
+  input row's centre (`--jump-bottom`, measured on the way in, so a taller
+  composer carries it along), and goes back over the log when the gutter is
+  too narrow. `setJump` owns the show/hide, which is the inverse of
+  following the output — the one place that inversion is spelled out.
+
+The service-worker cache name moved to `xarness-ui-v71`.

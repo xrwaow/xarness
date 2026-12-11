@@ -8,8 +8,8 @@ from xarness.tui import transcript
 
 
 def _render(markdown: str, width: int = 60) -> tuple[list[str], list[bool]]:
-    strips, starts = transcript._settled_tagged(markdown, width)
-    return [strip.text.rstrip() for strip in strips], starts
+    strips, copy = transcript._settled_tagged(markdown, width)
+    return [strip.text.rstrip() for strip in strips], [c.starts for c in copy]
 
 
 class MarkdownListTest(unittest.TestCase):
@@ -40,13 +40,13 @@ class MarkdownListTest(unittest.TestCase):
         """A wrapped item is one logical line: only its first row starts a
         line, so a copy pastes it as one line (no blank rows between items)."""
         width = 40
-        strips, starts = transcript._settled_tagged(
+        strips, copy = transcript._settled_tagged(
             "1. " + "word " * 30 + "\n2. Second\n", width,
         )
         rows = [strip.text.rstrip() for strip in strips]
 
         first = next(i for i, row in enumerate(rows) if row.startswith("1. "))
         second = next(i for i, row in enumerate(rows) if row.startswith("2. "))
-        self.assertTrue(all(not starts[i] for i in range(first + 1, second)))
-        self.assertTrue(starts[second])
+        self.assertTrue(all(not copy[i].starts for i in range(first + 1, second)))
+        self.assertTrue(copy[second].starts)
         self.assertTrue(all(strip.cell_length == width for strip in strips))

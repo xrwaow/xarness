@@ -1239,9 +1239,9 @@ def test_filter_add_rejects_missing_path(tmp_path) -> None:
 
 
 def test_ref_add_remove_is_per_workspace(tmp_path, monkeypatch) -> None:
-    """Refs added via the command bind read-only under /tmp/refs/<alias> and
-    are persisted per workspace; a missing path is rejected and nothing is
-    created in the worktree."""
+    """Refs added via the workspace store bind read-only under
+    /tmp/refs/<alias> and are persisted per workspace; a missing path is
+    rejected and nothing is created in the worktree."""
     from xarness import session_store, workspace
     from xarness.config import REFS_ANCHOR, SandboxSettings
 
@@ -1253,19 +1253,21 @@ def test_ref_add_remove_is_per_workspace(tmp_path, monkeypatch) -> None:
 
     async def go():
         with pytest.raises(SessionError, match="no such path"):
-            await session.execute(protocol.Ref(path="ghost.md", add=True))
+            workspace.change_workspace_ref(tmp_path, "ghost.md", True)
         # Never mkdir a reference (and never create the container anchor).
         assert not (tmp_path / "ghost.md").exists()
         assert not (tmp_path / ".refs").exists()
 
-        await session.execute(protocol.Ref(path="spec.md", add=True))
+        specs, _ = workspace.change_workspace_ref(tmp_path, "spec.md", True)
+        await session.apply_ref_specs(specs)
         assert session.workspace_refs == [expected]
         refs = session.status().refs
         assert [(r.path, r.mount) for r in refs] == [
             (expected, f"{REFS_ANCHOR}/spec.md")]
         assert workspace.load_workspace_refs(tmp_path) == [expected]
 
-        await session.execute(protocol.Ref(path="spec.md", add=False))
+        specs, _ = workspace.change_workspace_ref(tmp_path, "spec.md", False)
+        await session.apply_ref_specs(specs)
         assert session.workspace_refs == []
         assert workspace.load_workspace_refs(tmp_path) == []
 
@@ -2423,8 +2425,21 @@ def test_switch_model_refreshes_the_probed_facts(tmp_path, monkeypatch) -> None:
         return ModelFacts(efforts=["low", "high"])
 
     monkeypatch.setattr("xarness.session.probe_profile", fake_probe)
+    config_path = tmp_path / "config.json"
+    config_path.write_text(
+        json.dumps({
+            "models": {
+                "other": {
+                    "base_url": PROFILE.base_url,
+                    "api_key_env": None,
+                    "model_id": PROFILE.model_id,
+                },
+            },
+        }),
+        encoding="utf-8",
+    )
     session = make_session([], tmp_path)
-    monkeypatch.setattr(session, "_validate_model", lambda name: session.profile)
+    session.config_path = config_path
 
     async def go():
         await session.execute(protocol.SwitchModel(name="other"))

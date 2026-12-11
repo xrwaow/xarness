@@ -83,6 +83,8 @@ class FakeClient:
         self.uploads: list[tuple[str, bytes, str]] = []
         # The host's answer to /tools (scripted per test).
         self.tools_info = protocol.ToolsInfo()
+        # CreateSessionRequest objects passed to create_session.
+        self.created_requests: list = []
 
     async def snapshot(self, name: str) -> Snapshot:
         return self.snapshot_data
@@ -148,12 +150,6 @@ class FakeClient:
     ) -> DiffInfo:
         return DiffInfo()
 
-    async def workspace_diff(
-        self, workspace: str, path: str | None = None,
-        author: str | None = None, scope: str = "all",
-    ) -> DiffInfo:
-        return DiffInfo()
-
     async def tools(self, name: str) -> protocol.ToolsInfo:
         return self.tools_info
 
@@ -174,6 +170,7 @@ class FakeClient:
         return list(self.refs)
 
     async def create_session(self, request) -> SessionSummary:
+        self.created_requests.append(request)
         return getattr(self, "create_result", None) or SessionSummary(
             name="new-session", active=True)
 
@@ -374,15 +371,35 @@ class ToolsScreenTest(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(added[0].command)
             self.assertEqual(added[0].name, "exa-ai")
 
-    async def test_tools_requires_a_session(self) -> None:
+    async def test_tools_works_before_a_session(self) -> None:
+        from textual.widgets import OptionList
+
         from xarness.tui.tools_screen import ToolsScreen
 
         client = FakeClient(make_snapshot())
+        client.tools_info = self.tools_info()
         app = make_app(client, session_name=None)
         async with run_app(app) as pilot:
             app._open_tools()
-            await pilot.pause()
-            self.assertNotIsInstance(app.screen, ToolsScreen)
+            for _ in range(3):
+                await pilot.pause()
+            self.assertIsInstance(app.screen, ToolsScreen)
+            # Opening /tools on a new chat hosts a draft session (draft=True)
+            # and reads GET /sessions/{name}/tools on it.
+            self.assertEqual(len(client.created_requests), 1)
+            self.assertTrue(client.created_requests[0].draft)
+            self.assertTrue(app._is_draft)
+            self.assertFalse(client.commands)
+
+            # A toggle goes through the normal session command endpoint.
+            bottom = app.screen.query_one("#mcp-list", OptionList)
+            bottom.focus()
+            bottom.action_cursor_down()
+            await pilot.press("enter")
+            for _ in range(3):
+                await pilot.pause()
+            self.assertEqual(client.commands[-1][1].type,
+                             "set_mcp_server_scope")
 
 
 class CtrlCModalTest(unittest.IsolatedAsyncioTestCase):
@@ -2251,11 +2268,68 @@ class SuggestionPopupOverlayTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(panel.region.bottom, input_row.region.y)
 
 
-class SummaryHoverTest(unittest.IsolatedAsyncioTestCase):
-    """Hovering anywhere on the summary line underlines all of it — label,
-    scope chip and +A/-D totals — not just the cell under the pointer."""
+class DiffFileListScrollTest(unittest.IsolatedAsyncioTestCase):
+    """The file-row list is capped at 16 rows: past that it scrolls under the
+    summary line, so a long pending set never grows the panel off the top of
+    the screen, and opening a row below the fold scrolls it into view."""
 
-    async def test_hovering_the_line_underlines_all_of_it(self) -> None:
+    @staticmethod
+    def _stat(count: int) -> DiffInfo:
+        from xarness.protocol import DiffFileInfo
+
+        return DiffInfo(files=[
+            DiffFileInfo(path=f"f{index}.py", additions=index, deletions=0,
+                         kind="mine")
+            for index in range(count)
+        ])
+
+    async def test_a_long_list_scrolls_at_its_cap(self) -> None:
+        from xarness.tui.widgets import DiffSummary
+
+        app = make_app()
+        async with run_app(app, size=(100, 30)) as pilot:
+            summary = app.query_one("#diff-summary", DiffSummary)
+            await summary.set_summary(self._stat(20))
+            summary.add_class("expanded")
+            await pilot.pause()
+            files = summary.query_one("#diff-files")
+            self.assertEqual(files.region.height, 16)
+            self.assertGreater(files.virtual_size.height, files.region.height)
+            # The panel still sits on the screen, bottom on its summary line.
+            panel = summary.query_one("#diff-panel")
+            self.assertGreaterEqual(panel.region.y, 0)
+            self.assertEqual(panel.region.bottom, summary.region.bottom)
+
+    async def test_opening_a_row_below_the_fold_scrolls_it_into_view(self) -> None:
+        from xarness.tui.widgets import DiffSummary
+
+        app = make_app()
+        async with run_app(app, size=(100, 30)) as pilot:
+            summary = app.query_one("#diff-summary", DiffSummary)
+            await summary.set_summary(self._stat(20))
+            summary.add_class("expanded")
+            await pilot.pause()
+            files = summary.query_one("#diff-files")
+            self.assertEqual(files.scroll_offset.y, 0)
+
+            summary.show_diff(("f19.py", None),
+                              "--- a/f19.py\n+++ b/f19.py\n@@\n-x\n+y\n")
+            await pilot.pause()
+            await pilot.pause()  # the scroll lands once the panel resized
+            self.assertGreater(files.scroll_offset.y, 0)
+            row = next(r for r in summary.query(".diff-row")
+                       if r.diff_key == ("f19.py", None))
+            view = files.content_region
+            self.assertTrue(view.y <= row.region.y, (view, row.region))
+            self.assertTrue(row.region.bottom <= view.bottom, (view, row.region))
+
+
+class SummaryHoverTest(unittest.IsolatedAsyncioTestCase):
+    """Hovering anywhere on the summary line underlines the label and the
+    +A/-D totals; the scope chip keeps its face and underlines only under the
+    pointer itself."""
+
+    async def test_hovering_the_line_underlines_its_cells(self) -> None:
         from xarness.tui.widgets import DiffSummary
 
         app = make_app()
@@ -2271,15 +2345,24 @@ class SummaryHoverTest(unittest.IsolatedAsyncioTestCase):
 
             self.assertTrue(await pilot.hover(label))
             self.assertTrue(row.has_class("hovered"))
-            for widget in (label, add, delete, chip):
+            for widget in (label, add, delete):
                 self.assertTrue(widget.styles.text_style.underline, widget.id)
-            # The chip and the label keep their own face while they underline.
+            # The chip is its own click target: the line's hover leaves it
+            # alone (no underline) but it keeps its italic/bold face.
+            self.assertFalse(chip.styles.text_style.underline)
             self.assertTrue(chip.styles.text_style.italic)
             self.assertTrue(chip.styles.text_style.bold)
             self.assertTrue(label.styles.text_style.bold)
 
+            # Under the pointer it underlines itself, like any other row.
+            self.assertTrue(await pilot.hover(chip))
+            self.assertTrue(chip.styles.text_style.underline)
+            self.assertTrue(chip.styles.text_style.italic)
+            self.assertTrue(chip.styles.text_style.bold)
+
             await pilot.hover(app.query_one("#chat-log"))
             self.assertFalse(row.has_class("hovered"))
+            self.assertFalse(chip.styles.text_style.underline)
 
 
 class GeneratingSpinnerTest(unittest.IsolatedAsyncioTestCase):
@@ -2312,6 +2395,7 @@ class GeneratingSpinnerTest(unittest.IsolatedAsyncioTestCase):
             # Idle: a full-height cell at the right of the input row, on the
             # input's surface, with the glyph centered on its text line.
             self.assertEqual(spinner.color(), theme.PALETTE["surface"])
+            self.assertEqual(spinner.render().plain, "")  # truly off
             self.assertEqual(spinner.styles.background.hex.lower(),
                              theme.PALETTE["surface"])
             self.assertEqual(spinner.region.size, (1, input_row.region.height))
@@ -2344,6 +2428,21 @@ class GeneratingSpinnerTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(spinner.color(), theme.PALETTE["surface"])
             self.assertEqual(geometry(), idle)
 
+    async def test_draft_never_spins(self) -> None:
+        """A new chat has no turn to stream: even a stale status cannot
+        leave the spinner running before the first session exists."""
+        from xarness.tui.widgets import GeneratingSpinner
+
+        client = FakeClient(make_snapshot())
+        app = make_app(client, session_name=None)
+        async with run_app(app, size=(60, 16)) as pilot:
+            spinner = app.query_one("#generating-spinner", GeneratingSpinner)
+            app._status = Status(state="running")
+            app._refresh_generating()
+            await pilot.pause()
+            self.assertFalse(spinner.has_class("generating"))
+            self.assertEqual(spinner.render().plain, "")
+
 
 def make_diff_stat():
     from xarness.protocol import DiffFileInfo, DiffInfo
@@ -2364,16 +2463,14 @@ class DraftDiffTest(unittest.IsolatedAsyncioTestCase):
         client = FakeClient(make_snapshot())
         calls: list[tuple] = []
 
-        async def workspace_diff(
-            workspace, path=None, author=None, scope="all",
-        ):
-            calls.append((workspace, path, author, scope))
+        async def diff(name, path=None, author=None):
+            calls.append((name, path, author))
             return DiffInfo(
                 files=make_diff_stat().files,
                 text="--- a/a.py\n+++ b/a.py\n@@\n-x\n+y\n",
             )
 
-        client.workspace_diff = workspace_diff
+        client.diff = diff
         return client, calls, make_app(client, session_name=session_name)
 
     async def test_a_draft_shows_and_hides_the_workspace_diff(self) -> None:
@@ -2390,21 +2487,20 @@ class DraftDiffTest(unittest.IsolatedAsyncioTestCase):
             await app._show_diff_command("").wait()
             self.assertTrue(summary.has_class("expanded"))
             self.assertEqual(len(summary.query(".diff-file-row")), 1)
-            # The folder the first message would start in, as the chip says.
-            self.assertEqual(calls, [(str(Path.cwd()), None, None, "all")])
+            self.assertTrue(client.created_requests[0].draft)
+            self.assertEqual(calls, [("new-session", None, None)])
 
-            # A row click opens its patch (the workspace endpoint again).
+            # A row click opens its patch on the draft session.
             await app._open_diff("a.py", None)
             self.assertTrue(summary.diff_shown)
 
-            # The chip refetches the workspace instead of saving on a session
-            # it does not have (the choice rides out on create).
+            # The chip sends SetViewState on the draft session and refetches.
             await summary.toggle_scope()
             await pilot.pause()
-            self.assertEqual([call[3] for call in calls], ["all", "all", "mine"])
             self.assertEqual(
-                [c for _, c in client.commands if c.type == "set_view_state"],
-                [],
+                [c.view.diff_scope for _, c in client.commands
+                 if c.type == "set_view_state"],
+                ["mine"],
             )
 
             # /diff again hides it, the open patch included.
@@ -2444,6 +2540,8 @@ class DraftStatusTest(unittest.IsolatedAsyncioTestCase):
 
         snap = make_snapshot()
         client = FakeClient(snap)
+        client.create_result = SessionSummary(
+            name="s-new", state="idle", active=True)
         app = make_app(client, session_name=None)
         async with run_app(app) as pilot:
             await pilot.pause()
@@ -2452,38 +2550,32 @@ class DraftStatusTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn("glm-flash:medium", str(bar.render()))
             self.assertIn("write", str(bar.render()))
 
-            # Tab in draft mode: no session, so it must not send a command;
-            # it records draft state.
+            # Tab in draft mode: hosts a draft session with mode=plan and
+            # sends SetMode on it.
             await pilot.press("tab")
             await pilot.pause()
-            self.assertEqual(app._draft_mode, "plan")
-            self.assertEqual(
-                [(n, c) for n, c in client.commands if c.type == "set_mode"], [])
+            await pilot.pause()
+            self.assertEqual(app.session_name, "s-new")
+            self.assertTrue(app._is_draft)
+            self.assertEqual(len(client.created_requests), 1)
+            self.assertTrue(client.created_requests[0].draft)
+            self.assertEqual(client.created_requests[0].mode, "plan")
+            set_modes = [c for _, c in client.commands if c.type == "set_mode"]
+            self.assertEqual([c.mode for c in set_modes], ["plan"])
 
-            # First message creates the session and carries the mode over.
-            client.create_result = SessionSummary(
-                name="s-new", state="idle", active=True)
+            # First message reuses the draft session (promoting it on send).
             await pilot.press("enter")  # empty input: no-op
             app._submit("hello", None)
             await pilot.pause()
             await pilot.pause()
-            client.queue.put_nowait(protocol.StatusChanged(status=Status(
-                state="idle", session_name="s-new", workspace="/tmp/ws",
-                mode="write", model_name="glm-flash",
-                model_id="glm-flash",
-            )))
-            await pilot.pause()
-            await pilot.pause()
-            self.assertEqual(app.session_name, "s-new")
-            set_modes = [c for _, c in client.commands if c.type == "set_mode"]
-            self.assertEqual([c.mode for c in set_modes], ["plan"])
-            # Draft state is spent.
-            self.assertEqual(app._draft_mode, "write")
+            self.assertEqual(len(client.created_requests), 1)
+            self.assertFalse(app._is_draft)
+            sends = [c for _, c in client.commands if c.type == "send_message"]
+            self.assertEqual([c.text for c in sends], ["hello"])
 
     async def test_draft_model_switch_updates_status_before_message(self) -> None:
-        """Picking a model in a draft chat repaints the status bar right
-        away (and remembers the choice for the first message), rather than
-        leaving the old default until a message creates the session."""
+        """Picking a model in a draft chat hosts a draft session and sends
+        SwitchModel on it before the first message."""
 
         snap = make_snapshot()
         client = FakeClient(snap)
@@ -2515,15 +2607,17 @@ class DraftStatusTest(unittest.IsolatedAsyncioTestCase):
             worker = app._pick_model()
             await worker.wait()
             await pilot.pause()
+            await pilot.pause()
 
-            # No session exists, so nothing was sent to the host...
-            self.assertEqual(app.session_name, None)
+            # A draft session was hosted and SwitchModel was sent on it.
+            self.assertTrue(app._is_draft)
+            self.assertEqual(len(client.created_requests), 1)
+            self.assertTrue(client.created_requests[0].draft)
+            self.assertEqual(client.created_requests[0].model, "other")
             self.assertEqual(
-                [c for _, c in client.commands if c.type == "switch_model"], [])
-            # ...but the header already shows the picked model, and the
-            # first message will create the session on it.
-            self.assertEqual(app.model, "other")
-            self.assertIn("other-model:high", str(bar.render()))
+                [c.name for _, c in client.commands if c.type == "switch_model"],
+                ["other"],
+            )
 
 
 class SandboxStatusTest(unittest.IsolatedAsyncioTestCase):
@@ -2562,7 +2656,7 @@ class SandboxStatusTest(unittest.IsolatedAsyncioTestCase):
         async with run_app(app) as pilot:
             bar = app.query_one("#status-bar", StatusBar)
             plain = str(bar.render())
-            self.assertIn("· write · sandbox default", plain)
+            self.assertIn(" • write · sandbox default", plain)
             self.assertLess(plain.index("write"), plain.index("sandbox"))
 
             await pilot.click("#status-bar", offset=(bar.sandbox_col + 1, 0))
@@ -2602,26 +2696,38 @@ class SandboxStatusTest(unittest.IsolatedAsyncioTestCase):
             app._pick = self._chooser(SANDBOX_NONE)
             await app._pick_sandbox().wait()
             await pilot.pause()
-            self.assertFalse(app.draft_request.use_sandbox)
-            self.assertIn("sandbox none", str(bar.render()))
-            self.assertEqual([c for _, c in client.commands if c.type == "set_sandbox"], [])
+            await pilot.pause()
+            self.assertEqual(len(captured), 1)
+            self.assertTrue(captured[0].draft)
+            self.assertFalse(captured[0].use_sandbox)
+            self.assertEqual(
+                [(c.name, c.use_sandbox)
+                 for _, c in client.commands if c.type == "set_sandbox"],
+                [(None, False)],
+            )
 
             app._pick = self._chooser("offline")
             await app._pick_sandbox().wait()
             await pilot.pause()
-            self.assertEqual(
-                (app.draft_request.sandbox, app.draft_request.use_sandbox),
-                ("offline", None),
-            )
-            # "offline" is configured unsandboxed, so the chip says none.
-            self.assertFalse(app.view_status.use_sandbox)
-            self.assertIn("sandbox none", str(bar.render()))
-
-            self.assertTrue(await app._ensure_session())
             await pilot.pause()
+            # Reuses the same draft session; sends SetSandbox on it.
+            self.assertEqual(len(captured), 1)
             self.assertEqual(
-                (captured[0].sandbox, captured[0].use_sandbox), ("offline", None))
-            self.assertIsNone(app.draft_request.sandbox)
+                [(c.name, c.use_sandbox)
+                 for _, c in client.commands if c.type == "set_sandbox"],
+                [(None, False), ("offline", None)],
+            )
+
+    def test_crop_path_shrinks_by_segment_then_hides(self) -> None:
+        from xarness.tui.widgets import crop_path
+
+        path = "/Users/dev/work/my-project"
+        self.assertEqual(crop_path(path, 30), path)
+        self.assertEqual(crop_path(path, 20), ".../work/my-project")
+        self.assertEqual(crop_path(path, 15), ".../my-project")
+        self.assertEqual(crop_path(path, 10), "my-project")
+        self.assertEqual(crop_path(path, 9), "")
+        self.assertEqual(crop_path(path, 0), "")
 
 
 class ReplayShimmerAndTimingTest(unittest.IsolatedAsyncioTestCase):
@@ -3102,6 +3208,18 @@ class WrappedCopyTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("plain markdown line", lines, repr(selected))
         self.assertNotIn(" plain markdown line", lines, repr(selected))
 
+    async def test_user_message_copies_without_chrome(self) -> None:
+        """A user message copies as the text that was sent: no '› ' marker,
+        no surface padding, and one space at each wrap seam."""
+        from xarness.tui.transcript import UserItem
+
+        text = (
+            "one two three four five six seven eight nine ten eleven twelve "
+            "thirteen fourteen fifteen sixteen seventeen eighteen nineteen "
+            "twenty twentyone twentytwo twentythree twentyfour"
+        )
+        self.assertEqual(await self._select_all(UserItem(text=text)), text)
+
     async def test_two_source_lines_copy_as_two(self) -> None:
         """Undoing soft wraps must not merge lines the model broke itself:
         each line wraps, and the break between them survives the copy."""
@@ -3123,6 +3241,78 @@ class WrappedCopyTest(unittest.IsolatedAsyncioTestCase):
         # Rows of one source line rejoin; the model's own break stays.
         self.assertIn(wrapped.lstrip().split()[0], joined)
         self.assertTrue(restarted.lstrip().startswith("second line"), repr(selected))
+
+    async def test_blockquote_copies_as_llm_markdown(self) -> None:
+        """Blockquotes render with '▌ ' on screen, but copy as the LLM's
+        original '>' markdown (including nested quotes and wrapped lines)."""
+        from xarness.tui.transcript import AssistantItem
+
+        quote = (
+            "> A quoted line that is long enough to wrap across two rows in "
+            "an eighty-column terminal when rendered with the quote bar\n"
+            "> second line\n"
+            ">\n"
+            "> > nested quote"
+        )
+        md = f"Before\n\n{quote}\n\nAfter"
+        selected = (await self._select_all(AssistantItem(chunks=[md]))).lstrip("\n")
+        self.assertEqual(selected, f"Before\n{quote}\nAfter")
+        self.assertNotIn("▌", selected)
+
+    async def test_table_copies_as_llm_markdown(self) -> None:
+        """Tables render with box-drawing borders on screen, but copy as the
+        LLM's original pipe-delimited markdown table."""
+        from xarness.tui.transcript import AssistantItem
+
+        table = (
+            "| Name | Type | Notes |\n"
+            "|------|------|-------|\n"
+            "| alpha | int | a long note that wraps inside the bordered cell |\n"
+            "| beta  | str | short |"
+        )
+        md = f"Intro\n\n{table}\n\nOutro"
+        selected = (await self._select_all(AssistantItem(chunks=[md]))).lstrip("\n")
+        self.assertEqual(selected, f"Intro\n{table}\nOutro")
+        for box_ch in "╭╮╰╯├┤│─":
+            self.assertNotIn(box_ch, selected)
+
+    async def test_two_identical_blockquotes_both_copy(self) -> None:
+        """Duplicate blocks in the same message each keep their own copy id."""
+        from xarness.tui.transcript import AssistantItem
+
+        md = "> same\n\nmiddle\n\n> same"
+        selected = (await self._select_all(AssistantItem(chunks=[md]))).lstrip("\n")
+        self.assertEqual(selected, "> same\nmiddle\n> same")
+
+    async def test_partial_single_row_drag_in_table_copies_slice(self) -> None:
+        """Dragging a single word inside one table row still copies that slice,
+        while dragging across rows copies the markdown table."""
+        from textual.geometry import Offset
+        from textual.selection import Selection
+
+        from xarness.tui.transcript import AssistantItem
+
+        table = "| Name | Type |\n|------|------|\n| alpha | int |"
+        app = make_app()
+        async with app.run_test(size=(80, 24)) as pilot:
+            for _ in range(5):
+                await pilot.pause()
+            app._flow_model.append(AssistantItem(chunks=[table]))
+            for _ in range(10):
+                await pilot.pause()
+            view = app.query_one("#chat-log")
+            row = next(
+                y for y in range(view.row_count) if "alpha" in view.row_text(y)
+            )
+            col = view.row_text(row).index("alpha")
+            partial = view.get_selection(
+                Selection(Offset(col, row), Offset(col + 5, row)),
+            )[0]
+            self.assertEqual(partial, "alpha")
+            multi = view.get_selection(
+                Selection(Offset(0, row - 1), Offset(5, row)),
+            )[0]
+            self.assertEqual(multi, table)
 
 
 class DiffSummaryListTest(unittest.IsolatedAsyncioTestCase):
@@ -3592,6 +3782,10 @@ class DiffScopeChipTest(unittest.IsolatedAsyncioTestCase):
                     for side in ("add", "del")
                 )
 
+            def label() -> str:
+                return summary.query_one("#diff-summary-text", Static).render().plain
+
+            self.assertEqual(label(), "Edited 2 files · 7 ignored")
             self.assertEqual(loc(), ("+3", "-2"))
 
             chip = summary.query_one(".diff-filter")
@@ -3615,6 +3809,7 @@ class DiffScopeChipTest(unittest.IsolatedAsyncioTestCase):
                 others.query_one(".diff-section-name", Static).render().plain,
                 "agent",
             )
+            self.assertEqual(label(), "Edited 1 file · 7 ignored")
             self.assertEqual(loc(), ("+1", "-0"))
             self.assertEqual(chip.render().plain, "agent")
             self.assertEqual(len(chip.render().spans), 1)
@@ -3636,6 +3831,7 @@ class DiffScopeChipTest(unittest.IsolatedAsyncioTestCase):
                 [r.diff_section for r in summary.query(".diff-section-row")],
                 ["auto", "drift"],
             )
+            self.assertEqual(label(), "Edited 2 files · 7 ignored")
             self.assertEqual(loc(), ("+3", "-2"))
 
     async def test_collapsing_a_section_closes_its_open_diff(self) -> None:
@@ -3757,8 +3953,8 @@ class DiffScopeChipTest(unittest.IsolatedAsyncioTestCase):
             )
 
     async def test_a_draft_keeps_its_scope_for_the_session_it_starts(self) -> None:
-        """No session yet: the click is not lost — the selection rides out on
-        the create request, so the first session starts scoped."""
+        """No session yet: toggling the scope chip hosts a draft session and
+        sends SetViewState on it."""
 
         client = FakeClient(make_snapshot())
         app = make_app(client, session_name=None)
@@ -3766,13 +3962,11 @@ class DiffScopeChipTest(unittest.IsolatedAsyncioTestCase):
             summary = await self._summary(pilot, app)
             await summary.toggle_scope()
             await pilot.pause()
-            # A draft must not revert the click on the next status refresh.
-            app._refresh_bars()
-            await pilot.pause()
-            self.assertEqual(summary.scope, "mine")
-            self.assertEqual(app._selected_diff_scope(), "mine")
+            self.assertTrue(client.created_requests[0].draft)
             self.assertEqual(
-                [c for _, c in client.commands if c.type == "set_view_state"], []
+                [c.view.diff_scope for _, c in client.commands
+                 if c.type == "set_view_state"],
+                ["mine"],
             )
 
     async def test_the_command_result_sets_the_scope(self) -> None:
@@ -4242,9 +4436,13 @@ class EffortMenuTest(unittest.IsolatedAsyncioTestCase):
         async with run_app(app) as pilot:
             app._set_effort("high")
             await pilot.pause()
-            self.assertEqual(app.draft_request.cot_strength, "high")
-            self.assertEqual(app.view_status.cot_strength, "high")
-            self.assertEqual(client.commands, [])
+            await pilot.pause()
+            self.assertTrue(client.created_requests[0].draft)
+            self.assertEqual(client.created_requests[0].cot_strength, "high")
+            self.assertEqual(
+                [c.effort for _, c in client.commands if c.type == "set_effort"],
+                ["high"],
+            )
 
 
 class SettingsIdleOnlyTest(unittest.IsolatedAsyncioTestCase):

@@ -464,6 +464,37 @@ class TranscriptTest(unittest.TestCase):
         item.finish(9.0)
         self.assertEqual(item.summary_text(), "Thought for 2s")
 
+    def test_streaming_settles_completed_markdown_blocks(self):
+        """Completed blocks settle while streaming so markdown renders
+        progressively without splitting multi-line blocks (tables, quotes,
+        fences) mid-block."""
+        item = tr.AssistantItem()
+        item.append_delta("# Title\n")
+        self.assertEqual(item.chunks, ["# Title\n"])
+        self.assertEqual(item.live, "")
+
+        # A paragraph stays live until a blank line or next block arrives.
+        item.append_delta("First **bold** para\n")
+        self.assertEqual(item.live, "First **bold** para\n")
+        item.append_delta("\nNext ")
+        self.assertEqual(item.chunks, ["# Title\n", "First **bold** para\n\n"])
+        self.assertEqual(item.live, "Next ")
+
+        # A table stays whole in live until a blank line closes it.
+        item.append_delta("intro\n\n| A | B |\n|---|---|\n| 1 | 2 |\n")
+        self.assertEqual(item.chunks[-1], "Next intro\n\n")
+        self.assertEqual(item.live, "| A | B |\n|---|---|\n| 1 | 2 |\n")
+        item.append_delta("\n")
+        self.assertEqual(item.chunks[-1], "| A | B |\n|---|---|\n| 1 | 2 |\n\n")
+        self.assertEqual(item.live, "")
+
+        # An open fence stays live until its closing line completes.
+        item.append_delta("```py\nx = 1\n")
+        self.assertEqual(item.live, "```py\nx = 1\n")
+        item.append_delta("```\n")
+        self.assertEqual(item.chunks[-1], "```py\nx = 1\n```\n")
+        self.assertEqual(item.live, "")
+
 
 if __name__ == "__main__":
     unittest.main()

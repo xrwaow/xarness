@@ -347,7 +347,7 @@ def _render_diff(text: str, show_headers: bool = True) -> Text:
 class GeneratingSpinner(Static):
     """Braille spinner at the right of the input row, on the input's own
     background and level with its text line: one frame per tick while the
-    agent runs, surface-colored when the turn is over, so the input never
+    agent runs, and an empty cell when the turn is over, so the input never
     moves. The frames are East Asian *narrow* — one cell in every terminal."""
 
     FRAMES = "⣾⣽⣻⢿⡿⣟⣯⣷"
@@ -371,7 +371,15 @@ class GeneratingSpinner(Static):
         self._paint()
 
     def _paint(self) -> None:
-        self.update(Text(self.FRAMES[self._frame], style=self.color()))
+        """Draw the current frame while generating; nothing otherwise.
+
+        An empty cell (rather than a surface-colored glyph) is what makes
+        "off" mean off: no glyph can leak through a mismatched cell or
+        selection background."""
+        if self.has_class("generating"):
+            self.update(Text(self.FRAMES[self._frame], style=self.color()))
+        else:
+            self.update("")
 
     def _tick(self) -> None:
         if self.is_mounted and self.has_class("generating"):
@@ -439,24 +447,38 @@ class AskBar(Static):
 
 
 def crop_path(path: str, max_len: int = 16) -> str:
-    """Shorten a path from the left, keeping the tail: .../sub/file.
+    """Shorten a path from the left on ``/`` boundaries to fit ``max_len``.
 
-    Whole components are dropped until the remainder fits, so the result
-    always shows complete directory names (never a partial one)."""
+    Whole components are dropped until the remainder fits, keeping complete
+    directory names (never a partial one). Returns ``""`` when even the
+    innermost directory name does not fit."""
+    if max_len <= 0:
+        return ""
     if len(path) <= max_len:
         return path
-    parts = path.rstrip("/").split("/")
-    while parts and len("/".join(parts)) > max_len:
+    parts = [part for part in path.rstrip("/").split("/") if part]
+    if not parts:
+        return path if len(path) <= max_len else ""
+    while len(parts) > 1 and len(".../" + "/".join(parts)) > max_len:
         parts.pop(0)
-    tail = "/".join(parts)
-    return f".../{tail}" if tail else path
+    if len(parts) > 1:
+        return ".../" + "/".join(parts)
+    leaf = parts[0]
+    if len(".../" + leaf) <= max_len:
+        return ".../" + leaf
+    return leaf if len(leaf) <= max_len else ""
 
 
 class StatusBar(Static):
-    """Persistent footer; the model, effort and sandbox chips are clickable."""
+    """Persistent footer; the model, effort, mode and sandbox chips are clickable."""
 
     effort_col = 0
+    mode_col = 0
     sandbox_col = 0
+
+    def __init__(self, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self._last_args: dict | None = None
 
     def update_status(
         self,
@@ -471,6 +493,36 @@ class StatusBar(Static):
         context_limit: int,
         workspace: str | None = None,
     ) -> None:
+        self._last_args = {
+            "model_label": model_label,
+            "mode": mode,
+            "sandbox_name": sandbox_name,
+            "use_sandbox": use_sandbox,
+            "total_in": total_in,
+            "total_out": total_out,
+            "context_used": context_used,
+            "context_limit": context_limit,
+            "workspace": workspace,
+        }
+        self._render_status()
+
+    def on_resize(self, _event: events.Resize) -> None:
+        if self._last_args is not None:
+            self._render_status()
+
+    def _render_status(self) -> None:
+        assert self._last_args is not None
+        args = self._last_args
+        model_label: str = args["model_label"]
+        mode: str = args["mode"]
+        sandbox_name: str | None = args["sandbox_name"]
+        use_sandbox: bool = args["use_sandbox"]
+        total_in: int = args["total_in"]
+        total_out: int = args["total_out"]
+        context_used: int = args["context_used"]
+        context_limit: int = args["context_limit"]
+        workspace: str | None = args["workspace"]
+
         palette = theme.PALETTE
         line = Text()
 
@@ -482,26 +534,41 @@ class StatusBar(Static):
 
         # model_label is "<id>:<effort>" (no effort → no colon part).
         short, _, effort = model_label.partition(":")
-        segment(short or "—", palette["status"], "model" if short else "", bold=True)
+        segment(short or "—", palette["highlight"], "model" if short else "", bold=True)
         self.effort_col = line.cell_len
         if effort:
             segment(f":{effort}", palette["muted"], "effort")
-        line.append(f" · {mode}", style=palette["accent2"] if mode == "write" else palette["text"])
-        line.append(" · sandbox ", style=palette["muted"])
+
+        line.append(" ", style=palette["border"])
+        self.mode_col = line.cell_len
+        dot_color = palette["accent2"] if mode == "write" else palette["status"]
+        segment("• ", dot_color, "mode")
+        segment(mode, palette["text"] if mode == "write" else palette["status"], "mode")
+
+        line.append(" · ", style=palette["border"])
         self.sandbox_col = line.cell_len
-        segment("none" if not use_sandbox else sandbox_name or "default",
-                palette["accent"], "sandbox")
-        line.append("  │  ", style=palette["border"])
-        line.append("in ", style=palette["muted"])
-        line.append(_fmt_tokens(total_in), style=palette["text"])
-        line.append(" · out ", style=palette["muted"])
-        line.append(_fmt_tokens(total_out), style=palette["text"])
+        if not use_sandbox:
+            segment("sandbox none", palette["warning"], "sandbox", bold=True)
+        else:
+            segment("sandbox ", palette["muted"], "sandbox")
+            segment(sandbox_name or "default", palette["text"], "sandbox")
+
         line.append("  │  ", style=palette["border"])
         line.append("ctx ", style=palette["muted"])
         line.append(f"{_fmt_tokens(context_used)}/{_fmt_tokens(context_limit)}", style=palette["text"])
+        line.append(" · ", style=palette["border"])
+        line.append("↑", style=palette["muted"])
+        line.append(_fmt_tokens(total_in), style=palette["text"])
+        line.append(" ↓", style=palette["muted"])
+        line.append(_fmt_tokens(total_out), style=palette["text"])
         if workspace:
-            line.append("  │  ", style=palette["border"])
-            line.append(crop_path(workspace), style=palette["muted"])
+            sep = "  │  "
+            avail = self.size.width or (self.screen.size.width if self.is_mounted else 0)
+            max_ws = min(20, avail - line.cell_len - len(sep)) if avail else 20
+            shown = crop_path(workspace, max_ws)
+            if shown:
+                line.append(sep, style=palette["border"])
+                line.append(shown, style=palette["muted"])
         self.update(line)
 
     def on_click(self, event: events.Click) -> None:
@@ -510,6 +577,8 @@ class StatusBar(Static):
             self.app._pick_model()
         elif target == "effort":
             self.app._pick_effort()
+        elif target == "mode":
+            self.app._switch_mode()
         elif target == "sandbox":
             self.app._pick_sandbox()
 
@@ -1330,16 +1399,15 @@ class DiffSummary(Vertical):
                 _chip_text(self._scope == "all"))
 
     def _refresh_header(self) -> None:
-        """Paint the label and the +A/-D totals: the count is the whole
-        pending diff, the totals follow the scope."""
+        """Paint the label and the +A/-D totals: both follow the scope."""
         stat = self._stat
         if stat is None:
             return
-        count = len(stat.files)
+        shown = [f for f in stat.files if self._inline(f)]
+        count = len(shown)
         label = f"Edited {count} file{'s' if count != 1 else ''}"
         if stat.groups:
             label += f" · {sum(g.files for g in stat.groups)} ignored"
-        shown = [f for f in stat.files if self._inline(f)]
         add_w, del_w = self._widths()
         self.query_one("#diff-summary-text", Static).update(Text(label))
         self.query_one("#diff-summary-add", Static).update(
@@ -1486,6 +1554,7 @@ class DiffSummary(Vertical):
                 # and keep the keyboard on the list for arrow navigation —
                 # unless the user had moved it elsewhere (e.g. the input).
                 self._reset_diff()
+                self._mark_active_row(None)
                 focused = self.screen.focused
                 if focused is not None and self in focused.ancestors_with_self:
                     self.focus()
@@ -1550,7 +1619,9 @@ class DiffSummary(Vertical):
         self.remove_class("expanded")
         self.remove_class("visible")
         if self.is_mounted:
-            await self.query_one("#diff-files", Vertical).remove_children()
+            files = self.query_one("#diff-files", Vertical)
+            await files.remove_children()
+            files.scroll_home(animate=False)  # a new set starts at the top
 
     def show_diff(self, key: Key, text: str) -> None:
         """Display one row's unified diff inline.
@@ -1606,10 +1677,15 @@ class DiffSummary(Vertical):
             self.app.query_one("#chat-input", ChatInput).focus()
 
     def _mark_active_row(self, key: Key | None) -> None:
-        """Highlight the row whose diff is currently displayed."""
+        """Highlight the row whose diff is currently displayed, scrolling the
+        capped list so that row is really on screen."""
         for row in self.query(".diff-row"):
             if _row_key(row) == key:
                 row.add_class("active")
+                # Past its cap the list scrolls; the defer catches a row that
+                # was only just mounted and has no laid-out region yet.
+                row.scroll_visible(animate=False)
+                self.call_after_refresh(row.scroll_visible, animate=False)
             else:
                 row.remove_class("active")
 

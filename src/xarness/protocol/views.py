@@ -39,11 +39,6 @@ def model_label(model_id: str, cot_strength: str = "") -> str:
     return f"{short}:{cot_strength}" if short and cot_strength else short
 
 
-def _context_limit(max_context: int, auto_compact: bool, threshold: float) -> int:
-    """The context size a turn can reach before compaction kicks in."""
-    return max(1, int(max_context * threshold)) if auto_compact else max_context
-
-
 # Who a pending diff row came from (see the README's attribution table).
 # ``mine`` displays as ``agent`` with the accent color; it is kept separate
 # so the client can tell its own writes from another agent's.
@@ -101,22 +96,39 @@ class WorkspaceRefUpdate(BaseModel):
     add: bool
 
 
-class WorkspaceRebaselineRequest(BaseModel):
-    """POST /v1/workspaces/accept|reject: the repo whose pending changes
-    to lock in or discard."""
-
-    workspace: str
-
-
 class WorkspaceRebaselineResult(BaseModel):
-    """Reply to a draft's /accept or /reject: the notice to show (a draft
-    has no session stream to carry one)."""
+    """Reply to a workspace rebaseline: the notice to show."""
 
     notice: str = ""
     level: Literal["info", "warn", "error"] = "info"
 
 
-class Status(BaseModel):
+class _ModelFields(BaseModel):
+    """Non-secret model parameters shared by :class:`ModelInfo` and
+    :class:`Status`, so neither duplicates the fields or ``context_limit``."""
+
+    model_id: str = ""
+    cot_strength: str = "auto"
+    max_context: int = 128_000
+    # Auto-compaction fires at ``auto_compact_threshold`` of ``max_context``,
+    # so the window a turn can actually fill is smaller than the model's.
+    auto_compact: bool = True
+    auto_compact_threshold: float = 0.9
+    # Whether reasoning is sent back on later rounds (matches
+    # compaction.context_tokens).
+    keep_reasoning: bool = True
+    supports_vision: bool = False
+
+    @computed_field
+    @property
+    def context_limit(self) -> int:
+        return (
+            max(1, int(self.max_context * self.auto_compact_threshold))
+            if self.auto_compact else self.max_context
+        )
+
+
+class Status(_ModelFields):
     """Everything a client renders about a session: what it is doing right
     now, and how it is configured.
 
@@ -137,21 +149,9 @@ class Status(BaseModel):
     workspace: str | None = None
     mode: Mode = "write"
     model_name: str = ""
-    model_id: str = ""
-    cot_strength: str = "auto"
-    max_context: int = 128_000
     # The provider's advertised effort levels (None = unknown); drives the
     # footer's effort picker.
     effort_options: list[str] | None = None
-    # Auto-compaction fires at ``auto_compact_threshold`` of ``max_context``,
-    # so the window a turn can actually fill is smaller than the model's.
-    auto_compact: bool = True
-    auto_compact_threshold: float = 0.9
-    # Whether reasoning is sent back on later rounds. It decides whether a
-    # turn's reasoning tokens count toward the context the footer reports,
-    # exactly as compaction.context_tokens measures it.
-    keep_reasoning: bool = True
-    supports_vision: bool = False
     sandbox_name: str | None = None
     use_sandbox: bool = True
     # Default False: a payload that doesn't know (e.g. the TUI's draft
@@ -162,13 +162,6 @@ class Status(BaseModel):
     refs: list[RefInfo] = Field(default_factory=list)
     # This session's saved view choices (see ViewState).
     view: ViewState = Field(default_factory=ViewState)
-
-    @computed_field
-    @property
-    def context_limit(self) -> int:
-        return _context_limit(
-            self.max_context, self.auto_compact, self.auto_compact_threshold,
-        )
 
     @computed_field
     @property
@@ -243,6 +236,11 @@ class PartialRound(BaseModel):
         elif kind == "tool_call_arguments_done":
             if (call := self.find_call(event.call_id)) is not None:
                 call.arguments = event.arguments_json
+            else:
+                self.tool_calls.append(PartialToolCall(
+                    call_id=event.call_id, name=event.name,
+                    arguments=event.arguments_json,
+                ))
         elif kind == "tool_output_delta":
             if (call := self.find_call(event.call_id)) is not None:
                 call.content += event.text
@@ -400,24 +398,10 @@ class ServerStats(BaseModel):
         return counts
 
 
-class ModelInfo(BaseModel):
+class ModelInfo(_ModelFields):
     """One configured model profile (names and non-secret fields only)."""
 
     name: str
-    model_id: str = ""
-    cot_strength: str
-    max_context: int
-    supports_vision: bool
-    auto_compact: bool
-    auto_compact_threshold: float = 0.9
-    keep_reasoning: bool = True
-
-    @computed_field
-    @property
-    def context_limit(self) -> int:
-        return _context_limit(
-            self.max_context, self.auto_compact, self.auto_compact_threshold,
-        )
 
 
 class SandboxInfo(BaseModel):
@@ -513,23 +497,22 @@ class ConfigInfo(BaseModel):
         # sandbox, or the base "default" profile when the preset names none.
         sandbox = next(
             (s for s in self.sandboxes if s.name == (self.default_sandbox or "default")), None)
-        draft = Status(
-            model_name=self.default_model or "",
-            sandbox_name=sandbox.name if sandbox else self.default_sandbox,
-            use_sandbox=sandbox.use_sandbox if sandbox else True,
-        )
         entry = next(
             (m for m in self.models if m.name == self.default_model), None,
         )
-        if entry is not None:
-            draft.model_id = entry.model_id or entry.name
-            draft.cot_strength = entry.cot_strength
-            draft.max_context = entry.max_context
-            draft.auto_compact = entry.auto_compact
-            draft.auto_compact_threshold = entry.auto_compact_threshold
-            draft.supports_vision = entry.supports_vision
-            draft.keep_reasoning = entry.keep_reasoning
-        self.draft = draft
+        model_fields = (
+            {
+                **entry.model_dump(include=set(_ModelFields.model_fields)),
+                "model_id": entry.model_id or entry.name,
+            }
+            if entry is not None else {}
+        )
+        self.draft = Status(
+            model_name=self.default_model or "",
+            sandbox_name=sandbox.name if sandbox else self.default_sandbox,
+            use_sandbox=sandbox.use_sandbox if sandbox else True,
+            **model_fields,
+        )
         return self
 
 

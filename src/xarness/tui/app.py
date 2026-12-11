@@ -72,6 +72,7 @@ from ..protocol import (
     StatusChanged,
     StreamError,
     SwitchModel,
+    ToolsInfo,
     TurnEnded,
     ViewState,
 )
@@ -333,52 +334,56 @@ class ChatFlowView(FlowView):
             x += segment.cell_length
         return Strip(out, width)
 
-    def _row_tags(self, y: int) -> tuple[bool, int]:
-        """``(starts a logical line, leading layout cells)`` for row ``y``.
-        Untagged rows count as starts — copying them per-row is the old,
-        safe behavior."""
+    def _row_copy(self, y: int) -> tflow.RowCopy:
+        """Per-row :class:`RowCopy` metadata for row ``y``."""
         located = self._viewport.locate(y)
         if located is None:
-            return True, 0
+            return tflow.RowCopy()
         entry = self._viewport.entries[located[0]]
-        starts = getattr(
-            self._layout.get(entry, self._body_width()), "starts", (),
-        )
-        return (
-            located[1] >= len(starts) or starts[located[1]],
-            0 if entry.item.full_width else 1,
-        )
+        local_y = located[1]
+        copy = getattr(self._layout.get(entry, self._body_width()), "copy", ())
+        return copy[local_y] if local_y < len(copy) else tflow.RowCopy()
 
     def get_selection(self, selection: Selection) -> tuple[str, str] | None:
-        """Extract the selection, undoing the terminal's soft wraps: a row the
-        presenter tagged as a continuation rejoins the one above it (only when
-        physically adjacent). The presenter's one-cell left inset is layout,
-        not text, so it is dropped at the start of each copied line — but kept
-        on a continuation, where it stands in for the space the wrap ate."""
+        """Extract the selection using each row's :class:`RowCopy` metadata:
+        skips layout padding, strips leading chrome (gutter / user marker),
+        rejoins soft-wrapped continuations, and substitutes the LLM's verbatim
+        markdown for blocks (blockquotes, tables) whose on-screen form differs."""
         picked = super().get_selection(selection)
         if picked is None:
             return None
-        # The lib joined each selected row's piece with "\n"; pieces are row
-        # slices, so splitting recovers them in row order.
         pieces = iter(picked[0].split("\n"))
         last = self._viewport.total_height - 1
         start = 0 if selection.start is None else max(0, selection.start.y)
         end = last if selection.end is None else min(selection.end.y, last)
         lines: list[str] = []
+        emitted_sources: set[int] = set()
         prev_y: int | None = None
         for y in range(start, end + 1):
             span = selection.get_span(y)
             if span is None:
                 continue
             piece = next(pieces)
-            starts_line, inset = self._row_tags(y)
-            continuation = bool(lines and y == prev_y + 1 and not starts_line)
-            # Drop the presenter's inset at a line start; a wrap
-            # continuation keeps it as the word separator.
-            if inset and not continuation and span[0] < inset:
-                piece = piece[min(inset - span[0], len(piece)):]
-            if continuation:
-                lines[-1] += piece  # soft wrap: still one logical line
+            info = self._row_copy(y)
+            if info.skip:
+                prev_y = y
+                continue
+            if info.source is not None:
+                # Single-row partial drag inside a quote/table copies the
+                # selected slice; multi-row or full-row copies the markdown.
+                block_id, md = info.source
+                if span[1] == -1 or start != end:
+                    if block_id not in emitted_sources:
+                        emitted_sources.add(block_id)
+                        lines.append(md)
+                    prev_y = y
+                    continue
+            piece = piece[max(0, info.chrome - span[0]):]
+            if lines and y == prev_y + 1 and not info.starts:
+                if piece:
+                    if lines[-1] and not lines[-1].endswith((" ", "\t")):
+                        lines[-1] += " "
+                    lines[-1] += piece.lstrip()
             else:
                 lines.append(piece)
             prev_y = y
@@ -430,8 +435,12 @@ class AgentApp(App[None]):
             workspace=str(workspace) if workspace else None,
         )
         self.startup_notices = startup_notices or []
+        # Draft session: hosted on the server with draft=True (unlisted,
+        # unpersisted until the first message promotes it). None until the
+        # first draft command or message creates it.
+        self._is_draft = False
         # Latest status from the session (drives the bars); a draft has
-        # none.
+        # none until its draft session attaches.
         self._status: Status | None = None
         # The pure reducer owns the transcript data; the FlowModel holds one
         # widget entry per item. _entries maps id(item) -> entry so live
@@ -466,13 +475,14 @@ class AgentApp(App[None]):
         self._draft_status: Status | None = None
         # Last rendered diff: anchors the reject confirmation.
         self._last_diff = None
-        # Draft-chat state (before any session exists): the mode Tab toggles
-        # locally and is applied to the session once it is created.
-        self._draft_mode = "write"
+        # Pending draft creation task so concurrent draft commands share one.
+        self._ensuring_session: asyncio.Task[bool] | None = None
 
     @property
     def model(self) -> str | None:
-        """The draft's model choice (the request is the one copy)."""
+        """The current model choice (session status or pending draft request)."""
+        if self._status is not None and self._status.model_name:
+            return self._status.model_name
         return self.draft_request.model
 
     # -- live strip (owned by the transcript reducer) --------------------
@@ -558,6 +568,11 @@ class AgentApp(App[None]):
             self._pump_worker.cancel()
             self._pump_worker = None
         self.session_name = name
+        # Drop the previous session's status before the new snapshot lands:
+        # it would otherwise keep that session's spinner on until the first
+        # frame arrives.
+        self._status = None
+        self._refresh_generating()
         self._pump_worker = self._pump_events(name)
 
     @work(group="stream", exit_on_error=False)
@@ -631,13 +646,19 @@ class AgentApp(App[None]):
             # The turn is fully unwound: the reducer settles anything still
             # live, drops the waiting strip, appends the footer for a finished
             # turn and stops the shimmer/status without inferring it from a
-            # status change.
+            # status change. The spinner is tied to that same end, so it can
+            # never outlive the turn if a status frame was missed.
             self._sync_entries(self._transcript.apply(event))
             self._clear_hint_lines()
             if event.outcome == "finished":
                 self._set_title_state("finished")
             else:
                 self._set_default_title()
+            if self._status is not None and self._status.state in (
+                "running", "compacting",
+            ):
+                self._status = self._status.model_copy(update={"state": "idle"})
+            self._refresh_generating()
             return
         if isinstance(event, SessionDeleted):
             # The session went away (deleted, or released by the host).
@@ -715,11 +736,17 @@ class AgentApp(App[None]):
             self._error(str(exc))
             return None
 
-    def _post_command(self, command: Command) -> None:
+    def _post_command(
+        self, command: Command, *, ensure_draft: bool = False,
+    ) -> None:
         """Queue a fire-and-forget command: results are ignored (the effects
         arrive as events / StatusChanged anyway). One worker drains the queue
-        in order, so commands cannot overtake each other at the server."""
-        self._command_queue.put_nowait(command)
+        in order, so commands cannot overtake each other at the server.
+
+        ``ensure_draft=True`` creates a draft session first when none is
+        attached yet, so pre-session slash commands use the exact same
+        command path as a started chat."""
+        self._command_queue.put_nowait((command, ensure_draft))
         if self._command_worker is None or self._command_worker.is_finished:
             self._command_worker = self.run_worker(
                 self._drain_commands(), group="command-queue", exclusive=True,
@@ -727,8 +754,11 @@ class AgentApp(App[None]):
 
     async def _drain_commands(self) -> None:
         while True:
-            command = await self._command_queue.get()
+            command, ensure_draft = await self._command_queue.get()
             try:
+                if ensure_draft and self.session_name is None:
+                    if not await self._ensure_session(draft=True):
+                        continue
                 await self._send_command(command)
             finally:
                 self._command_queue.task_done()
@@ -819,16 +849,15 @@ class AgentApp(App[None]):
 
     @property
     def view_status(self) -> Status:
-        """The status the UI shows: the real session status, or — for a draft
-        chat — the host's ready-made draft status plus the pre-session mode
-        and workspace choices. Never ``None``, so view code has no
-        fake-status branch."""
+        """The status the UI shows: the attached session's status, or — before
+        any session exists — the host's ready-made draft status plus the
+        workspace/CLI defaults. Never ``None``."""
         if self._status is not None:
             return self._status
         draft = self._draft_status or Status()
         sandbox_name, use_sandbox = self._draft_sandbox(draft)
         return draft.model_copy(update={
-            "mode": self._draft_mode,
+            "mode": self.draft_request.mode,
             "workspace": str(self.workspace) if self.workspace else None,
             "sandbox_name": sandbox_name,
             "use_sandbox": use_sandbox,
@@ -907,12 +936,18 @@ class AgentApp(App[None]):
         )
 
     def _refresh_generating(self) -> None:
-        """Spin the input row's spinner while the session generates."""
+        """Spin the input row's spinner exactly while a turn is streaming.
+
+        A draft chat has no session to stream, so it never spins even if a
+        stale status from a previous session is still around."""
         try:
             spinner = self.query_one("#generating-spinner", GeneratingSpinner)
         except NoMatches:
             return
-        spinner.set_generating(self.view_status.state in ("running", "compacting"))
+        spinner.set_generating(
+            self.session_name is not None
+            and self.view_status.state in ("running", "compacting")
+        )
 
     def _refresh_steer_bar(self) -> None:
         """Mirror the session's queued steer messages into the bar above the
@@ -935,7 +970,7 @@ class AgentApp(App[None]):
             shown = self.query_one("#diff-summary", DiffSummary).has_class("visible")
         except NoMatches:
             return  # app shutting down; DOM already pruned
-        if self.session_name is None and not (shown or force):
+        if (self.session_name is None or self._is_draft) and not (shown or force):
             return
         try:
             info = await self._load_diff()
@@ -992,42 +1027,53 @@ class AgentApp(App[None]):
         when MessageAdded arrives, identically for every client."""
         self.call_later(self._submit_async, text, images)
 
-    async def _ensure_session(self) -> bool:
-        """Create the draft's session if it does not exist yet. Returns
-        False when the session could not be started (error already shown)."""
+    async def _ensure_session(self, *, draft: bool = False) -> bool:
+        """Create the session if none is attached yet.
+
+        ``draft=True`` hosts a draft session (unlisted, unpersisted until
+        the first message promotes it), so pre-session slash commands run
+        against a real Session without polluting the listing."""
         if self.session_name is not None:
             return True
+        if self._ensuring_session is not None and not self._ensuring_session.done():
+            return await self._ensuring_session
+        task = asyncio.create_task(self._create_and_attach(draft=draft))
+        self._ensuring_session = task
+        try:
+            return await task
+        finally:
+            if self._ensuring_session is task:
+                self._ensuring_session = None
+
+    async def _create_and_attach(self, *, draft: bool) -> bool:
         request = self.draft_request.model_copy(update={
             "workspace": str(self.workspace) if self.workspace else None,
-            # The view picked in the draft becomes the new session's.
             "view": ViewState(diff_scope=self._selected_diff_scope()),
+            "draft": draft,
         })
         try:
             summary = await self.client.create_session(request)
         except ClientError as exc:
             self._error(f"could not start a session: {exc}")
             return False
-        # The draft is spent: a later detach (or a new draft) must not reuse
-        # these one-shot overrides.
+        # The draft request is spent: a later /new must not reuse one-shot
+        # CLI overrides.
         self.draft_request = CreateSessionRequest(
             workspace=request.workspace,
         )
+        self._is_draft = draft
         await self._attach(summary.name)
-        # Carry the draft-mode toggle (Tab before any message) into the
-        # freshly created session.
-        if self._draft_mode != "write":
-            self._post_command(SetMode(mode=self._draft_mode))
-        self._draft_mode = "write"
         return True
 
     async def _submit_async(
         self, text: str, images: list[ImageAttachment | ImageRef] | None,
     ) -> None:
         # Draft chat: the session comes into existence on the server with
-        # the first message.
+        # the first message (or promotes an existing draft session on send).
         if self.session_name is None and not await self._ensure_session():
             self._restore_unsent(text, images)
             return
+        self._is_draft = False
         # Images travel as content-addressed references: the bytes are
         # uploaded once (PUT /images/{sha}), the command carries only the
         # refs. An attachment that is already a ref (an undone message put
@@ -1166,19 +1212,14 @@ class AgentApp(App[None]):
 
         Accepting locks in everything pending, drift included, so there is
         nothing to warn about: the host's notice reports how much of it
-        wasn't this agent's work. A draft chat (``/new``) has no session, but
-        tracking belongs to the workspace, so it rebaselines that instead."""
-        if self.session_name is None:
-            self._draft_rebaseline(accept=True)
-            return
-        self._post_command(Accept())
+        wasn't this agent's work."""
+        self._post_command(Accept(), ensure_draft=True)
 
     @work(group="confirm", exclusive=True)
     async def _reject_with_confirm(self) -> None:
         """Reject, first warning when drift (the user's own edits) would be
         reverted too."""
-        if self.session_name is None:
-            self._draft_rebaseline(accept=False, confirm_drift=True)
+        if self.session_name is None and not await self._ensure_session(draft=True):
             return
         if not await self._confirm_drift(self._last_diff):
             return
@@ -1188,14 +1229,11 @@ class AgentApp(App[None]):
         """Ask before a reject would also throw away drift; True = go on.
 
         The rows come from the last rendered /diff when there is one, so the
-        modal costs no request; only a draft whose panel never opened has to
-        fetch them."""
-        if info is None and self.session_name is None:
+        modal costs no request; only a session whose panel never opened has
+        to fetch them."""
+        if info is None and self.session_name is not None:
             try:
-                info = await self.client.workspace_diff(
-                    self._workspace_path(),
-                    scope=self._selected_diff_scope(),
-                )
+                info = await self.client.diff(self.session_name)
             except ClientError as exc:
                 self._error(f"/reject failed: {exc}")
                 return False
@@ -1207,30 +1245,6 @@ class AgentApp(App[None]):
             "changed yourself.",
             confirm_label="Reject all",
         )))
-
-    @work(group="rebaseline", exclusive=True)
-    async def _draft_rebaseline(
-        self, *, accept: bool, confirm_drift: bool = False,
-    ) -> None:
-        """A draft chat's /accept or /reject: tracking is per workspace, so
-        the host rebaselines the folder the first message would start in,
-        hosting no session (exactly like a draft's /diff). On a reject, drift
-        — the user's own edits — warns first."""
-        workspace = self._workspace_path()
-        label = "/accept" if accept else "/reject"
-        if confirm_drift and not await self._confirm_drift(self._last_diff):
-            return
-        try:
-            result = await (
-                self.client.workspace_accept(workspace) if accept
-                else self.client.workspace_reject(workspace)
-            )
-        except ClientError as exc:
-            self._error(f"{label} failed: {exc}")
-            return
-        self._notify(result.notice, kind=result.level)
-        self._last_diff = None
-        await self.refresh_diff_summary()
 
     def _handle_slash_command(self, text: str) -> bool:
         """Run a registered slash command. Returns False (handling nothing)
@@ -1258,18 +1272,14 @@ class AgentApp(App[None]):
         return False
 
     def _switch_mode(self) -> None:
-        """Toggle plan/write mode; shared by /mode and the Tab shortcut.
-        With no session attached the toggle is local draft state, applied to
-        the session the moment the first message creates it."""
+        """Toggle plan/write mode; shared by /mode and the Tab shortcut."""
         if self._refuse_while_busy():
             return
+        new_mode = "plan" if self.view_status.mode == "write" else "write"
         if self.session_name is None:
-            self._draft_mode = "plan" if self._draft_mode == "write" else "write"
+            self.draft_request.mode = new_mode
             self._refresh_status()
-            return
-        current = self.view_status.mode
-        new_mode = "plan" if current == "write" else "write"
-        self._post_command(SetMode(mode=new_mode))
+        self._post_command(SetMode(mode=new_mode), ensure_draft=True)
 
     async def _run_undo_to(self, message_id: str) -> None:
         """Click-to-undo: drop the clicked user message and everything after
@@ -1335,6 +1345,7 @@ class AgentApp(App[None]):
             self._pump_worker.cancel()
             self._pump_worker = None
         self.session_name = None
+        self._is_draft = False
         self._status = None
         self._refresh_title()
         self._flow_model.clear()
@@ -1349,7 +1360,7 @@ class AgentApp(App[None]):
         self.call_later(self._show_diff_summary, None)
 
     async def _delete_async(self) -> None:
-        name = self.session_name
+        name = None if self._is_draft else self.session_name
         self._detach()
         if name is None:
             self._notice("no session to delete")
@@ -1467,15 +1478,10 @@ class AgentApp(App[None]):
         if not name:
             return
         if self.session_name is None:
-            # Draft chat: there is no session to switch yet. Remember the
-            # choice (the first message passes it to create_session) and
-            # repaint the status bar now, so the new model is visible
-            # before the user sends anything.
             self.draft_request.model = name
             self._set_draft_model(name)
             self._refresh_status()
-        else:
-            self._post_command(SwitchModel(name=name))
+        self._post_command(SwitchModel(name=name), ensure_draft=True)
         # The host owns the config file; one PUT for draft and live sessions
         # alike answers with the config it just wrote.
         try:
@@ -1524,17 +1530,15 @@ class AgentApp(App[None]):
         return was_open
 
     def _set_effort(self, effort: str) -> None:
-        """Apply a picked effort: a command for a live session, the draft
-        request plus a status repaint before one exists."""
-        if self.session_name is not None:
-            self._post_command(SetEffort(effort=effort))
-            return
-        self.draft_request.cot_strength = effort
-        base = self._draft_status or (
-            self._config_cache.draft if self._config_cache else Status()
-        )
-        self._draft_status = base.model_copy(update={"cot_strength": effort})
-        self._refresh_status()
+        """Apply a picked effort to the current (or draft) session."""
+        if self.session_name is None:
+            self.draft_request.cot_strength = effort
+            base = self._draft_status or (
+                self._config_cache.draft if self._config_cache else Status()
+            )
+            self._draft_status = base.model_copy(update={"cot_strength": effort})
+            self._refresh_status()
+        self._post_command(SetEffort(effort=effort), ensure_draft=True)
 
     @work(group="picker", exclusive=True)
     async def _pick_sandbox(self) -> None:
@@ -1548,32 +1552,32 @@ class AgentApp(App[None]):
         choice = await self._pick(
             [s.name for s in self._config_cache.sandboxes],
             current=status.sandbox_name if status.use_sandbox else SANDBOX_NONE,
-            title="Sandbox (idle only)" if self.session_name else "Sandbox for the new session",
+            title="Sandbox (idle only)" if (self.session_name and not self._is_draft) else "Sandbox for the new session",
             options=lambda names, current: sandbox_options(
                 names, current, use_sandbox=status.use_sandbox),
         )
         if not choice:
             return
-        if self.session_name is not None:
-            self._post_command(
-                SetSandbox(use_sandbox=False) if choice == SANDBOX_NONE
-                else SetSandbox(name=choice))
-            return
-        # Draft: the first message carries the choice into create_session.
-        if choice == SANDBOX_NONE:
-            self.draft_request.use_sandbox = False
-        else:
-            self.draft_request.sandbox, self.draft_request.use_sandbox = choice, None
-        self._refresh_status()
+        if self.session_name is None:
+            if choice == SANDBOX_NONE:
+                self.draft_request.use_sandbox = False
+            else:
+                self.draft_request.sandbox, self.draft_request.use_sandbox = choice, None
+            self._refresh_status()
+        self._post_command(
+            SetSandbox(use_sandbox=False) if choice == SANDBOX_NONE
+            else SetSandbox(name=choice),
+            ensure_draft=True,
+        )
 
     def _handle_filter_command(self, arg: str) -> None:
         sub = arg.split(maxsplit=1)
         action = sub[0] if sub else "list"
         path = sub[1].strip() if len(sub) > 1 else ""
         if action == "add" and path:
-            self._post_command(Filter(path=path, add=True))
+            self._post_command(Filter(path=path, add=True), ensure_draft=True)
         elif action == "remove" and path:
-            self._post_command(Filter(path=path, add=False))
+            self._post_command(Filter(path=path, add=False), ensure_draft=True)
         elif action == "list":
             filters = self.view_status.filter_list
             if filters:
@@ -1623,14 +1627,8 @@ class AgentApp(App[None]):
 
     @work(group="tools-open", exit_on_error=False)
     async def _open_tools(self) -> None:
-        """Open the tool manager for the attached session.
-
-        A draft has no tool set yet: the registry is built with the session,
-        so there is nothing honest to show before the first message."""
-        if self.session_name is None:
-            self._error(
-                "send a message first — the tool set is built with the session"
-            )
+        """Open the tool manager for the attached (or newly hosted draft) session."""
+        if self.session_name is None and not await self._ensure_session(draft=True):
             return
         try:
             info = await self.client.tools(self.session_name)
@@ -2220,15 +2218,11 @@ class AgentApp(App[None]):
         await self._open_diff(arg, None, reload_rows=True, prefix="/diff")
 
     async def _load_diff(self, path: str | None = None, author: str | None = None):
-        """One DiffInfo: the session's, or a draft chat's workspace (tracking
-        is per repo root, so it needs no session)."""
-        if self.session_name is not None:
-            return await self.client.diff(
-                self.session_name, path=path, author=author,
-            )
-        return await self.client.workspace_diff(
-            self._workspace_path(),
-            path=path, author=author, scope=self._selected_diff_scope(),
+        """One DiffInfo from the attached (or newly hosted draft) session."""
+        if self.session_name is None and not await self._ensure_session(draft=True):
+            return None
+        return await self.client.diff(
+            self.session_name, path=path, author=author,
         )
 
     async def _open_diff(
@@ -2238,10 +2232,11 @@ class AgentApp(App[None]):
         """Fetch and show one row's patch; ``path`` may name a file alone."""
         widget = self.query_one("#diff-summary", DiffSummary)
         if reload_rows:
-            await self.refresh_diff_summary()
+            await self.refresh_diff_summary(force=True)
         key = widget.resolve_key((path, author))
         try:
-            text = (await self._load_diff(key[0], key[1])).text or ""
+            info = await self._load_diff(key[0], key[1])
+            text = (info.text or "") if info is not None else ""
         except ClientError as exc:
             widget.hide_diff()
             self._error(f"{prefix} failed: {exc}")
@@ -2261,8 +2256,7 @@ class AgentApp(App[None]):
         already has. A draft chat has no session to save it on: it goes out
         with the create request instead, and the workspace endpoint builds
         its rows now."""
-        if self.session_name is None:
-            await self.refresh_diff_summary()
+        if self.session_name is None and not await self._ensure_session(draft=True):
             return
         result = await self._send_command(
             SetViewState(view=ViewState(diff_scope=event.scope)),

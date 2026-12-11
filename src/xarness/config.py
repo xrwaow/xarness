@@ -95,6 +95,34 @@ def validate_filter_path(entry: str) -> str:
     return raw
 
 
+def validate_ref_mount(value: str | None) -> str | None:
+    """Normalize and validate an external-ref container mount point.
+
+    Shared by ``RefSpec`` config validation and ``sandbox.bind_ref``:
+    absolute mounts must live strictly under ``REFS_ANCHOR``; relative mounts
+    must stay inside the workspace without ``..``, ``.``, or ``.git``."""
+    if value is None:
+        return None
+    value = value.strip()
+    if not value:
+        return None
+    if value.startswith("/"):
+        mount = posixpath.normpath(value)
+        if mount == REFS_ANCHOR or not mount.startswith(REFS_ANCHOR + "/"):
+            raise ValueError(
+                f"absolute mount must be below {REFS_ANCHOR}/: {value!r}"
+            )
+        return mount
+    value = value.strip("/")
+    if not value:
+        return None
+    if ".." in Path(value).parts or value in (".", ".git") or value.startswith(".git/"):
+        raise ValueError(
+            f"mount must be a relative workspace path without '..' or '.git': {value!r}"
+        )
+    return value
+
+
 class ConfigError(Exception):
     """Raised when the config file is missing, malformed, or invalid."""
 
@@ -203,26 +231,7 @@ class RefSpec(BaseModel):
     @field_validator("mount")
     @classmethod
     def _validate_mount(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-        value = value.strip()
-        if not value:
-            return None
-        if value.startswith("/"):
-            # Absolute mounts are only the canonical refs area: a RefSpec
-            # must not shadow /usr, /etc, the workspace or the caches.
-            mount = posixpath.normpath(value)
-            if mount == REFS_ANCHOR or not mount.startswith(REFS_ANCHOR + "/"):
-                raise ValueError(
-                    f"absolute mount must be below {REFS_ANCHOR}/: {value!r}"
-                )
-            return mount
-        value = value.strip("/")
-        if not value:
-            return None
-        if ".." in Path(value).parts or value.startswith(".git"):
-            raise ValueError(f"mount must be a relative workspace path without '..': {value!r}")
-        return value
+        return validate_ref_mount(value)
 
 
 class SandboxSettings(BaseModel):

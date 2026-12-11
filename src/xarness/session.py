@@ -27,14 +27,12 @@ so no event can slip between the two) and then replays the live stream.
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import sqlite3
 import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field, fields
-from functools import partial
 from itertools import groupby
 from pathlib import Path
 from typing import Any
@@ -72,8 +70,6 @@ from .gitwork import (
     GitWorktreeError,
     RevertConflict,
     TurnCheckpoint,
-    tree_diff_stat,
-    write_blob,
 )
 from .images import ImageRef
 from .mcp import McpError, McpManager
@@ -95,8 +91,6 @@ from .protocol import (
     Snapshot,
     State,
     StreamEvent,
-    ToolCallArgumentsDelta,
-    ToolCallArgumentsDone,
     ToolCallStarted,
 )
 from .sandbox import (
@@ -108,15 +102,12 @@ from .sandbox import (
 )
 from .session_store import StoredSession
 from .tools import DEFAULT_TIMEOUT, build_registry
-from .util import parse_range, utcnow_iso as _utcnow
+from .util import Coalescer, parse_range, utcnow_iso as _utcnow
 from .workspace import (
-    _EXPLICIT_WRITES,
     WorkspaceState,
-    change_workspace_ref,
     load_workspace_mcp_servers,
     rebaseline,
     save_workspace_mcp_servers,
-    save_workspace_refs,
 )
 
 # Tools that can change the workspace; only these trigger a DiffChanged
@@ -132,7 +123,7 @@ DIFF_DEBOUNCE_SECONDS = 0.25
 IDLE_ONLY = (
     protocol.Rollback, protocol.Compact, protocol.SwitchModel,
     protocol.SetMode, protocol.SetEffort,
-    protocol.SetSandbox, protocol.Filter, protocol.Ref,
+    protocol.SetSandbox, protocol.Filter,
     protocol.SetMcpServerScope, protocol.SetMcpToolEnabled,
     protocol.AddMcpServer,
 )
@@ -258,6 +249,10 @@ class SessionParts:
     # parent's tool row can show it live.
     report_usage: Callable[[Usage], None] | None = None
 
+    # Called when a draft session receives its first SendMessage and is
+    # promoted to a real, listed, persisted session (None outside the host).
+    on_promote: Callable[[Session], Awaitable[None]] | None = None
+
     def session_kwargs(self, name: str) -> dict[str, Any]:
         """Keyword arguments for ``Session(name=..., **kwargs)`` (shallow:
         nested dataclasses like the sandbox config must stay objects)."""
@@ -283,10 +278,12 @@ class Session:
         client: StreamClient | None = None,
         config_path: Path | None = None,
         no_save: bool = False,
+        draft: bool = False,
         parent_id: str | None = None,
         workspace_refs: list[str] | None = None,
         notify_workspace: Callable[[], None] | None = None,
         notify_state: Callable[[Session], None] | None = None,
+        on_promote: Callable[[Session], Awaitable[None]] | None = None,
         subagent_model: str | None = None,
         spawn_subagent: Callable[[Session, str, str], Awaitable[str]] | None = None,
         report_usage: Callable[[Usage], None] | None = None,
@@ -387,11 +384,16 @@ class Session:
         # no_session: the client asked for an unsaved conversation — _persist
         # becomes a no-op and nothing is ever written to the session store.
         self.no_save = no_save
+        # Draft session: hosted so every pre-session slash command uses the
+        # exact same session endpoints, but unlisted and unpersisted until
+        # its first SendMessage promotes it.
+        self.draft = draft
         self._notify_workspace_cb = notify_workspace
         # Told whenever the listing row could have changed (state, pending
         # ask, attached clients). The host fans it out to GET /v1/events
         # subscribers; None outside the host (tests, direct use).
         self._notify_state_cb = notify_state
+        self._on_promote = on_promote
         # Cached pending-diff totals for the /sessions +/- columns. The host
         # maintains these from workspace events (one git diff per workspace,
         # fanned out to every session in it); the listing itself never runs
@@ -400,16 +402,14 @@ class Session:
         self.pending_deletions = 0
         # Content-addressed image blobs for this session's messages.
         self.images = session_store.SessionImageStore(
-            self.name, persist=not no_save,
+            self.name, persist=not no_save and not draft,
         )
 
-        # Debounced background persistence (see _persist). Appends are the
-        # common case; a full rewrite happens after anything mutated the
-        # already-persisted prefix (truncate, turn stamping, accept).
-        self._persist_dirty = False
-        self._persist_task: asyncio.Task[None] | None = None
-        self._diff_task: asyncio.Task[None] | None = None
-        self._diff_dirty = False
+        # Coalesced background persistence and standalone diff refresh.
+        self._persister = Coalescer(self._write_once)
+        self._differ = Coalescer(
+            self._emit_diff_changed, delay=DIFF_DEBOUNCE_SECONDS,
+        )
         # One shared MCP-startup task (see ensure_mcp): attaching and
         # loading must never wait on a server handshake.
         self._mcp_task: asyncio.Task[None] | None = None
@@ -621,27 +621,38 @@ class Session:
             "configured",
         )
 
-    async def _apply_mcp(self, change: Callable[[], Awaitable[None]]) -> None:
-        """Run one MCP change: persist it, rebuild the tools, push status.
+    def _save_mcp_choice(self, *, workspace_only: bool = False) -> None:
+        """Persist MCP config or per-workspace overrides; non-fatal on error."""
+        try:
+            if workspace_only:
+                save_workspace_mcp_servers(self.workspace, self.mcp.workspace_servers)
+            elif self.config_path is not None:
+                save_mcp_settings(self.config_path, self.mcp.settings)
+        except (ConfigError, OSError, sqlite3.Error) as exc:
+            what = "mcp workspace scope" if workspace_only else "mcp settings"
+            self._emit_notice(f"{what} changed for this session only: {exc}", "warn")
 
-        The tool set is derived from the connected servers, so every change
-        goes through here rather than each handler repeating the three
-        steps (and forgetting one)."""
+    async def _apply_mcp(
+        self, change: Callable[[], Awaitable[None]], *, save_workspace: bool = False,
+    ) -> None:
+        """Run one MCP change: persist it, rebuild the tools, push status."""
         try:
             await change()
         except McpError as exc:
             raise SessionError(str(exc)) from None
-        self._save_mcp_settings()
+        self._save_mcp_choice()
+        if save_workspace:
+            self._save_mcp_choice(workspace_only=True)
         self._rebuild_tools()
         self._emit_status()
 
     async def _cmd_set_mcp_server_scope(
         self, command: protocol.SetMcpServerScope,
     ) -> CommandResult:
-        await self._apply_mcp(lambda: self.mcp.set_server_scope(
-            command.name, command.scope,
-        ))
-        self._save_workspace_mcp_servers()
+        await self._apply_mcp(
+            lambda: self.mcp.set_server_scope(command.name, command.scope),
+            save_workspace=True,
+        )
         self._emit_notice(f"mcp {command.name}: {self._mcp_state(command.name)}")
         return CommandResult()
 
@@ -656,8 +667,6 @@ class Session:
     async def _cmd_add_mcp_server(
         self, command: protocol.AddMcpServer,
     ) -> CommandResult:
-        # AddMcpServer validates the transport with the config's own model
-        # (McpServerSpec), so this cannot fail on a bad spec.
         settings = McpServerSettings.from_spec(command)
         await self._apply_mcp(lambda: self.mcp.add_server(command.name, settings))
         state = self._mcp_state(command.name)
@@ -666,36 +675,6 @@ class Session:
             f"mcp {command.name}: configured ({state})"
         )
         return CommandResult()
-
-    def _save_workspace_mcp_servers(self) -> None:
-        """Persist this workspace's "on (workspace)" servers.
-
-        The running session keeps the live choice when the store cannot be
-        written; the user gets a notice instead of a lost click."""
-        try:
-            save_workspace_mcp_servers(
-                self.workspace, self.mcp.workspace_servers,
-            )
-        except (OSError, sqlite3.Error) as exc:
-            self._emit_notice(
-                f"mcp workspace scope changed for this session only: {exc}",
-                level="warn",
-            )
-
-    def _save_mcp_settings(self) -> None:
-        """Persist toggles/additions in the host's config file.
-
-        The live session keeps working when the file cannot be written; the
-        user gets a notice instead of losing the running change."""
-        if self.config_path is None:
-            return
-        try:
-            save_mcp_settings(self.config_path, self.mcp.settings)
-        except (ConfigError, OSError) as exc:
-            self._emit_notice(
-                f"mcp settings changed for this session only: {exc}",
-                level="warn",
-            )
 
     # ------------------------------------------------------------------
     # lifecycle
@@ -707,8 +686,7 @@ class Session:
         await self._cancel_and_wait(self._compact_task)
         self._compact_task = None
         self._compacting = False
-        await self._cancel_and_wait(self._diff_task)
-        self._diff_task = None
+        await self._differ.cancel()
         # A background MCP handshake must not outlive the session (and the
         # owner closes the servers right below).
         await self._cancel_and_wait(self._mcp_task)
@@ -799,7 +777,8 @@ class Session:
 
     def _emit(self, event: Event) -> Event:
         """Fold live tool-exec state into the snapshot and push the event."""
-        self._track_partial(event)
+        if event.type in ("tool_output_delta", "tool_finished"):
+            self.partial_round.apply(event)
         for queue in self._subscribers:
             queue.put_nowait(event)
         return event
@@ -807,15 +786,6 @@ class Session:
     def _reset_partial(self) -> None:
         """Drop the live round state (turn start, turn end, round boundary)."""
         self.partial_round = PartialRound()
-
-    def _track_partial(self, event: Event) -> None:
-        """Fold the tool-execution events the session itself emits into the
-        live round state (the model-stream half is folded in _stream_round).
-
-        This is what lets an attach mid-tool-call render the call and its
-        output so far without replaying an unbounded event log."""
-        if event.type in ("tool_output_delta", "tool_finished"):
-            self.partial_round.apply(event)
 
     def subscribe(
         self, *, window: str | None = None, slim: bool = False,
@@ -978,47 +948,11 @@ class Session:
             raise SessionError(
                 "wait for the current turn or compaction to finish first"
             )
-        match command:
-            case protocol.SendMessage():
-                return await self._cmd_send(command)
-            case protocol.Cancel():
-                return self._cmd_cancel()
-            case protocol.AnswerAsk():
-                return self._cmd_answer_ask(command)
-            case protocol.DiscardQueued():
-                return self._cmd_discard_queued()
-            case protocol.FlushQueued():
-                return self._cmd_flush_queued()
-            case protocol.Rollback():
-                return await self._cmd_rollback(command)
-            case protocol.Compact():
-                return await self._cmd_compact()
-            case protocol.Accept():
-                return await self._cmd_rebaseline(command, accept=True)
-            case protocol.Reject():
-                return await self._cmd_rebaseline(command, accept=False)
-            case protocol.SetMode():
-                return self._cmd_set_mode(command)
-            case protocol.SetViewState():
-                return self._cmd_set_view_state(command)
-            case protocol.SwitchModel():
-                return await self._cmd_switch_model(command)
-            case protocol.SetEffort():
-                return self._cmd_set_effort(command)
-            case protocol.SetSandbox():
-                return await self._cmd_set_sandbox(command)
-            case protocol.Filter():
-                return await self._cmd_filter(command.path, command.add)
-            case protocol.Ref():
-                return await self._cmd_ref(command.path, command.add)
-            case protocol.SetMcpServerScope():
-                return await self._cmd_set_mcp_server_scope(command)
-            case protocol.SetMcpToolEnabled():
-                return await self._cmd_set_mcp_tool_enabled(command)
-            case protocol.AddMcpServer():
-                return await self._cmd_add_mcp_server(command)
-            case _:
-                raise SessionError(f"unsupported command: {type(command).__name__}")
+        handler = _COMMAND_HANDLERS.get(type(command))
+        if handler is None:
+            raise SessionError(f"unsupported command: {type(command).__name__}")
+        result = handler(self, command)
+        return await result if asyncio.iscoroutine(result) else result
 
     # ------------------------------------------------------------------
     # state
@@ -1070,25 +1004,6 @@ class Session:
             reason=reason, **fields,
         ))
 
-    def _schedule_diff_changed(self) -> None:
-        """Coalesce DiffChanged emissions: a dirty flag plus one loop task —
-        a mutation arriving while a diff computes re-arms the loop instead of
-        being dropped."""
-        self._diff_dirty = True
-        if self._diff_task is None or self._diff_task.done():
-            self._diff_task = asyncio.get_running_loop().create_task(
-                self._diff_loop()
-            )
-
-    async def _diff_loop(self) -> None:
-        try:
-            while self._diff_dirty:
-                self._diff_dirty = False
-                await asyncio.sleep(DIFF_DEBOUNCE_SECONDS)
-                await self._emit_diff_changed()
-        finally:
-            self._diff_task = None
-
     async def _emit_diff_changed(self) -> None:
         """Push the pending-changes summary to attached clients.
 
@@ -1107,6 +1022,17 @@ class Session:
     # commands
 
     async def _cmd_send(self, command: protocol.SendMessage) -> CommandResult:
+        # Resolve the API key before promoting or starting a turn: a draft
+        # session may have been opened before the key was configured (so
+        # /tools, /diff, /model still worked without one).
+        if self.profile.api_key_env and not self.api_key:
+            try:
+                api_key = resolve_api_key(self.profile)
+            except ConfigError as exc:
+                raise SessionError(str(exc)) from exc
+            self.api_key = api_key
+            if switch := getattr(self._client, "switch_profile", None):
+                switch(self.profile, api_key)
         # Images must exist in the store before send: a missing blob would
         # degrade to a text token on the wire, silently losing the image.
         for ref in command.images or []:
@@ -1115,6 +1041,14 @@ class Session:
                     f"image {ref.id[:12]}… ({ref.name!r}) was never uploaded "
                     "— PUT it to /sessions/{name}/images/{id} first"
                 )
+        if self.draft:
+            # First real message promotes this draft to a listed, persisted
+            # session (and flushes any in-memory uploaded images to disk).
+            self.draft = False
+            if not self.no_save:
+                self.images.enable_persistence()
+            if self._on_promote is not None:
+                await self._on_promote(self)
         if self.state != "idle":
             # Steering: queued until the next round boundary (or turn end).
             self._queued.append(_QueuedSteer(
@@ -1301,23 +1235,21 @@ class Session:
     async def _run_compact(self) -> None:
         try:
             result = await self.compact()
-        except asyncio.CancelledError:
-            self._set_compacting(False)
-            await self._start_queued()
-            raise
         except Exception as exc:  # noqa: BLE001 - compaction failure is reported, not fatal
-            self._set_compacting(False)
             self._emit_notice(f"compaction failed: {exc}", "error")
-            await self._start_queued()
-            return
-        self._set_compacting(False)
-        if result is None:
-            # Nothing to compact: a notice, not a history rewrite.
-            self._persist()
-            self._emit_notice("nothing to compact yet")
         else:
-            self._commit_compaction(result, automatic=False)
-        await self._start_queued()
+            if result is None:
+                self._persist()
+                self._emit_notice("nothing to compact yet")
+            else:
+                self._commit_history(
+                    "compaction", automatic=False,
+                    before_tokens=result.before_tokens,
+                    after_tokens=result.after_tokens,
+                )
+        finally:
+            self._set_compacting(False)
+            await self._start_queued()
 
     async def _start_queued(self) -> bool:
         """Start every queued message as one turn unless the session is closed."""
@@ -1374,11 +1306,20 @@ class Session:
         return CommandResult(view=self.view)
 
     async def _cmd_switch_model(self, command: protocol.SwitchModel) -> CommandResult:
-        profile = self._validate_model(command.name)
-        api_key = resolve_api_key(profile)
+        if self.config_path is None:
+            raise SessionError("/model unavailable: no config path known")
+        try:
+            _, profile = load_sectioned(self.config_path).resolve_model(command.name)
+        except ConfigError as exc:
+            raise SessionError(f"/model failed: {exc}") from exc
+        try:
+            api_key = resolve_api_key(profile)
+        except ConfigError as exc:
+            if not self.draft:
+                raise SessionError(f"/model failed: {exc}") from exc
+            api_key = None
         # Only the endpoint/key change; the conversation carries over.
-        switch = getattr(self._client, "switch_profile", None)
-        if switch is not None:
+        if switch := getattr(self._client, "switch_profile", None):
             switch(profile, api_key)
         self.profile = profile
         self.api_key = api_key
@@ -1414,7 +1355,12 @@ class Session:
             if settings is None:
                 raise SessionError("this session has no sandbox settings")
         else:
-            name, settings = self._resolve_sandbox_profile(command.name)
+            if self.config_path is None:
+                raise SessionError("no config path known — cannot resolve sandbox profiles")
+            try:
+                name, settings = load_sectioned(self.config_path).resolve_sandbox(command.name)
+            except ConfigError as exc:
+                raise SessionError(str(exc)) from exc
         if command.use_sandbox is not None:
             settings = settings.model_copy(update={"use_sandbox": command.use_sandbox})
         await self._apply_sandbox_settings(name, settings)
@@ -1422,32 +1368,9 @@ class Session:
         self._emit_notice(f"sandbox {state} — the persistent shell restarted")
         return CommandResult()
 
-    def _validate_model(self, name: str) -> ProviderProfile:
-        """Shared validation for /model: the resolved profile
-        (with its API key already checked), or SessionError."""
-        if self.config_path is None:
-            raise SessionError("/model unavailable: no config path known")
-        try:
-            _, profile = load_sectioned(self.config_path).resolve_model(name)
-        except ConfigError as exc:
-            raise SessionError(f"/model failed: {exc}") from exc
-        try:
-            resolve_api_key(profile)
-        except ConfigError as exc:
-            raise SessionError(f"could not switch model: {exc}") from exc
-        return profile
-
-    def _validate_ref(self, path: str) -> str:
-        """The normalized /ref path, or SessionError. Existence is checked
-        by change_workspace_ref, the one place that also applies it."""
-        raw = path.strip()
-        if not raw or self.sandbox.settings is None:
-            raise SessionError("references need a path and a sandbox")
-        return raw
-
-    def _validate_filter(self, path: str, add: bool) -> str:
-        """Shared validation for /filter: the normalized
-        workspace-relative path, or SessionError."""
+    async def _cmd_filter(self, path: str, add: bool) -> CommandResult:
+        """Add/remove a mount exclusion (idle only). Saved in the session
+        file; the shell restarts so the new mounts take effect."""
         try:
             rel = validate_filter_path(path).strip("/")
         except ValueError as exc:
@@ -1458,15 +1381,7 @@ class Session:
                 "tracking dir must stay mounted"
             )
         if add and not (self.workspace / rel).exists():
-            # Nothing to exclude: filtering a nonexistent path would either
-            # fail at argv-build time or plant a stray path in the worktree.
             raise SessionError(f"no such path in the workspace: {rel!r}")
-        return rel
-
-    async def _cmd_filter(self, path: str, add: bool) -> CommandResult:
-        """Add/remove a mount exclusion (idle only). Saved in the session
-        file; the shell restarts so the new mounts take effect."""
-        rel = self._validate_filter(path, add=add)
         settings = self.sandbox.settings
         if settings is None:
             raise SessionError("this session has no sandbox settings to filter")
@@ -1491,46 +1406,16 @@ class Session:
     def _ref_infos(self) -> list[protocol.RefInfo]:
         """The refs currently bound, for the client's status payload: the
         profile's own refs plus this workspace's."""
+        if self.sandbox.config is not None:
+            return ref_infos(self.sandbox.config.external_refs)
         settings = self.sandbox.settings
         specs = [
             *(settings.auto_include_refs if settings is not None else ()),
             *self.workspace_refs,
         ]
-        if self.sandbox.config is not None:
-            return ref_infos(self.sandbox.config.external_refs)
         return ref_infos(
             SandboxConfig.resolve_auto_refs(self.workspace, specs)
         )
-
-    async def _cmd_ref(self, path: str, add: bool) -> CommandResult:
-        """Add/remove an external reference path for this workspace.
-
-        It is bound read-only under the container-only refs tmpfs at
-        ``/tmp/refs/<alias>`` and saved per workspace. Nothing is ever
-        created in the worktree (or at any ref path). The add/remove logic
-        is the workspace store's (:func:`change_workspace_ref`), shared with
-        the host's workspace-level endpoint."""
-        raw = self._validate_ref(path)
-        specs, host = change_workspace_ref(
-            self.workspace, raw, add, save=False,
-        )
-        try:
-            if not self.no_save:
-                save_workspace_refs(self.workspace, specs)
-        except (OSError, sqlite3.Error) as exc:
-            # a read-only data dir must not block this session's ref,
-            # but the user should know the change won't survive a restart
-            LOG.warning("could not save refs for %s: %s", self.workspace, exc)
-        # apply_ref_specs owns the assignment (its early return compares
-        # the stored list against the new one).
-        await self.apply_ref_specs(specs)
-        verb = "added to" if add else "removed from"
-        self._emit_notice(
-            f"{host} {verb} the workspace references"
-            + (" — the persistent shell restarted"
-               if self.sandbox.shell is not None else "")
-        )
-        return CommandResult()
 
     async def apply_ref_specs(self, specs: list[str]) -> None:
         """Apply a workspace's canonical ref list to this live session.
@@ -1550,16 +1435,6 @@ class Session:
         # Same profile settings; the rebuilt config picks up the new
         # extra_refs (and the shell restarts itself on the mount change).
         await self._apply_sandbox_settings(self.sandbox.name, settings, save=False)
-
-    def _resolve_sandbox_profile(self, name: str | None):
-        """Resolve a sandbox profile from the config (with inheritance)."""
-        if self.config_path is None:
-            raise SessionError("no config path known — cannot resolve sandbox profiles")
-        try:
-            sectioned = load_sectioned(self.config_path)
-        except ConfigError as exc:
-            raise SessionError(str(exc)) from exc
-        return sectioned.resolve_sandbox(name)
 
     async def _apply_sandbox_settings(
         self, name: str | None, settings: SandboxSettings, save: bool = True,
@@ -1645,7 +1520,6 @@ class Session:
         :meth:`_run_turn` executes them, records the results and calls this
         again; the loop lives there."""
         partial = self.partial_round = PartialRound()
-        done_calls: list[ToolCall] = []
         first_reasoning_at: float | None = None
         # The cot block ends where the answer or the first tool call starts —
         # tool-argument streaming counts as call time, not thinking time.
@@ -1655,38 +1529,28 @@ class Session:
             self.conversation.to_wire(
                 keep_reasoning=self.profile.keep_reasoning,
                 system=self.system_prompt,
-                image_loader=self._image_url,
+                image_loader=self.images.data_url,
             ),
             tools=self.tool_registry.schema(),
         ):
-            if isinstance(event, (
-                ReasoningDelta, ContentDelta, ToolCallStarted,
-                ToolCallArgumentsDelta, ToolCallArgumentsDone,
-            )):
-                if isinstance(event, ReasoningDelta) and first_reasoning_at is None:
-                    first_reasoning_at = time.monotonic()
-                if isinstance(event, (ContentDelta, ToolCallStarted)) \
-                        and first_answer_at is None:
-                    first_answer_at = time.monotonic()
-                partial.apply(event)
-                if isinstance(event, ToolCallArgumentsDone):
-                    # Authoritative once the stream is done parsing; the
-                    # client has already assembled the full arguments.
-                    done_calls.append(ToolCall(
-                        call_id=event.call_id, name=event.name,
-                        arguments_json=event.arguments_json,
-                    ))
-            elif isinstance(event, RoundComplete):
+            if isinstance(event, RoundComplete):
                 reasoning = partial.reasoning or None
                 content = partial.content
                 # The message is in the history now: only the tool calls
                 # still executing remain live.
                 partial.reasoning = ""
                 partial.content = ""
-                reasoning_seconds: float | None = None
-                if first_reasoning_at is not None:
-                    end = first_answer_at or time.monotonic()
-                    reasoning_seconds = end - first_reasoning_at
+                done_calls = [
+                    ToolCall(
+                        call_id=c.call_id, name=c.name,
+                        arguments_json=c.arguments,
+                    )
+                    for c in partial.tool_calls
+                ]
+                reasoning_seconds = (
+                    (first_answer_at or time.monotonic()) - first_reasoning_at
+                    if first_reasoning_at is not None else None
+                )
                 usage = event.usage or self._estimate_usage(content)
                 self._fold_usage(usage)
                 self.conversation.add(AssistantMessage(
@@ -1694,14 +1558,19 @@ class Session:
                     reasoning=reasoning,
                     tool_calls=done_calls or None,
                     usage=usage,
-                    # Measured while the round streamed, never reconstructed
-                    # from stamps afterwards.
                     timing=Timing(reasoning_seconds=reasoning_seconds),
                 ))
                 event = RoundComplete(
                     usage=usage,
                     has_tool_calls=bool(done_calls),
                 )
+            else:
+                if isinstance(event, ReasoningDelta) and first_reasoning_at is None:
+                    first_reasoning_at = time.monotonic()
+                elif isinstance(event, (ContentDelta, ToolCallStarted)) \
+                        and first_answer_at is None:
+                    first_answer_at = time.monotonic()
+                partial.apply(event)
             yield event
 
     def record_tool_result(
@@ -1743,11 +1612,6 @@ class Session:
         ))
         return True
 
-    def _image_url(self, ref: ImageRef) -> str | None:
-        """A data URL for one stored image (from the blob store's cache);
-        None when the blob is gone."""
-        return self.images.data_url(ref)
-
     def _fold_usage(self, usage: Usage) -> None:
         """Add one round's usage to the cumulative session total. Copies, so
         already-emitted status payloads keep their point-in-time values."""
@@ -1782,7 +1646,7 @@ class Session:
             self.conversation, self._client,
             system=self.system_prompt,
             keep_reasoning=self.profile.keep_reasoning,
-            image_loader=self._image_url,
+            image_loader=self.images.data_url,
         )
         if result is None:
             return None
@@ -2004,7 +1868,14 @@ class Session:
         # ToolRegistry.call already converts any tool exception into a
         # failed ToolResult, so no try/except is needed here.
         ws = self.workspace_state
-        record = None if ws is None else await self._observe(ws, call)
+        record = None if ws is None else await ws.observe_tool_call(
+            session=self.name,
+            turn=self.conversation.open_turn_id,
+            tool=call.name,
+            arguments_json=call.arguments_json,
+            workspace=self.workspace,
+            sandbox=self.sandbox.config,
+        )
         self._executing_tool = call.name or call_id
         self._executing_calls += 1
         self._notify_state()
@@ -2034,114 +1905,6 @@ class Session:
             # snapshot each; one trailing debounce covers them all.
             self._workspace_changed()
         self.record_tool_result(call_id, result, usage=last_usage)
-
-    def _write_target(
-        self, ws: WorkspaceState, call: ToolCall,
-    ) -> tuple[str, bytes | None] | None:
-        """``(repo path, content)`` of an edit_file/write_file target, read
-        before the tool runs: the "before" side of the provenance blob pair,
-        so the event can attribute this call's own delta instead of the whole
-        file's pending diff.
-
-        The tool interprets a relative path against the sandbox cwd
-        (``--workspace repo/sub``); events are repo-root-relative. An
-        absolute path the tool would accept (inside the workspace) is
-        normalized by the same helper the tool uses, so both sides name one
-        file. None when the arguments do not name a file inside the
-        workspace."""
-        try:
-            args = json.loads(call.arguments_json)
-        except (TypeError, ValueError):
-            return None
-        path = args.get("path") if isinstance(args, dict) else None
-        if not isinstance(path, str) or not path:
-            return None
-        config = self.sandbox.config
-        if config is not None:
-            rel_path, error = config.normalize_tool_path(path, write=True)
-            if error is None and rel_path is not None:
-                path = rel_path
-        try:
-            rel = (self.workspace / path).resolve().relative_to(
-                ws.root).as_posix()
-        except ValueError:
-            return None
-        try:
-            return rel, (ws.root / rel).read_bytes()
-        except OSError:
-            return rel, None
-
-    async def _observe(
-        self, ws: WorkspaceState, call: ToolCall,
-    ) -> Callable[[], Awaitable[None]] | None:
-        """The log step for one tool call, with its "before" state read now,
-        so the event describes this call's own change. None for a call that
-        never logs (read-only tools, or no file inside the workspace)."""
-        if call.name in _EXPLICIT_WRITES:
-            target = self._write_target(ws, call)
-            if target is None:
-                return None
-            return partial(self._record_write, ws, call, *target)
-        if call.name != "run_bash":
-            return None
-        # A fresh snapshot before the command (not the cached head).
-        before = await ws.observe()
-        ignored_before = await ws.ignored()
-        return partial(self._record_bash, ws, call, before, ignored_before)
-
-    async def _record_write(
-        self, ws: WorkspaceState, call: ToolCall,
-        path: str, before: bytes | None,
-    ) -> None:
-        """Log one explicit write, with the blob shas of its own delta.
-
-        Runs under the workspace lock, so an event lands entirely before or
-        entirely after an ``/accept`` or ``/reject``: it can never describe
-        pre-rebaseline work to a log the rebaseline just cleared."""
-        async with ws.lock:
-            try:
-                after: bytes | None = (ws.root / path).read_bytes()
-            except OSError:
-                after = None
-            try:
-                # A call that left the file as it found it has no provenance:
-                # there is no delta to attribute.
-                writes = () if before == after else ((
-                    path,
-                    None if before is None else await write_blob(ws, before),
-                    None if after is None else await write_blob(ws, after),
-                ),)
-            except GitWorktreeError:
-                # No provenance this time: /diff falls back to the whole
-                # file's pending delta for the path.
-                writes = ()
-            # Always recorded, even for an ignored path: the tree never holds
-            # ignored files, but the event is what makes them agent work
-            # rather than drift.
-            ws.record(
-                session=self.name, tool=call.name,
-                turn=self.conversation.open_turn_id,
-                paths=(path,), auto=(), writes=writes,
-            )
-
-    async def _record_bash(
-        self, ws: WorkspaceState, call: ToolCall,
-        before: str, ignored_before: tuple[str, ...],
-    ) -> None:
-        """Log what one command changed, from the snapshots around it."""
-        async with ws.lock:
-            try:
-                after = await ws.observe(locked=True)
-                ignored_after = await ws.ignored()
-            except GitWorktreeError:
-                return
-            files = await tree_diff_stat(ws, before, after)
-            ws.record(
-                session=self.name, tool=call.name,
-                turn=self.conversation.open_turn_id,
-                paths=tuple(f.path for f in files),
-                auto=tuple(sorted(set(ignored_after) - set(ignored_before))),
-            )
 
     def _inject_queued(self) -> None:
         """Inject the steering queue at a round boundary: the messages land in
@@ -2198,7 +1961,7 @@ class Session:
         if self._notify_workspace_cb is not None:
             self._notify_workspace_cb()
             return
-        self._schedule_diff_changed()
+        self._differ.trigger()
 
     async def _take_checkpoint(self) -> str | None:
         """Snapshot the workspace's current state as a tree and return the
@@ -2301,18 +2064,13 @@ class Session:
     def _persist(self) -> None:
         """Persist the session (profile key, not model_id; atomic write).
 
-        The write itself is debounced and run in a worker thread so a burst
+        The write itself is coalesced and run in a worker thread so a burst
         of tool results never serializes the whole (image-laden) history on
         the event loop and stalls streaming for every client. ``await
         _flush_persist()`` wherever the file must already be on disk (turn
         end, compaction, shutdown)."""
-        if self.no_save:
-            return
-        self._persist_dirty = True
-        if self._persist_task is None or self._persist_task.done():
-            self._persist_task = asyncio.get_running_loop().create_task(
-                self._persist_loop()
-            )
+        if not self.no_save and not self.draft:
+            self._persister.trigger()
 
     def _persist_state(self) -> tuple[Any, dict[str, Any]]:
         """Serialize into write instructions; runs on the event loop (pydantic
@@ -2341,44 +2099,26 @@ class Session:
             view=self.view,
         )
         from_seq = self.conversation.take_dirty_from()
-        payload, meta = session_store.serialize_state(stored, from_seq)
-        return payload, meta
+        return session_store.serialize_state(stored, from_seq)
 
-    async def _persist_loop(self) -> None:
-        while self._persist_dirty:
-            self._persist_dirty = False
-            payload, meta = self._persist_state()
-            try:
-                await asyncio.to_thread(
-                    session_store.write_state, self.name, payload, meta,
-                )
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                # A failed write must not leave the watermark ahead of disk:
-                # reset to the serialize-time point so the next _persist()
-                # rewrites from there. Swallowing keeps the turn alive — a
-                # persist failure must not skip the teardown that reports
-                # the end of the turn.
-                LOG.exception("persist failed for session %s", self.name)
-                self.conversation._mark_dirty(payload["from_seq"])
-                return
+    async def _write_once(self) -> None:
+        payload, meta = self._persist_state()
+        try:
+            await asyncio.to_thread(
+                session_store.write_state, self.name, payload, meta,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            # A failed write must not leave the watermark ahead of disk:
+            # reset to the serialize-time point so the next _persist()
+            # rewrites from there.
+            LOG.exception("persist failed for session %s", self.name)
+            self.conversation._mark_dirty(payload["from_seq"])
 
     async def _flush_persist(self) -> None:
         """Await completion of any pending background write."""
-        if self._persist_task is not None:
-            try:
-                await self._persist_task
-            except asyncio.CancelledError:
-                pass
-            self._persist_task = None
-
-    def _commit_compaction(self, result, automatic: bool) -> None:
-        """Fold the compaction's usage into the totals and rewrite history."""
-        self._commit_history(
-            "compaction", automatic=automatic,
-            before_tokens=result.before_tokens, after_tokens=result.after_tokens,
-        )
+        await self._persister.flush()
 
     async def _maybe_auto_compact(self) -> None:
         """Compact when the context nears the window.
@@ -2414,7 +2154,11 @@ class Session:
             # Nothing to compact (e.g. the threshold was crossed between the
             # estimate and the run, or the summarizer refused).
             return
-        self._commit_compaction(result, automatic=True)
+        self._commit_history(
+            "compaction", automatic=True,
+            before_tokens=result.before_tokens,
+            after_tokens=result.after_tokens,
+        )
         await self._flush_persist()
 
     # ------------------------------------------------------------------
@@ -2434,7 +2178,7 @@ class Session:
             return protocol.DiffInfo(tracking=False)
         try:
             return await ws.diff_info(
-                self.name, path=path, author=author,
+                None if self.draft else self.name, path=path, author=author,
                 scope=self.view.diff_scope,
             )
         except GitWorktreeError as exc:
@@ -2442,3 +2186,25 @@ class Session:
             # transient index.lock (concurrent snapshots) must not make
             # clients believe tracking disappeared.
             raise SessionError(f"diff failed: {exc}") from exc
+
+
+_COMMAND_HANDLERS: dict[type[Command], Callable[[Session, Any], Any]] = {
+    protocol.SendMessage: Session._cmd_send,
+    protocol.Cancel: lambda s, _: s._cmd_cancel(),
+    protocol.AnswerAsk: Session._cmd_answer_ask,
+    protocol.DiscardQueued: lambda s, _: s._cmd_discard_queued(),
+    protocol.FlushQueued: lambda s, _: s._cmd_flush_queued(),
+    protocol.Rollback: Session._cmd_rollback,
+    protocol.Compact: lambda s, _: s._cmd_compact(),
+    protocol.Accept: lambda s, c: s._cmd_rebaseline(c, accept=True),
+    protocol.Reject: lambda s, c: s._cmd_rebaseline(c, accept=False),
+    protocol.SetMode: Session._cmd_set_mode,
+    protocol.SetViewState: Session._cmd_set_view_state,
+    protocol.SwitchModel: Session._cmd_switch_model,
+    protocol.SetEffort: Session._cmd_set_effort,
+    protocol.SetSandbox: Session._cmd_set_sandbox,
+    protocol.Filter: lambda s, c: s._cmd_filter(c.path, c.add),
+    protocol.SetMcpServerScope: Session._cmd_set_mcp_server_scope,
+    protocol.SetMcpToolEnabled: Session._cmd_set_mcp_tool_enabled,
+    protocol.AddMcpServer: Session._cmd_add_mcp_server,
+}
