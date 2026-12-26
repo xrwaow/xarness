@@ -1,7 +1,7 @@
 /** DOM renderers for transcript items. One element per item, updated in
  * place: streaming appends only settled chunks and rewrites the live tail. */
-import { el } from './dom.js';
-import { STATUS, formatDuration, formatElapsed, formatTokens, formatUsage } from './state.js';
+import { copyText, el, svgEl, toast } from './dom.js';
+import { STATUS, formatDuration, formatElapsed, formatTokens, formatUsage, shorten } from './state.js';
 import { appendMarkdown } from './markdown.js';
 import { diffTree, looksLikePatch, patchView } from './diff.js';
 import { appendHighlighted, specFor } from './highlight.js';
@@ -9,7 +9,6 @@ import { appendHighlighted, specFor } from './highlight.js';
 export function tokenText(image) {
   return `[🖼 ${image.name} ${image.width}×${image.height} #${String(image.id || '').slice(0, 4)}]`;
 }
-const GLYPHS = { error: '✗ ', warn: '! ', success: '✓ ' };
 const now = () => performance.now() / 1000;
 const parseArgs = (text) => {
   try {
@@ -18,10 +17,6 @@ const parseArgs = (text) => {
   } catch {
     return null;
   }
-};
-const shorten = (text, limit = 60) => {
-  const one = String(text).split(/\s+/).filter(Boolean).join(' ');
-  return one.length <= limit ? one : `${one.slice(0, limit - 1)}…`;
 };
 
 function partialValues(text, key, unescape = false) {
@@ -132,7 +127,6 @@ const detailOf = (item) => shorten(item.detail ?? liveDetail(item.name, item.arg
 // recognisable across a turn and reads apart from the built-ins at a glance.
 // The shapes are SVG, not glyphs, so they have real fills and an ink-coloured
 // stroke, and each one is nudged, stretched and skewed like a hand-drawn sticker.
-const SVG_NS = 'http://www.w3.org/2000/svg';
 const MCP_COLORS = ['#d8648f', '#2fa3a3', '#c08a1f', '#7f6cf0', '#4f9b64', '#d46b3c', '#b168d6', '#4c89d6'];
 // Mid-tone, saturated hues: legible on #fafafa and on #121212 alike.
 const TOOL_COLORS = {
@@ -225,30 +219,27 @@ function activityStatus(item) {
 }
 
 function shapeIcon(meta, status = 'ok', session = '', identity = '') {
-  const svg = document.createElementNS(SVG_NS, 'svg');
-  svg.setAttribute('viewBox', '0 0 16 16');
-  svg.setAttribute('aria-hidden', 'true');
-  svg.setAttribute('focusable', 'false');
-  svg.setAttribute('class', `shape shape-${meta.kind}`);
+  const { rotation, skew, scaleX, scaleY } = shapeVariation(session, identity);
+  const svg = svgEl('svg', {
+    viewBox: '0 0 16 16', 'aria-hidden': 'true', focusable: 'false',
+    class: `shape shape-${meta.kind}`,
+  });
   svg.dataset.status = status;
   if (meta.kind === 'mcp') svg.style.color = mcpColor(meta.server);
   else if (meta.kind === 'tool') svg.style.color = toolColor(meta.name);
-  const path = document.createElementNS(SVG_NS, 'path');
-  path.setAttribute('d', SHAPE_PATHS[meta.kind] || SHAPE_PATHS.tool);
-  path.setAttribute('fill', 'currentColor');
-  // The thick outline is what makes the shapes look like cartoon stickers
-  // rather than UI glyphs. It is ink-dark on the light theme and the panel
-  // border colour on the dark one (see --shape-stroke).
-  path.setAttribute('stroke', 'var(--shape-stroke)');
-  path.setAttribute('stroke-width', '2.1');
-  path.setAttribute('stroke-linejoin', 'round');
-  const { rotation, skew, scaleX, scaleY } = shapeVariation(session, identity);
-  path.setAttribute(
-    'transform',
-    `translate(8 8) rotate(${rotation.toFixed(2)}) skewX(${skew.toFixed(2)}) ` +
+  svg.appendChild(svgEl('path', {
+    d: SHAPE_PATHS[meta.kind] || SHAPE_PATHS.tool,
+    fill: 'currentColor',
+    // The thick outline is what makes the shapes look like cartoon stickers
+    // rather than UI glyphs. It is ink-dark on the light theme and the panel
+    // border colour on the dark one (see --shape-stroke).
+    stroke: 'var(--shape-stroke)',
+    'stroke-width': '2.1',
+    'stroke-linejoin': 'round',
+    transform:
+      `translate(8 8) rotate(${rotation.toFixed(2)}) skewX(${skew.toFixed(2)}) ` +
       `scale(${scaleX.toFixed(3)} ${scaleY.toFixed(3)}) translate(-8 -8)`,
-  );
-  svg.appendChild(path);
+  }));
   return svg;
 }
 
@@ -257,7 +248,18 @@ function activitySettled(item) {
   return item.kind === 'thinking' ? !!item.done : item.status !== STATUS.MAKING;
 }
 
-function activitySummary(items) {
+/** Whether a lazy (slim) item still needs its body fetched from the host. */
+function needsBody(item) {
+  if (item.hydrateFailed) return false;
+  return item.kind === 'thinking'
+    ? item.textLoaded === false
+    : item.outputLoaded === false || item.argsLoaded === false;
+}
+
+/** The title's three pieces: the settled tallies, the one live verb that
+ * shimmers (`Thinking`, `Writing edit`, `Running bash`), and a solo tool's
+ * argument detail, which stays plain title text. */
+function activityTitle(items) {
   // Two tallies only: how many times it thought and how many tools it ran. The
   // per-tool breakdown lives in the expanded rows, not in this one line.
   let thoughts = 0;
@@ -271,15 +273,18 @@ function activitySummary(items) {
     if (item.kind === 'thinking') thoughts += 1;
     else tools += 1;
   }
+  // A tool still writing its arguments reads `Writing <tool>`, one executing
+  // `Running <tool>`; a thought reads `Thinking`.
+  const liveText = live && (live.kind === 'thinking' ? 'Thinking'
+    : `${live.status === STATUS.MAKING && !live.argsDone ? 'Writing' : 'Running'} ${displayName(live.name)}`) || '';
   // A run of one has nothing to tally, so it names the activity itself. There
   // is no row to carry the tool's name and argument, so the header does: a
   // single call would otherwise read just `Ran`.
   if (items.length === 1) {
     const sole = items[0];
-    if (sole.kind === 'thinking') return live ? 'Thinking' : 'Thought';
+    if (sole.kind === 'thinking') return { settled: live ? '' : 'Thought', live: liveText, detail: '' };
     const name = displayName(sole.name);
     const failed = !live && toolFailed(sole);
-    const verb = live ? 'Running' : failed ? 'Failed' : 'Ran';
     let detail = failed ? '' : detailOf(sole);
     // The block's right cluster already carries the edit counts, the way a
     // row's did: the header only needs the path beside the tool's name.
@@ -287,17 +292,18 @@ function activitySummary(items) {
       const counted = DIFF_COUNTS_RE.exec(detail);
       if (counted) detail = counted[2] || '';
     }
-    return detail ? `${verb} ${name} · ${detail}` : `${verb} ${name}`;
+    return { settled: live ? '' : `${failed ? 'Failed' : 'Ran'} ${name}`, live: liveText, detail };
   }
-  const parts = [];
-  if (thoughts === 1) parts.push('Thought');
-  else if (thoughts > 1) parts.push(`Thought ${thoughts} times`);
-  if (tools === 1) parts.push('Ran 1 tool');
-  else if (tools > 1) parts.push(`Ran ${tools} tools`);
+  const settled = [];
+  if (thoughts === 1) settled.push('Thought');
+  else if (thoughts > 1) settled.push(`Thought ${thoughts} times`);
+  if (tools === 1) settled.push('Ran 1 tool');
+  else if (tools > 1) settled.push(`Ran ${tools} tools`);
   // The activity still in flight has not been thought or run yet, so it joins
-  // the line in the present tense instead of bumping a tally.
-  if (live) parts.push(live.kind === 'thinking' ? 'Thinking' : 'Running');
-  return parts.join(', ');
+  // the line in the present tense instead of bumping a tally. A live tool is
+  // named, the way the solo line names it: `Running read_file`, not a bare
+  // `Running` that leaves the reader guessing what is on the wire.
+  return { settled: settled.join(', '), live: liveText, detail: '' };
 }
 
 function activityCurrent(item) {
@@ -318,24 +324,66 @@ function shapeTitle(item) {
   return `${displayName(item.name)}${detail ? ` · ${detail}` : ''}`;
 }
 
+/** The `write_file` ack in the webui's own terms: lines, not bytes.
+ *
+ * The host answers `created <path> (80 bytes)`, which says nothing about what
+ * the tool wrote. The line count already rides the call (`write_loc` →
+ * `additions`), and is `undefined` until the arguments or the stored body have
+ * been fetched, so an unhydrated row keeps the host's note verbatim. */
+function writeNote(item) {
+  const text = String(item.output || '').trim();
+  if (typeof item.additions !== 'number') return text;
+  return text.replace(/\((\d[\d,]*) bytes?\)/, `(${item.additions} loc)`);
+}
+
 function activityPreviewText(item) {
   if (!item) return '';
   if (item.kind === 'thinking') return item.text || '';
-  if (item.output) return item.output;
-  const args = parseArgs(item.args);
-  if (item.name === 'write_file') {
-    const content = args && typeof args.content === 'string' ? args.content : partialString(item.args, 'content', true);
-    if (content) return content;
+  if (item.output) return item.name === 'write_file' ? writeNote(item) : item.output;
+  // A tool's live window carries its own content — the command, the file, the
+  // patch — and never the raw argument JSON. The call is plumbing, not
+  // output: a read or an MCP call showed a boxful of `{"path": …}` in the
+  // cot's place until the tool answered, which read as an empty block above
+  // the tool rather than as anything the call was doing.
+  const args = parseArgs(item.args),
+    field = (key) =>
+      args && typeof args[key] === 'string' ? args[key] : partialString(item.args, key, true);
+  if (item.name === 'write_file') return field('content');
+  if (item.name === 'run_bash' || item.name === 'bash') return field('command');
+  if (item.name === 'edit_file') return editDiffText(item.args);
+  return '';
+}
+
+// The eight-line window reads the run as one stream: the previous activity's
+// tail stays above the next one's (a blank line between them), so a new thought
+// or tool call continues the window instead of blanking it and refilling.
+const PREVIEW_LINES = 8;
+const PREVIEW_CHARS = 4096;
+
+function activityTail(items) {
+  const out = [];
+  let room = PREVIEW_LINES;
+  for (let i = items.length - 1; i >= 0 && room > 0; i -= 1) {
+    const text = activityPreviewText(items[i]);
+    if (!text.trim()) continue;
+    // an older piece also pays for the blank line above it, and drops its own
+    // trailing breaks — the newest activity is still writing on its last line
+    const older = out.length > 0;
+    if (older && room < 2) break;
+    const cut = text.length > PREVIEW_CHARS;
+    const lines = (cut ? text.slice(-PREVIEW_CHARS) : text).split('\n');
+    if (cut) lines.shift();
+    const piece = lines.slice(-(room - (older ? 1 : 0)));
+    if (older) {
+      while (piece.length && !piece.at(-1).trim()) piece.pop();
+      if (!piece.length) continue;
+      out.unshift('');
+      room -= 1;
+    }
+    out.unshift(...piece);
+    room -= piece.length;
   }
-  if (item.name === 'run_bash' || item.name === 'bash') {
-    const command = args && typeof args.command === 'string' ? args.command : partialString(item.args, 'command', true);
-    if (command) return command;
-  }
-  if (item.name === 'edit_file') {
-    const diff = editDiffText(item.args);
-    if (diff) return diff;
-  }
-  return args ? JSON.stringify(args, null, 2) : item.args || '';
+  return out.join('\n');
 }
 
 // Line totals for every edit made inside one activity block: `+12 -3`, or null
@@ -395,6 +443,24 @@ const STATUS_VERB = {
   [STATUS.FAILED]: 'Failed ',
 };
 
+/** The answer's raw markdown: settled chunks plus the live tail, exactly as the
+ * model wrote it (no DOM round-trip). */
+const answerMarkdown = (item) => `${(item?.chunks || []).join('')}${item?.live || ''}`;
+
+/** Only a reply that spans more than one line gets the copy chip: a one-liner
+ * is already a single selection, so the chip would just be hover noise. A
+ * trailing newline does not make a reply multi-line. */
+const isMultiLine = (text) => text.trim().split('\n').length > 1;
+
+/** A thought's body: plain text while it streams, prose markdown once done.
+ * Asterisks stay literal here — reasoning writes `*this*` as a marker, not as
+ * emphasis — while the rest of the markdown still renders. */
+function thoughtBody(item) {
+  if (!item.text.trim()) return noteLine('no reasoning text');
+  if (!item.done) return el('pre', { class: 'tool-code tool-thought', text: item.text });
+  return appendMarkdown(el('div', { class: 'tool-thought md-thought prose' }), item.text, { stars: false });
+}
+
 function createNode(item) {
   switch (item.kind) {
     case 'user': {
@@ -419,16 +485,28 @@ function createNode(item) {
         this.onUndoTo?.(item.messageId);
       });
       const node = el('article', { class: 'item item-user' }, bubble, undo);
-      node._text = text;
       return node;
     }
     case 'answer': {
-      const live = el('div', { class: 'md-live' }),
-        prose = el('div', { class: 'prose' }, live);
-      const node = el('article', { class: 'item item-answer' }, el('div', { class: 'body' }, prose));
-      node._prose = prose;
+      const live = el('div', { class: 'md-live' });
+      // the chip hangs off a sticky box at the end of the row (see .md-tools)
+      const copy = el('button', { class: 'md-copy', type: 'button', title: 'Copy raw markdown', text: 'copy markdown' });
+      const node = el('article', { class: 'item item-answer' }, el('div', { class: 'body' }, el('div', { class: 'prose' }, live)), el('div', { class: 'md-tools' }, copy));
       node._live = live;
       node._chunks = 0;
+      node._item = item;
+      node._copy = copy;
+      copy.hidden = !isMultiLine(answerMarkdown(item));
+      let timer;
+      copy.addEventListener('click', async () => {
+        const text = answerMarkdown(node._item);
+        if (!text.trim()) return;
+        if (!(await copyText(text))) return toast('could not copy markdown');
+        clearTimeout(timer);
+        copy.classList.add('copied');
+        copy.textContent = '✓ copied';
+        timer = setTimeout(() => { copy.className = 'md-copy'; copy.textContent = 'copy markdown'; }, 1400);
+      });
       return node;
     }
     case 'pending': {
@@ -440,12 +518,6 @@ function createNode(item) {
       node._labelText = label;
       return node;
     }
-    case 'line':
-      return el('article', {
-        class: 'item item-line',
-        dataset: { kind: item.level },
-        text: `${GLYPHS[item.level] || ''}${item.text}`,
-      });
     case 'footer':
       return el('article', { class: 'item item-footer', text: footerText(item) });
     case 'divider': {
@@ -676,8 +748,8 @@ function writeBody(item, body, args) {
   }
   if (content) body.appendChild(addedBlock(content, args?.path || toolPath(item)));
   else if (!item.args.trim()) body.appendChild(noteLine('waiting for the content…'));
-  // "created webui/notes.md (80 bytes)" — the part the diff cannot say.
-  if (item.output.trim()) body.appendChild(noteLine(item.output.replace(/\s+$/, '')));
+  // "created webui/notes.md (12 loc)" — the part the diff cannot say.
+  if (item.output.trim()) body.appendChild(noteLine(writeNote(item)));
 }
 
 function editBody(item, body) {
@@ -792,7 +864,29 @@ class ActivityBlock {
     this.shapes = el('span', { class: 'activity-shapes' });
     this.shapeSig = null;
     this.titleText = el('span', { class: 'activity-title-text' });
-    this.title = el('span', { class: 'activity-title' }, this.titleText);
+    // The last thing the title says is what is happening right now — the tool
+    // in flight, a thought still streaming, or the pending "Processing" line
+    // that takes the same slot — and that one piece shimmers, the way the
+    // TUI's pill does. The `, ` before it and the plain text after it (a solo
+    // tool's argument detail, the pending elapsed time and its hint) do not.
+    // Compaction is its own session state, not a round waiting, so it stays a
+    // separate row.
+    this.liveSep = el('span', { class: 'title-live-sep', text: ', ' });
+    this.liveText = el('span', { class: 'title-live' });
+    this.liveDetail = el('span', { class: 'title-live-detail' });
+    this.pendingElapsed = el('span', { class: 'pending-elapsed' });
+    this.pendingHint = el('span', { class: 'pending-hint' });
+    this.pending = null;
+    this.title = el(
+      'span',
+      { class: 'activity-title' },
+      this.titleText,
+      this.liveSep,
+      this.liveText,
+      this.liveDetail,
+      this.pendingElapsed,
+      this.pendingHint,
+    );
     this.inlineShape = null;
     this.loc = el('span', { class: 'activity-loc' });
     this.locSig = null;
@@ -853,10 +947,10 @@ class ActivityBlock {
     return status === 'thinking' || status === 'running';
   }
 
-  /** Whether a solo activity's content is on screen right now. */
+  /** Whether a solo activity's content is on screen right now: `null` follows
+   * the run, not the deltas, so it stays open until the block closes. */
   get soloVisible() {
-    if (!this.solo || this.soloMode === 'closed') return false;
-    return this.soloMode === 'open' || this.isLive();
+    return this.solo && this.soloMode !== 'closed' && (this.soloMode === 'open' || !this.closed);
   }
 
   // Toggling changes the height of the log under the header, and the browser's
@@ -875,6 +969,11 @@ class ActivityBlock {
         this.previewPinned = false;
         this.lines.scrollTop = 0;
       }
+      // A slim page kept only the head of a thought; opening it fetches the rest.
+      if (show)
+        for (const item of this.items)
+          if (item.textLoaded === false || item.argsLoaded === false)
+            this.view.onNeedBody?.(item, item.kind !== 'thinking');
       return;
     }
     const log = this.node.closest('.log');
@@ -1067,7 +1166,7 @@ class ActivityBlock {
     row.node.classList.toggle('open', !!item.expanded);
     const signature =
       item.kind === 'thinking'
-        ? `${item.expanded}:${item.text.length}`
+        ? `${item.expanded}:${item.done}:${item.text.length}`
         : `${item.expanded}:${item.status}:${item.args.length}:${item.output.length}`;
     if (row.signature === signature) return;
     row.signature = signature;
@@ -1075,11 +1174,7 @@ class ActivityBlock {
     if (!item.expanded) return;
     if (item.kind === 'thinking') {
       // the row says "Thought" — a "thought" heading under it said nothing
-      row.body.appendChild(
-        item.text.trim()
-          ? el('pre', { class: 'tool-code tool-thought', text: item.text })
-          : noteLine('no reasoning text'),
-      );
+      row.body.appendChild(thoughtBody(item));
       return;
     }
     renderToolBody(item, row.body);
@@ -1093,6 +1188,7 @@ class ActivityBlock {
     for (const item of this.items)
       if (
         item.kind === 'tool' &&
+        !item.hydrateFailed &&
         item.argsLoaded === false &&
         (item.name === 'edit_file' || item.name === 'write_file')
       )
@@ -1141,16 +1237,19 @@ class ActivityBlock {
     this.usage.title = `${shown.approximate ? '~' : ''}${shown.input_tokens} tokens in, ${shown.output_tokens} out`;
   }
 
-  // A solo tool's body is rebuilt only when its text changes: streaming deltas
-  // arrive many times a second, and replacing the whole terminal each time
+  // A solo activity's opened body: a tool's terminal / file / patch, or a
+  // finished thought's markdown. Rebuilt only when its text changes: streaming
+  // deltas arrive many times a second, and replacing the whole body each time
   // would throw the reader's place away.
   renderSoloBody(item) {
-    const signature = `${item.status}:${item.args.length}:${item.output.length}`;
+    const thought = item.kind === 'thinking';
+    const signature = thought ? `t:${item.text.length}` : `${item.status}:${item.args.length}:${item.output.length}`;
     if (this.bodyItemId === item.id && this.bodySignature === signature) return;
     this.bodyItemId = item.id;
     this.bodySignature = signature;
     this.body.replaceChildren();
-    renderToolBody(item, this.body);
+    if (thought) this.body.appendChild(thoughtBody(item));
+    else renderToolBody(item, this.body);
   }
 
   clearSoloBody() {
@@ -1158,6 +1257,32 @@ class ActivityBlock {
     this.body.replaceChildren();
     this.bodyItemId = null;
     this.bodySignature = null;
+  }
+
+  /** Attach (or clear) the live "Processing" line the title carries after
+   * the run's summary, in the slot the current activity's verb would take. */
+  setPending(item) {
+    this.pending = item;
+    this.refresh();
+  }
+
+  /** The title: the settled tallies, then one live slot that shimmers — the
+   * activity in flight, or the pending "Processing" line in its place — then
+   * the plain tail (a solo tool's detail, the pending elapsed time and hint). */
+  renderTitle() {
+    const { settled, live, detail } = activityTitle(this.items);
+    const pending = this.pending;
+    this.titleText.textContent = settled;
+    this.liveText.textContent = pending ? pending.label : live;
+    this.liveDetail.textContent = !pending && detail ? ` · ${detail}` : '';
+    this.liveSep.hidden = !settled || !this.liveText.textContent;
+    this.liveText.hidden = !this.liveText.textContent;
+    this.liveDetail.hidden = !this.liveDetail.textContent;
+    this.pendingElapsed.hidden = !pending;
+    this.pendingHint.hidden = !pending || !pending.hint;
+    if (!pending) return;
+    this.pendingElapsed.textContent = ` ${formatElapsed(Math.max(0, now() - pending.started))}`;
+    this.pendingHint.textContent = pending.hint ? ` (${pending.hint})` : '';
   }
 
   refresh() {
@@ -1175,17 +1300,17 @@ class ActivityBlock {
     for (const row of this.rows.values())
       if (isBash(row.item) && row.item.status === STATUS.MAKING) this.updateRow(row, row.item);
     const status = last ? activityStatus(last) : 'ok';
-    const running = status === 'thinking' || status === 'running';
-    const live = !this.closed && running;
-    // the block reports the state of the activity it is on, not the worst one it
-    // ever ran: a failure earlier in the run is visible on its own row. Red is
-    // only conclusive once the run has moved past the block (an answer closed
-    // it), so a call that the next round works around never flashes the time.
+    const live = !this.closed && (status === 'thinking' || status === 'running');
+    // The run is open from its first activity to the item that closes the block
+    // (the answer, the footer, `turn_ended`): the window stays up, waiting on a
+    // round instead of closing and reopening between them. Notices are
+    // notifications now, so none of them can end the block either.
+    const streaming = !this.closed;
     const state = this.closed && status === 'failed' ? 'failed' : live ? 'running' : 'ok';
     this.node.classList.toggle('live', live);
+    this.node.classList.toggle('waiting', streaming && !live);
     this.time.textContent = this.timeText();
     this.time.hidden = !this.time.textContent;
-    this.time.dataset.state = state;
     this.node.dataset.state = state;
 
     // One SVG per activity, in the order it ran, wrapping under the summary.
@@ -1219,7 +1344,7 @@ class ActivityBlock {
       }
     }
     this.shapes.hidden = inline;
-    this.titleText.textContent = activitySummary(this.items);
+    this.renderTitle();
     this.updateLoc();
     this.updateUsage();
 
@@ -1227,19 +1352,23 @@ class ActivityBlock {
     this.head.title = `${current.name}${current.detail ? ` · ${current.detail}` : ''}`;
 
     // A settled solo tool shows its actual body (the terminal, the file, the
-    // patch) instead of a one-row list. While it is live the eight-line tail is
-    // the content: it follows the output as it streams, which a rebuilt body
-    // could not do cheaply.
-    const bodyShown = solo && open && last?.kind === 'tool' && activitySettled(last);
-    if (bodyShown) {
-      if (last.outputLoaded === false || last.argsLoaded === false) this.view.onNeedBody?.(last, true);
+    // patch), a settled solo thought its markdown; the eight-line tail is the
+    // content until the run is over — or the reader opened the block themselves.
+    const shown = solo && open && (this.closed || this.soloMode === 'open');
+    const bodyShown = shown && last?.kind === 'tool' && activitySettled(last);
+    const thoughtShown = shown && last?.kind === 'thinking' && last.done;
+    if (bodyShown || thoughtShown) {
+      if (needsBody(last)) this.view.onNeedBody?.(last, last.kind !== 'thinking');
       this.renderSoloBody(last);
     } else this.clearSoloBody();
-    this.lines.hidden = bodyShown;
-    const hasBody = bodyShown && this.body.childElementCount > 0;
-    const text = bodyShown ? '' : activityPreviewText(last),
+    this.lines.hidden = bodyShown || thoughtShown;
+    const hasBody = (bodyShown || thoughtShown) && this.body.childElementCount > 0;
+    // A waiting run holds the window open with the tail of what it already wrote.
+    const previewText = this.closed || bodyShown || thoughtShown ? '' : activityTail(this.items),
+      text = previewText.trim() ? previewText : '',
       wasHidden = this.preview.hidden;
-    this.preview.hidden = solo ? !open || (!hasBody && !text) : !text;
+    // a live tail keeps its eight lines even with nothing to show yet
+    this.preview.hidden = solo ? !open || (!hasBody && !text && !streaming) : !text && !streaming;
     if (this.previewItemId !== (last?.id ?? null)) {
       this.previewItemId = last?.id ?? null;
       this.previewPinned = true;
@@ -1250,10 +1379,10 @@ class ActivityBlock {
       // that scroll event has not been delivered yet. A hidden box measures
       // nothing, so coming back to a live stream goes to its tail.
       const offset = this.lines.scrollTop;
-      this.previewPinned = wasHidden ? this.isLive() : this.lines.scrollHeight - offset - this.lines.clientHeight <= 4;
+      this.previewPinned = wasHidden ? streaming : this.lines.scrollHeight - offset - this.lines.clientHeight <= 4;
       this.lines.textContent = text;
       this.lines.scrollTop = this.previewPinned ? this.lines.scrollHeight : offset;
-    } else if (this.previewPinned || (wasHidden && !this.preview.hidden && this.isLive())) {
+    } else if (this.previewPinned || (wasHidden && !this.preview.hidden && streaming)) {
       this.previewPinned = true;
       this.lines.scrollTop = this.lines.scrollHeight;
     }
@@ -1268,9 +1397,10 @@ export const BANNER = `... ...  ....   ... ..  .. ...     ....   ....   ....
   .|.   .|' ||   ||      ||  ||  ||      . '|.. . '|..
 .|  ||. '|..'|' .||.    .||. ||.  '|...' |'..|' |'..|'`;
 
-// Live-only transcript lines that must not break an activity block in two: they
-// are pushed while a run is in flight and never replayed from the log, so
-// treating them as a boundary would split a segment live and merge it on reload.
+// Live-only transcript rows that must not break an activity block in two: the
+// pending `Processing`/`Compacting` row is pushed while a run is in flight and
+// never replayed from the log, so treating it as a boundary would split a
+// segment live and merge it on reload. Notices are notifications, not rows.
 const TRANSIENT_KINDS = new Set(['pending']);
 
 export class LogView {
@@ -1284,6 +1414,7 @@ export class LogView {
     this.blockOf = new Map();
     this.openBlock = null;
     this.transientNode = null;
+    this.pendingBlock = null;
     this.onUndoTo = onUndoTo;
     this.resolveImage = resolveImage;
     this.onNeedBody = onNeedBody;
@@ -1308,6 +1439,21 @@ export class LogView {
   }
 
   update(item) {
+    if (item.kind === 'pending' && this.openBlock && item.label === 'Processing') {
+      // The live "Processing" line rides the open block's title instead of
+      // standing alone at the tail of the log. Compaction keeps its own row.
+      const block = this.openBlock;
+      if (this.pendingBlock && this.pendingBlock !== block) this.pendingBlock.setPending(null);
+      this.pendingBlock = block;
+      const stale = this.nodes.get(item.id);
+      if (stale) {
+        stale.remove();
+        this.nodes.delete(item.id);
+        if (this.transientNode === stale) this.transientNode = null;
+      }
+      block.setPending(item);
+      return block.head;
+    }
     if (item.kind === 'thinking' || item.kind === 'tool') {
       let block = this.blockOf.get(item.id);
       if (!block) {
@@ -1336,13 +1482,10 @@ export class LogView {
     // thought), and those sit *above* the open block: treating such a replay as
     // a boundary would cut the segment in two here and merge it on a reload.
     if (!node) {
-      // live-only status lines are not a boundary either: they are never
+      // a live-only pending row is not a boundary either: it is never
       // replayed from the log, so closing here would split a segment on a live
       // run and merge it on a reload.
-      if (!TRANSIENT_KINDS.has(item.kind) && this.openBlock) {
-        this.openBlock.close();
-        this.openBlock = null;
-      }
+      if (!TRANSIENT_KINDS.has(item.kind)) this.closeOpenBlock();
       node = this.create(item);
       this.root.appendChild(node);
       if (this.welcome.isConnected) this.welcome.remove();
@@ -1353,6 +1496,7 @@ export class LogView {
         node.classList.toggle('armed', !!item.armed);
         break;
       case 'answer': {
+        node._item = item;
         for (let i = node._chunks; i < item.chunks.length; i += 1) {
           const fragment = document.createDocumentFragment();
           appendMarkdown(fragment, item.chunks[i]);
@@ -1360,6 +1504,7 @@ export class LogView {
         }
         node._chunks = item.chunks.length;
         if (node._live.textContent !== item.live) node._live.textContent = item.live;
+        node._copy.hidden = !isMultiLine(answerMarkdown(item));
         break;
       }
       case 'pending':
@@ -1381,12 +1526,24 @@ export class LogView {
     if (!items.length) this.root.appendChild(this.welcome);
   }
 
+  /** The run is over: the open block stops holding its eight-line window. */
+  closeOpenBlock() {
+    if (!this.openBlock) return;
+    if (this.pendingBlock === this.openBlock) {
+      this.openBlock.setPending(null);
+      this.pendingBlock = null;
+    }
+    this.openBlock.close();
+    this.openBlock = null;
+  }
+
   /** Insert a page of older items above everything else, built in a detached
    * buffer so historical items never join the live block or its updates. */
   prepend(items) {
     if (!items?.length) return;
     const buffer = new LogView(document.createElement('div'), this);
     buffer.renderAll(items);
+    buffer.closeOpenBlock(); // history is settled: a page ending on a tool call
     // childNodes is live: copy it before moving the run in front of the log.
     this.root.prepend(...buffer.root.childNodes);
     for (const map of ['nodes', 'blockOf']) for (const [id, value] of buffer[map]) this[map].set(id, value);
@@ -1398,9 +1555,15 @@ export class LogView {
     this.blockOf.clear();
     this.openBlock = null;
     this.transientNode = null;
+    this.pendingBlock = null;
   }
 
   remove(item) {
+    if (item.kind === 'pending' && this.pendingBlock?.pending === item) {
+      this.pendingBlock.setPending(null);
+      this.pendingBlock = null;
+      return;
+    }
     if (this.transientNode?.dataset.id === String(item.id)) this.transientNode = null;
     const block = this.blockOf.get(item.id);
     if (block) {

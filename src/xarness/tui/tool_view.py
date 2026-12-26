@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 from collections.abc import Callable
 from dataclasses import dataclass
+from enum import Enum
 
 from rich.console import RenderableType
 from rich.text import Text
@@ -58,6 +59,19 @@ def _counts_detail(adds: int, dels: int | None, path: str) -> Text:
     return detail
 
 
+class ToolPhase(Enum):
+    """Where a tool call is in its lifecycle, driving the status-dot color.
+
+    Distinct from :data:`xarness.conversation.ToolStatus` (the persisted
+    result status a tool message carries): a call that is still streaming
+    its arguments has a phase but no result yet."""
+
+    MAKING_CALL = "making_call"  # yellow — arguments streaming / call in flight
+    PARSING_ERROR = "parsing_error"  # red — model produced invalid arguments JSON
+    CALL_SUCCEEDED = "call_succeeded"  # green
+    CALL_FAILED = "call_failed"  # red — tool ran but errored
+
+
 @dataclass(frozen=True)
 class ToolCallView:
     """The data one tool presentation needs (no widget/entry state)."""
@@ -65,7 +79,7 @@ class ToolCallView:
     name: str
     args: str
     output: str = ""
-    status: object = None
+    status: ToolPhase | None = None
     expanded: bool = False
 
 
@@ -90,7 +104,7 @@ def _with_output(body: str, output: str) -> RenderableType:
 
 def _read_body(call: ToolCallView) -> RenderableType:
     path = _path(call.args)
-    if path and getattr(call.status, "name", "") == "CALL_SUCCEEDED":
+    if path and call.status is ToolPhase.CALL_SUCCEEDED:
         return _render_read_file(path, call.output)
     return _plain_body(call)
 
@@ -188,7 +202,7 @@ def _settled_detail(tool_name: str, reads: Derived) -> Text | None:
 
 def summary_text(call: ToolCallView) -> Text:
     """Settled one-line summary after the status verb."""
-    if getattr(call.status, "name", "") != "CALL_SUCCEEDED":
+    if call.status is not ToolPhase.CALL_SUCCEEDED:
         return Text(call.name)
     text = Text(display_name(call.name))
     detail = (

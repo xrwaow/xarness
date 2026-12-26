@@ -61,7 +61,7 @@ class TranscriptTest(unittest.TestCase):
         items = t.load(_snap([user, assistant, result]))
         self.assertIsInstance(items[0], tr.UserItem)
         self.assertIsInstance(items[1], tr.ToolItem)
-        self.assertEqual(items[1].status, tr.ToolStatus.CALL_FAILED)
+        self.assertEqual(items[1].status, tr.ToolPhase.CALL_FAILED)
         self.assertEqual(items[1].output, "body")
         self.assertIsInstance(items[2], tr.TurnSummaryItem)
         self.assertIsNotNone(items[2].total)
@@ -98,7 +98,7 @@ class TranscriptTest(unittest.TestCase):
         )
         items = tr.Transcript().load(snap)
         tool = next(item for item in items if isinstance(item, tr.ToolItem))
-        self.assertEqual(tool.status, tr.ToolStatus.CALL_SUCCEEDED)
+        self.assertEqual(tool.status, tr.ToolPhase.CALL_SUCCEEDED)
         self.assertEqual(tool.output, "body")
 
     def test_partial_round_renders_without_replay(self):
@@ -126,7 +126,7 @@ class TranscriptTest(unittest.TestCase):
         self.assertEqual(len(tools), 1)  # updated in place, not duplicated
         self.assertEqual(tools[0].args, '{"path": "a"}')
         self.assertEqual(tools[0].output, "body")
-        self.assertIs(tools[0].status, tr.ToolStatus.MAKING_CALL)
+        self.assertIs(tools[0].status, tr.ToolPhase.MAKING_CALL)
 
     def test_partial_reasoning_only_is_still_streaming(self):
         from xarness.protocol import PartialRound
@@ -158,7 +158,7 @@ class TranscriptTest(unittest.TestCase):
 
     def test_cot_duration_is_stamped_when_the_block_ends(self):
         """The pill gets its number at the first answer token, not at
-        RoundComplete: the answer stream must never read "Thought for …"
+        RoundComplete: the answer stream must never read "Thinking …"
         (and the number must not grow with the answer's length)."""
         t = tr.Transcript()
         t.apply(ProcessingStarted(t=0.0))
@@ -166,7 +166,7 @@ class TranscriptTest(unittest.TestCase):
         t.apply(ReasoningDelta(text=" more", t=3.0))
         changed = t.apply(ContentDelta(text="answer", t=4.5))
         self.assertIn(t.thinking, changed)  # repainted, not left stale
-        self.assertEqual(t.thinking.summary_text(), "Thought for 3s")
+        self.assertEqual(t.thinking.summary_text(), "Thinking 3s")
         t.apply(ContentDelta(text=" answer", t=9.0))
         t.apply(RoundComplete(t=20.0))
         self.assertEqual(t.thinking.duration, 3.5)
@@ -178,12 +178,12 @@ class TranscriptTest(unittest.TestCase):
         t.apply(ProcessingStarted(t=0.0))
         t.apply(ReasoningDelta(text="think", t=1.0))
         t.apply(ContentDelta(text="answer", t=2.0))
-        self.assertEqual(t.thinking.summary_text(), "Thought for 1s")
+        self.assertEqual(t.thinking.summary_text(), "Thinking 1s")
         changed = t.apply(RoundComplete(
             usage=Usage(reasoning_tokens=1_234), t=3.0))
         self.assertIn(t.thinking, changed)  # repainted, not left stale
         self.assertEqual(
-            t.thinking.summary_text(), "Thought for 1s · 1.2k tokens")
+            t.thinking.summary_text(), "Thinking 1s · 1.2k tokens")
 
     def test_thinking_tokens_survive_replay(self):
         # The round's usage is already persisted on the assistant message;
@@ -198,7 +198,7 @@ class TranscriptTest(unittest.TestCase):
             if isinstance(i, tr.ThinkingItem))
         self.assertEqual(thinking.tokens, 999)
         self.assertEqual(
-            thinking.summary_text(), "Thought for 1s · 999 tokens")
+            thinking.summary_text(), "Thinking 1s · 999 tokens")
 
     def test_live_thinking_shows_a_running_time(self):
         item = tr.ThinkingItem(parts=["x"], started=100.0)
@@ -206,7 +206,18 @@ class TranscriptTest(unittest.TestCase):
         self.assertEqual(item.summary_text(now=104.2), "Thinking 4s")
         # The settled pill still uses the host's duration, never the clock.
         item.finish(4.2)
-        self.assertEqual(item.summary_text(now=999.0), "Thought for 4s")
+        self.assertEqual(item.summary_text(now=999.0), "Thinking 4s")
+
+    def test_last_line_streams_the_cot_line_being_written(self):
+        item = tr.ThinkingItem(parts=["first line\n", "second ", "line"])
+        self.assertEqual(item.last_line(), "second line")
+        # A trailing newline must not blank the preview mid-stream.
+        item.parts.append("\n")
+        self.assertEqual(item.last_line(), "second line")
+        # Settled: the pill shows only the time, so no preview is offered.
+        item.finish(2.0)
+        self.assertEqual(item.last_line(), "")
+        self.assertEqual(tr.ThinkingItem(parts=[""]).last_line(), "")
 
     def test_tool_call_ends_the_cot_block_not_the_round(self):
         """Tool-argument streaming is call time: the pill must stop at the
@@ -215,18 +226,18 @@ class TranscriptTest(unittest.TestCase):
         t.apply(ProcessingStarted(t=0.0))
         t.apply(ReasoningDelta(text="think", t=1.0))
         t.apply(ToolCallStarted(call_id="c", name="run_bash", t=2.0))
-        self.assertEqual(t.thinking.summary_text(), "Thought for 1s")
+        self.assertEqual(t.thinking.summary_text(), "Thinking 1s")
         t.apply(ToolCallArgumentsDelta(call_id="c", text='{"command":"ls"}',
                                        t=8.0))
         t.apply(RoundComplete(has_tool_calls=True, t=9.0))
-        self.assertEqual(t.thinking.summary_text(), "Thought for 1s")
+        self.assertEqual(t.thinking.summary_text(), "Thinking 1s")
 
     def test_reasoning_only_round_falls_back_to_round_complete(self):
         t = tr.Transcript()
         t.apply(ProcessingStarted(t=0.0))
         t.apply(ReasoningDelta(text="think", t=1.0))
         t.apply(RoundComplete(t=6.0))
-        self.assertEqual(t.thinking.summary_text(), "Thought for 5s")
+        self.assertEqual(t.thinking.summary_text(), "Thinking 5s")
 
     def test_tool_lifecycle_and_cancel(self):
         t = tr.Transcript()
@@ -238,7 +249,7 @@ class TranscriptTest(unittest.TestCase):
         tool = t.tool_blocks["c"]
         self.assertEqual(tool.args, '{"command": "ls"}')
         t.apply(ToolFinished(call_id="c", status='ok', content="ok"))
-        self.assertEqual(tool.status, tr.ToolStatus.CALL_SUCCEEDED)
+        self.assertEqual(tool.status, tr.ToolPhase.CALL_SUCCEEDED)
         t.apply(StreamError(message="boom"))
         self.assertEqual(t.cancel(), [])
         # Events after cancel are ignored.
@@ -278,7 +289,7 @@ class TranscriptTest(unittest.TestCase):
             content="partial\ncommand timed out",
         ))
         tool = t.tool_blocks["c"]
-        self.assertEqual(tool.status, tr.ToolStatus.CALL_FAILED)
+        self.assertEqual(tool.status, tr.ToolPhase.CALL_FAILED)
         self.assertIn("partial", tool.output)
         self.assertIn("command timed out", tool.output)
 
@@ -292,13 +303,13 @@ class TranscriptTest(unittest.TestCase):
         t.apply(ToolCallArgumentsDelta(call_id="c", text='{"command":'))
         changed = t.cancel()
         tool = t.tool_blocks["c"]
-        self.assertEqual(tool.status, tr.ToolStatus.CALL_FAILED)
+        self.assertEqual(tool.status, tr.ToolPhase.CALL_FAILED)
         self.assertEqual(tool.output, "interrupted")
         self.assertIn(tool, changed)
         # Settling twice is a no-op; a late result is ignored after cancel.
         self.assertEqual(t.cancel(), [])
         t.apply(ToolFinished(call_id="c", status="error", content="it broke"))
-        self.assertEqual(tool.status, tr.ToolStatus.CALL_FAILED)
+        self.assertEqual(tool.status, tr.ToolPhase.CALL_FAILED)
 
     def test_processing_started_opens_a_fresh_round(self):
         """Every round (post-tool included) is opened by ProcessingStarted:
@@ -330,7 +341,7 @@ class TranscriptTest(unittest.TestCase):
         self.assertEqual(t.settle(None), [])  # nothing live to settle twice
         # The tool result lands after the round closed and still resolves.
         t.apply(ToolFinished(call_id="c", status='ok', content="ok"))
-        self.assertEqual(t.tool_blocks["c"].status, tr.ToolStatus.CALL_SUCCEEDED)
+        self.assertEqual(t.tool_blocks["c"].status, tr.ToolPhase.CALL_SUCCEEDED)
 
     def test_processing_started_reopens_after_cancel(self):
         t = tr.Transcript()
@@ -458,11 +469,11 @@ class TranscriptTest(unittest.TestCase):
     def test_finish_keeps_first_duration(self):
         item = tr.ThinkingItem(parts=["x"])
         item.finish(None)  # e.g. settled from a snapshot mid-round
-        self.assertEqual(item.summary_text(), "Thought for …")
+        self.assertEqual(item.summary_text(), "Thinking …")
         item.finish(2.0)   # ...then stamped by a later event
-        self.assertEqual(item.summary_text(), "Thought for 2s")
+        self.assertEqual(item.summary_text(), "Thinking 2s")
         item.finish(9.0)
-        self.assertEqual(item.summary_text(), "Thought for 2s")
+        self.assertEqual(item.summary_text(), "Thinking 2s")
 
     def test_streaming_settles_completed_markdown_blocks(self):
         """Completed blocks settle while streaming so markdown renders

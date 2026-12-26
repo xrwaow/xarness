@@ -134,7 +134,8 @@ byte-identical and the provider's prompt cache covers that prefix; the
 "no tools, output only the handoff" notice is part of the appended user
 message rather than a changed system prompt.
 
-Switch between modes with `/mode`:
+Switch between modes with `/mode` (the choice belongs to the session; it is
+saved with it and does not change the folder's defaults):
 
 - **plan** — read-only: the model can inspect files with `read_file` and run
   read-only shell commands, but cannot edit files or write through the
@@ -187,6 +188,20 @@ for the mountpoint is removed again on exit). To use a
 host-built venv inside the sandbox instead, mount it explicitly
 (`RefSpec(path=..., mount=".venv")`) — ref mounts come after this one and
 win.
+
+**Host toolchain mode** (`host_toolchain: true` in a sandbox profile) drops
+the neutral container paths for the toolchain: the workspace is mounted at
+its real absolute path, so the worktree's `.venv` is used as-is (its
+interpreter symlinks and console-script shebangs resolve), `uv.lock` is
+writable, and `uv add`/`uv sync` update your venv and lock directly. Cargo
+sees the workspace, the `~/.cargo` registry and `~/.rustup` at their real
+paths and gets no `CARGO_TARGET_DIR` override, so its fingerprints match
+your host builds and `./target` is shared (no second full build); the uv and
+cargo caches are the host's own. Only `~/.cargo/registry` (read-write) and
+`~/.cargo/bin`, `~/.rustup`, `~/.local/bin` and uv's interpreters
+(read-only) are mounted — never `~/.cargo/credentials.toml`. The cost: host
+paths (your username and layout) become visible inside the container, which
+the default mode deliberately hides.
 
 **Plan mode** is the same container with the workspace and every ref bound
 read-only, plus the editing tools removed from the tool set — so shell
@@ -265,17 +280,18 @@ That they are unreferenced is also the catch: nothing in your repo points
 at them, so your repo's own housekeeping can drop them — `git gc
 --prune=now`, `git repack -ad`, or any aggressive prune discards
 unreachable objects, and an open session's checkpoints are exactly that.
-When that happens the session can no longer measure pending changes: the
-pending-changes bar stops updating and is cleared on the next attach, with
-no message — a failed summary push is treated as transient on purpose, so a
-concurrent `index.lock` cannot make tracking look gone. `/diff` and a
-per-file click are where it surfaces, as `diff failed: …`, and `/undo`
-cannot reach past the point its history was collected. `/accept` — or a
-session started fresh in that workspace — re-baselines from the files on
-disk; until then `git diff` / `git status` in the repo still show the
-pending edits. The conversation and the files themselves are unaffected.
-`git fsck` lists the objects as dangling, and they never travel with
-clone/fetch/push.
+Running `git init` mid-work (or deleting `.git`) breaks it the same way: it
+switches tracking between your repo's store and the private one, and every
+saved sha — baseline, event log, turn checkpoints — belongs to the store
+that wrote it. A session whose store lost the objects can no longer measure
+pending changes: the bar clears rather than lying, `/diff` says `diff
+failed: …`, and `/undo` cannot reach past the point its history was
+collected. A session started afterwards re-baselines from the files on
+disk and tells you so, and `/undo` skips the turns whose checkpoints went
+with the old store. Until then `git diff` / `git status` in the repo still
+show the pending edits. The conversation and the files themselves are
+unaffected. `git fsck` lists the objects as dangling, and they never
+travel with clone/fetch/push.
 
 **What is recorded.** Every successful `write_file`/`edit_file` records the
 path it wrote **and the provenance of that write**: the blob shas of the
@@ -393,7 +409,9 @@ file's unified diff. The expanded panel grows upward over the conversation
 `/` and `@` lists open the same way, so typing never scrolls the chat. Past
 16 rows the file list scrolls under the summary line instead of pushing the
 panel off the top of the screen (the wheel scrolls it; the arrow keys move
-the highlight and keep it in view). A
+the highlight and keep it in view). Only the rows in that window (plus a
+small overscan) are mounted, with spacers standing in for the rest, so a
+pending set of hundreds of files stays cheap to render and refresh. A
 row's numbers are always the patch it opens. The count between the name and
 the badge is how many sessions wrote the file, and the `agent` badge credits
 one of them — the last writer on a row that adds every session's edits up
@@ -446,8 +464,12 @@ message is the click target): a small `↩ undo to here` affordance appears
 below it, and clicking that line (only its own text) drops the message and
 everything after it — each dropped turn's own file edits reversed, and the
 message put back in the input. Clicking anywhere else closes the affordance
-without undoing. Messages the last compaction summarized away can be clicked
-too (the pre-compaction history is restored first).
+without undoing. A message you sent while the turn was still running (folded
+into it, with no turn of its own) undoes from the start of that turn — its
+edits belong to the turn it landed in. Messages the last compaction
+summarized away can be clicked too (the pre-compaction history is restored
+first). The notice says what the files did: `file edits reverted` only when
+a path really moved.
 
 `/accept` is how you follow change-per-feature: let the agent build one
 feature, `/accept` it, move on to the next. The new baseline is the current
@@ -487,6 +509,16 @@ touches another agent's paths.
 A turn's checkpoint remembers the workspace baseline it opened against, so a
 turn that spans an `/accept` is not revertible any more (the pre-accept part
 is already in the new baseline; use `/reject` for the rest).
+
+A path that never enters a snapshot tree — a gitignored or build-output
+file, a binary, anything over the limit — is left as it is: snapshots do not
+carry its content, and keeping a copy of every such write just so `/undo`
+could restore it is not worth the space (the blob pair `/diff` shows for an
+ignored file is its patch, not a restore point). The notice names what
+stayed (`ignored or untracked paths left as they are: …`), and a build-output
+group a command created is not removed either. The same goes for a turn that
+spawned subagents: their turns ran inside it, so undoing the parent turn
+reverses their edits as well.
 
 **Only file edits are reversed.** Non-file side effects of `run_bash` —
 package installs, background jobs, network calls, anything outside the
@@ -550,6 +582,20 @@ is loaded; one saved by a newer build than the host is refused with a
 "start a new session" error rather than half-read. `/delete` removes the saved
 session (its rows and image blobs) and starts a fresh chat, and never
 touches your workspace files.
+
+**Workspace defaults.** Each folder remembers the settings of its last
+*active* session (a turn ran, or `/model` `/effort` `/sandbox` changed) —
+model, effort, sandbox and container on/off — and new sessions there (the
+home screen, `/new`, a draft) start with them instead of the config preset.
+Plan/write mode is not one of them: it is tracked per session (saved with
+the session and restored when it is resumed), so a new session always
+starts in write unless you pick plan. Opening or resuming a saved session
+neither reads nor rewrites the folder defaults (it keeps its own saved
+settings); explicit choices (CLI flags, pickers, a client's own draft)
+win, and unpromoted drafts, subagents and `--no-session` runs never write
+the defaults (a draft becomes an ordinary session on its first message).
+The record lives in the workspace's `settings` beside its MCP picks (refs
+are a column of their own).
 
 ## Install
 
@@ -646,15 +692,15 @@ Config is JSON at `~/.config/xarness/config.json`. The layout is sectioned:
 - `sandboxes` — named sandbox profiles. `default` is the base; other
   profiles inherit from it and list only overrides. Fields include
   `allow_network` and `gpu_access` (both on by default), `allow_git_write`,
-  `use_sandbox`, `enable_tracking`, `auto_include_refs`, `filter_list`, and
-  `default_timeout`.
+  `use_sandbox`, `enable_tracking`, `host_toolchain`, `auto_include_refs`,
+  `filter_list`, and `default_timeout`.
 - `presets` — named `{model, sandbox}` pairs; `defaults.preset` chooses one.
   A preset may also carry `subagent_model`: the model its subagents run.
   Unset means the preset's own `model`, `"same"` means the spawning agent's
   model (which `--model` may have overridden), and any other value must be a
   key of `models` — a typo fails at startup, not mid-turn. Subagents share
   the parent's container, so there is no subagent sandbox setting.
-- `ui.theme` — startup color theme (`ayu-darker`, `one-light`); `/theme`
+- `ui.theme` — startup color theme (`ayu-darker`, `one-light`, `carbonfox-white`); `/theme`
   switches it live.
 
 Switch model/sandbox at runtime with `/model` and `/sandbox`; they write the
@@ -794,7 +840,8 @@ sandbox one also works in a draft, with `none` for unsandboxed tools), `@`
 file mentions, image attachments and the status line. Opening the bare address
 lands on a **home screen**: what is running, the recent sessions, and the
 folders a new one can start in; the topbar names the folder the first
-message will use, and `/new` returns there. `#s=<name>` opens a session
+message will use, and `/new` returns there (picking up that folder's last
+active settings). `#s=<name>` opens a session
 directly and stays in the URL, so a reload comes back to it. The layout is
 the web UI's
 own: tool calls are tappable cards with their arguments and output in
@@ -885,9 +932,9 @@ time:
 | `/mode` | Switch between plan (read-only) and write mode (idle only) |
 | `/theme` | Choose a color theme |
 | `/refs` | Add or remove this workspace's external reference paths. Ref paths are bound read-only inside the container at `/tmp/refs/<alias>` — the same path tool calls and the shell use (nothing is created in your worktree); they persist per workspace and are shared by every session opened there |
-| `/new` | Start a new chat |
+| `/new` | Start a new chat in the current session's folder, with that folder's workspace defaults (the last active session's model, effort and sandbox) |
 | `/delete` | Remove the saved session and start a fresh chat, leaving your workspace files untouched |
-| `/undo` | Drop the last turn (only its own file edits reversed, message back in the input). Click an earlier message and confirm `↩ undo to here` to drop several turns at once. If the last thing that happened was a compaction, the first `/undo` restores the pre-compaction history instead (turn and files untouched); the next `/undo` removes the turn |
+| `/undo` | Drop the last turn (its snapshot-tracked file edits reversed — subagents included; ignored/untracked paths left as they are — message back in the input). Click an earlier message and confirm `↩ undo to here` to drop several turns at once. If the last thing that happened was a compaction, the first `/undo` restores the pre-compaction history instead (turn and files untouched); the next `/undo` removes the turn |
 | `/retry` | Drop the last turn (file edits reverted) and resend its message |
 | `/diff`, `/accept`, `/reject` | See "Change tracking and undo" above |
 
@@ -897,7 +944,6 @@ time:
 | --- | --- |
 | `Enter` | Send message |
 | `Shift+Enter` (or `Alt+Enter`) | Newline in the input |
-| `Ctrl+T` | Expand/collapse the most recent "Thought for Xs" block (clicking it works too) |
 | `Ctrl+C` | Copy the current selection, or quit if nothing is selected |
 | `Ctrl+Shift+C` | Copy the current selection (never quits) |
 | `Escape` | Interrupt the agent mid-turn (press again to confirm) |
@@ -931,11 +977,16 @@ extended keyboard support; `Alt+Enter` is the portable fallback.
   answer is dropped — and a turn interrupted before any answer leaves the
   history untouched. A round that fails mid-stream (provider or transport
   error) keeps its partial answer the same way.
-- **Thoughts**: after a turn with reasoning, a collapsed `▸ Thought for Xs`
-  indicator stays in the scrollback; when the provider reports reasoning
-  tokens it reads `Thought for 4s · 1.2k tokens`. `Ctrl+T` or a click expands
-  it inline. Reasoning text is kept in the conversation history regardless of
-  visibility.
+- **Thoughts**: a reasoning block stays collapsed while it streams, as
+  `Thinking 4s · <the CoT line being written>` (capped at the same total
+  width as a tool header; a longer line shifts left so the newest end stays
+  visible). When the reasoning ends the
+  indicator reads `Thinking 4s` (plus `· 1.2k tokens` when the provider
+  reports reasoning tokens) and stays in the scrollback; clicking it expands
+  the CoT inline, and it stays open until clicked again (finishing never
+  auto-collapses it — an expanded block keeps streaming/open through the end
+  of the round). Reasoning text is kept in the conversation history
+  regardless of visibility.
 - **Scrolling**: the log follows new output only while you are at the bottom.
   Scroll up mid-answer and it stays where you put it (nothing yanks it back);
   scroll back to the bottom and it resumes following. Expanding a tool call
@@ -953,8 +1004,11 @@ extended keyboard support; `Alt+Enter` is the portable fallback.
   Compaction's own
   summarization round is included in the totals, and the compaction notice
   reports what it freed (`compacted: 12,450 → 1,830 tokens (freed 10,620)`).
-  The handoff itself is shown in the transcript as a distinct padded block
-  (also on resume), and `/undo` restores the pre-compaction history. Because
+  The handoff itself is shown in the transcript as a collapsible panel (also
+  on resume): a surface-colored block with an accent bar down its left edge,
+  reading `earlier conversation, summarized` until clicked open to show the
+  summary prose inside the panel, and `/undo`
+  restores the pre-compaction history. Because
   compaction re-sends the live history instead of a flattened transcript, the
   summarization round is mostly a cache hit; only the handoff instruction is
   new input.

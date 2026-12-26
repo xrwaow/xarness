@@ -117,11 +117,13 @@ class XarnessClient:
     async def connect_unix(
         cls, socket_path: Path | None = None, *, spawn: bool = True,
         check_version: bool = True, spawn_cwd: Path | None = None,
+        _replaced: bool = False,
     ) -> XarnessClient:
         """Connect over the host's unix socket, auto-starting the host.
 
         The protocol version is checked against /health; on a mismatch with
-        no active sessions the stale host is shut down and respawned.
+        no active sessions the stale host is shut down and respawned once (a
+        second mismatch raises — the respawned host is another build).
         ``check_version=False`` skips that guard — used by ``--kill``, which
         must reach a too-old host precisely to clear its sessions.
         ``spawn_cwd`` is where a newly spawned host runs (see
@@ -138,7 +140,12 @@ class XarnessClient:
             timeout=httpx.Timeout(10.0, read=None),
         )
         client = cls(http)
-        info = await client.health()
+        try:
+            info = await client.health()
+        except BaseException:
+            # No caller holds a reference to close the pool on this path.
+            await http.aclose()
+            raise
         if check_version and info.protocol_version != protocol.PROTOCOL_VERSION:
             # An old host is still running from a previous build. With no
             # active sessions it is safe to replace it; otherwise tell the
@@ -158,7 +165,17 @@ class XarnessClient:
                 )
             from .host import stop_host
             await asyncio.to_thread(stop_host, info.pid, path)
-            return await cls.connect_unix(socket_path, spawn=spawn)
+            if _replaced:
+                raise ClientError(
+                    f"the restarted host still speaks v{info.protocol_version}, "
+                    f"this client speaks v{protocol.PROTOCOL_VERSION}; another "
+                    "xarness build may be on PATH"
+                )
+            # A host that has to be replaced must be spawned: the old one is
+            # gone whatever this call was told to do.
+            return await cls.connect_unix(
+                socket_path, spawn=True, spawn_cwd=spawn_cwd, _replaced=True,
+            )
         return client
 
     async def aclose(self) -> None:
@@ -213,6 +230,14 @@ class XarnessClient:
             model=protocol.RefInfo, many=True,
         )
 
+    async def workspace_defaults(
+        self, workspace: str,
+    ) -> protocol.SessionDefaults:
+        return await self._get(
+            "/v1/workspaces/defaults", params={"workspace": workspace},
+            model=protocol.SessionDefaults,
+        )
+
     async def update_workspace_refs(
         self, workspace: str, path: str, add: bool,
     ) -> list[protocol.RefInfo]:
@@ -261,10 +286,12 @@ class XarnessClient:
     async def create_session(
         self, request: protocol.CreateSessionRequest,
     ) -> SessionSummary:
-        return await self._post(
-            "/v1/sessions", request.model_dump(exclude_none=True),
-            model=SessionSummary,
-        )
+        payload = request.model_dump(exclude_none=True)
+        # An unset mode means the default ("write"): omitting the key lets
+        # the host tell that from an explicit mode pick.
+        if "mode" not in request.model_fields_set:
+            payload.pop("mode", None)
+        return await self._post("/v1/sessions", payload, model=SessionSummary)
 
     async def load_session(self, name: str) -> SessionSummary:
         return await self._post(
@@ -520,10 +547,19 @@ async def _read_sse(response: httpx.Response) -> AsyncIterator[tuple[str, dict[s
     """Minimal SSE parser: yields (event_kind, json_data) pairs."""
     event_kind = "event"
     data_lines: list[str] = []
+
+    def frame() -> tuple[str, dict[str, Any]]:
+        try:
+            return event_kind, json.loads("\n".join(data_lines))
+        except ValueError as exc:
+            # A malformed frame is a stream error the reconnect loop
+            # understands, not an exception that escapes it.
+            raise ClientError(f"invalid SSE frame: {exc}") from exc
+
     async for line in response.aiter_lines():
         if not line:
             if data_lines:
-                yield event_kind, json.loads("\n".join(data_lines))
+                yield frame()
                 event_kind = "event"
                 data_lines = []
             continue
@@ -531,3 +567,7 @@ async def _read_sse(response: httpx.Response) -> AsyncIterator[tuple[str, dict[s
             event_kind = line[len("event:"):].strip()
         elif line.startswith("data:"):
             data_lines.append(line[len("data:"):].strip())
+    if data_lines:
+        # A stream that ends right after a data line (no trailing blank)
+        # still delivered that frame.
+        yield frame()

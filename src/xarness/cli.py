@@ -207,7 +207,8 @@ def _run_host(args: argparse.Namespace) -> None:
     ``--server --host 0.0.0.0`` does what it reads like; ``--web`` is the
     same with that listener's defaults. ``run_host`` decides whether to run
     a host or hand the listener to one already running."""
-    from .host import DEFAULT_WEB_HOST, DEFAULT_WEB_PORT, WebListen, run_host
+    from .host import DEFAULT_WEB_HOST, DEFAULT_WEB_PORT, WebListen
+    from .host import run_host
 
     # `None` is what "flag absent" means here, so `--port 0` still asks for
     # the listener; a plain truthiness test would read it as absent.
@@ -285,7 +286,8 @@ def _kill_sessions() -> None:
         finally:
             await client.aclose()
             if info is not None:
-                from .host import SOCKET_PATH, stop_host
+                from .host import SOCKET_PATH
+                from .host import stop_host
                 await asyncio.to_thread(stop_host, info.pid, SOCKET_PATH)
 
     try:

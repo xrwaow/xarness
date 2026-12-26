@@ -4,6 +4,12 @@ Call ``set_theme(name)`` once at startup (before AgentApp is constructed) to
 select a palette. Everything else reads ``theme.PALETTE`` / ``theme.CSS_VARIABLES``
 / ``theme.SHIMMER_*`` at call-time, so setting the theme before the app starts
 is sufficient — no threading a theme object through every widget.
+
+The shimmer tuples are ``(base, peak)`` colors: the sweep runs from the
+resting color to a full-contrast peak, which is white on a dark palette and
+the text ink on a light one — the same rule the web UI's ``--shimmer-peak``
+follows (white is the page itself on a light theme, so a white peak erases
+the glyph into a moving gap).
 """
 
 from __future__ import annotations
@@ -68,6 +74,30 @@ THEMES: dict[str, dict[str, str]] = {
         "diff_hunk": "#7c4dff",
         "diff_meta": "#a0a1a7",
     },
+    # Opencode's Carbonfox light variant (IBM Carbon white palette).
+    "carbonfox-white": {
+        "bg": "#ffffff",
+        "surface": "#f4f4f4",
+        "border": "#dcdcdc",
+        "text": "#161616",
+        "muted": "#6f6f6f",
+        "user": "#198038",
+        "reasoning": "#6f6f6f",
+        "accent": "#6929c4",
+        "accent2": "#007d79",
+        "status": "#0043ce",
+        "error": "#9f1853",
+        "success": "#198038",
+        "warning": "#007d79",
+        "highlight": "#161616",
+        "cursor": "#6929c4",
+        "diff_add": "#198038",
+        "diff_add_bg": "#defbe6",
+        "diff_del": "#9f1853",
+        "diff_del_bg": "#fff1f1",
+        "diff_hunk": "#0043ce",
+        "diff_meta": "#6f6f6f",
+    },
 }
 
 
@@ -79,11 +109,27 @@ def blend_hex(fg: str, bg: str, alpha: float) -> str:
         for i in (0, 2, 4)
     )
 
+
+def is_light(color: str) -> bool:
+    """Whether a #rrggbb background reads as light (perceived brightness).
+
+    Decides the shimmer peak: a light theme sweeps to the text ink, a dark one
+    to white. The web UI's light palettes use ``--shimmer-peak: var(--text)``
+    for the same reason (white on white is invisible)."""
+    value = color.lstrip("#")
+    red, green, blue = (int(value[i:i + 2], 16) / 255 for i in (0, 2, 4))
+    return 0.2126 * red + 0.7152 * green + 0.0722 * blue > 0.5
+
+
 PALETTE: dict[str, str] = {}
 CSS_VARIABLES: dict[str, str] = {}
 CURRENT_THEME: str = DEFAULT_THEME
+# (base, peak) pairs: PROCESSING / THINKING rest on muted; a tool title rests
+# on text in a dark theme and muted in a light one (the web UI's
+# --shimmer-title-base).
 SHIMMER_PROCESSING: tuple[str, str] = ("", "")
 SHIMMER_THINKING: tuple[str, str] = ("", "")
+SHIMMER_TITLE: tuple[str, str] = ("", "")
 SHIMMER_BAND_WIDTH: int = 6
 SHIMMER_SPEED: float = 8.0
 
@@ -109,7 +155,8 @@ def rich_markdown_theme() -> object:
         "markdown.h5": f"italic {p['status']}",
         "markdown.h6": f"{p['muted']}",
         "markdown.h1.border": p["status"],
-        "markdown.code": f"bold {blend_hex(p['warning'], p['bg'], 0.95)}",
+        # Colored only: inside a heading the heading's own bold still applies.
+        "markdown.code": blend_hex(p['warning'], p['bg'], 0.95),
         "markdown.code_block": p["text"],
         "markdown.item": "",
         "markdown.item.bullet": "",
@@ -128,7 +175,8 @@ def rich_markdown_theme() -> object:
 def set_theme(name: str) -> None:
     """Select the active palette. Call once, before AgentApp() is built
     (or from /theme, followed by App.refresh_css())."""
-    global PALETTE, CSS_VARIABLES, CURRENT_THEME, SHIMMER_PROCESSING, SHIMMER_THINKING
+    global PALETTE, CSS_VARIABLES, CURRENT_THEME
+    global SHIMMER_PROCESSING, SHIMMER_THINKING, SHIMMER_TITLE
     if name not in THEMES:
         raise ValueError(f"unknown theme '{name}', options: {list(THEMES)}")
     PALETTE = THEMES[name]
@@ -148,9 +196,14 @@ def set_theme(name: str) -> None:
         "scrollbar-background-active": PALETTE["surface"],
         "scrollbar-corner-color": PALETTE["surface"],
     })
-    # Sweep to white, never to the theme's text color (that reads as plain
-    # emphasis, not a highlight).
-    SHIMMER_PROCESSING = SHIMMER_THINKING = (PALETTE["muted"], "#ffffff")
+    # Peak at full contrast against the pane: white on a dark theme, the text
+    # ink on a light one (white is the page itself there). Matching the web
+    # UI's --shimmer-peak / --shimmer-title-base keeps both frontends readable
+    # on every palette.
+    light = is_light(PALETTE["bg"])
+    peak = PALETTE["text"] if light else "#ffffff"
+    SHIMMER_PROCESSING = SHIMMER_THINKING = (PALETTE["muted"], peak)
+    SHIMMER_TITLE = (PALETTE["muted"] if light else PALETTE["text"], peak)
 
 
 set_theme(DEFAULT_THEME)

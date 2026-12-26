@@ -8,10 +8,11 @@ import hashlib
 import json
 import time
 import unittest
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from datetime import UTC
 from pathlib import Path
 from typing import TYPE_CHECKING
+from unittest.mock import patch
 
 from textual.app import App
 from textual.pilot import Pilot
@@ -40,7 +41,7 @@ from xarness.protocol import (
     Status,
 )
 from xarness.tui import transcript as tflow
-from xarness.tui.transcript import ToolStatus
+from xarness.tui.transcript import ToolPhase
 
 
 @asynccontextmanager
@@ -85,6 +86,9 @@ class FakeClient:
         self.tools_info = protocol.ToolsInfo()
         # CreateSessionRequest objects passed to create_session.
         self.created_requests: list = []
+        # The workspace defaults endpoint (scripted per test).
+        self.workspace_defaults_result = protocol.SessionDefaults()
+        self.workspace_default_calls: list[str] = []
 
     async def snapshot(self, name: str) -> Snapshot:
         return self.snapshot_data
@@ -140,7 +144,6 @@ class FakeClient:
         return protocol.ConfigInfo(
             models=[dict(_model_info(), name="glm-flash")],
             sandboxes=[{"name": "default"}],
-            presets=["default"], themes=[],
             default_model="glm-flash",
         )
 
@@ -173,6 +176,10 @@ class FakeClient:
         self.created_requests.append(request)
         return getattr(self, "create_result", None) or SessionSummary(
             name="new-session", active=True)
+
+    async def workspace_defaults(self, workspace: str):
+        self.workspace_default_calls.append(workspace)
+        return self.workspace_defaults_result
 
     async def set_default_profile(self, name: str) -> ConfigInfo:
         return ConfigInfo(default_model=name)
@@ -544,17 +551,22 @@ class NoLocalEchoTest(unittest.IsolatedAsyncioTestCase):
 
         client = FakeClient(make_snapshot())
         app = make_app(client)
-        async with run_app(app) as pilot:
+        long_text = "\n".join(f"line {i}" for i in range(30))
+        async with run_app(app, size=(80, 24)) as pilot:
             client.queue.put_nowait(protocol.StatusChanged(status=Status(
                 state="running",  # type: ignore[arg-type]
                 session_name="s1", workspace="/tmp/ws", mode="write",
                 model_name="m", model_id="m",
-                queued=[protocol.QueuedMessage(text="steer!")],
+                queued=[protocol.QueuedMessage(text=long_text)],
             )))
             await pilot.pause()
             bar = app.query_one("#steer-queue-bar", SteerQueueBar)
             self.assertEqual(len(bar.query(".steer-item")), 1)
             self.assertTrue(bar.has_class("visible"))
+            items = bar.query_one("#steer-items")
+            self.assertEqual(items.region.height, 4)
+            self.assertGreater(items.max_scroll_y, 0)
+            self.assertEqual(bar.query_one(".steer-hint").region.height, 1)
 
 
 class ImageUploadTest(unittest.IsolatedAsyncioTestCase):
@@ -797,37 +809,148 @@ class ThinkingDurationTest(unittest.IsolatedAsyncioTestCase):
         # round) shows "…" until a stamped settle arrives.
         thinking = tflow.ThinkingItem(parts=["hmm"])
         thinking.finish(None)
-        self.assertEqual(thinking.summary_text(), "Thought for …")
+        self.assertEqual(thinking.summary_text(), "Thinking …")
         thinking.finish(7.0)
-        self.assertEqual(thinking.summary_text(), "Thought for 7s")
+        self.assertEqual(thinking.summary_text(), "Thinking 7s")
         thinking.finish(99.0)  # a later event must not extend it
-        self.assertEqual(thinking.summary_text(), "Thought for 7s")
+        self.assertEqual(thinking.summary_text(), "Thinking 7s")
 
-    def test_streaming_expands_then_finish_collapses_and_click_toggles(self) -> None:
-        # Streaming: expanded by default, and clickable mid-stream.
+    def test_streaming_is_collapsed_and_finish_never_collapses(self) -> None:
+        # Streaming: collapsed by default, showing the CoT line being written
+        # next to the pill; a click expands the full CoT mid-stream too.
         thinking = tflow.ThinkingItem(parts=["hmm"])
-        self.assertTrue(thinking.expanded)
-        thinking.expanded = False  # user collapsed it mid-stream
-        thinking.expanded = True   # ...and reopened it — both allowed
-        # Round end: auto-collapse, whatever the user's last toggle was.
-        thinking.finish(2.0)
         self.assertFalse(thinking.expanded)
-        # A later duration override (a stray settle) must not re-collapse an
-        # item the user re-expanded after it finished.
-        thinking.expanded = True
-        thinking.finish(3.0)
+        thinking.handle_click(None)
+        self.assertTrue(thinking.expanded)  # expanded while streaming
+        # Round end: no auto-shrink — an open CoT stays open until clicked.
+        thinking.finish(2.0)
         self.assertTrue(thinking.expanded)
+        thinking.handle_click(None)
+        self.assertFalse(thinking.expanded)
+        # A later duration override (a stray settle) must not reopen it.
+        thinking.finish(3.0)
+        self.assertFalse(thinking.expanded)
 
     def test_summary_appends_reported_reasoning_tokens(self) -> None:
         thinking = tflow.ThinkingItem(parts=["hmm"], tokens=1_234)
         thinking.finish(4.2)
         self.assertEqual(
-            thinking.summary_text(), "Thought for 4s · 1.2k tokens")
+            thinking.summary_text(), "Thinking 4s · 1.2k tokens")
 
     def test_summary_omits_tokens_the_provider_did_not_report(self) -> None:
         thinking = tflow.ThinkingItem(parts=["hmm"], tokens=0)
         thinking.finish(4.2)
-        self.assertEqual(thinking.summary_text(), "Thought for 4s")
+        self.assertEqual(thinking.summary_text(), "Thinking 4s")
+
+
+class ThinkingPillTest(unittest.IsolatedAsyncioTestCase):
+    """The collapsed pill streams the last CoT line; expanding shows the
+    body instead, and settling drops the preview while keeping the time."""
+
+    class _Entry:
+        def __init__(self, item) -> None:
+            from types import SimpleNamespace
+            self.item = item
+            self.id = id(self)
+            self._model = SimpleNamespace(entries=[self])
+
+    async def rows(self, item, width=60) -> list[str]:
+        from xarness.tui.transcript import Presenter
+
+        presentation = await Presenter().present(self._Entry(item), width)
+        return [
+            row for strip in presentation.strips
+            if (row := strip.text.strip())
+        ]
+
+    async def test_collapsed_streaming_pill_shows_the_last_cot_line(self) -> None:
+        item = tflow.ThinkingItem(
+            parts=["first line of thought\nsecond line "],
+            started=time.monotonic() - 4.0,
+        )
+        rows = await self.rows(item)
+        self.assertEqual(len(rows), 1)  # no CoT body while collapsed
+        self.assertIn("Thinking", rows[0])
+        # The elapsed seconds come from the wall clock: match the shape.
+        self.assertRegex(rows[0], r"Thinking \d+s · second line")
+        self.assertNotIn("first line of thought", rows[0])
+
+    async def test_expanded_streaming_pill_drops_the_preview(self) -> None:
+        item = tflow.ThinkingItem(
+            parts=["first line\nsecond line"],
+            expanded=True, started=time.monotonic() - 4.0,
+        )
+        rows = await self.rows(item)
+        self.assertRegex(rows[0], r"^Thinking \d+s$")
+        self.assertNotIn("second line", rows[0])
+        self.assertIn("first line", "\n".join(rows[1:]))
+        self.assertIn("second line", "\n".join(rows[1:]))
+
+    async def test_long_preview_stays_on_the_pill_row(self) -> None:
+        item = tflow.ThinkingItem(
+            parts=["x" * 200], started=time.monotonic() - 4.0,
+        )
+        from xarness.tui.transcript import Presenter
+
+        presentation = await Presenter().present(self._Entry(item), 40)
+        rows = [strip.text for strip in presentation.strips if strip.text.strip()]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(presentation.strips[-1].cell_length, 40)
+        self.assertIn("Thinking", rows[0])
+        self.assertTrue(rows[0].rstrip().endswith("x"))
+        self.assertIn("…", rows[0])  # the head was dropped, not the tail
+
+    async def test_preview_caps_at_the_tool_header_max_and_shifts_left(self) -> None:
+        """Same total max as a tool header; past it the window slides left so
+        the CoT text being written stays visible."""
+        from xarness.tui.transcript import Presenter
+
+        item = tflow.ThinkingItem(
+            parts=["HEADMARKER " + "y" * 300 + "NEWEST"],
+            started=time.monotonic() - 4.0,
+        )
+        presentation = await Presenter().present(self._Entry(item), 160)
+        rows = [strip.text for strip in presentation.strips if strip.text.strip()]
+        self.assertEqual(len(rows), 1)
+        self.assertRegex(rows[0], r"Thinking \d+s · …")
+        self.assertTrue(rows[0].rstrip().endswith("NEWEST"))
+        self.assertNotIn("HEADMARKER", rows[0])  # the head scrolled out
+        # Same visible width as an equally-long tool header on this terminal.
+        tool = tflow.ToolItem(
+            call_id="c", name="read_file", args='{"path": "' + "y" * 300 + '"}',
+        )
+        tool_presentation = await Presenter().present(self._Entry(tool), 160)
+        tool_row = next(
+            strip.text for strip in tool_presentation.strips if strip.text.strip()
+        )
+        self.assertEqual(len(rows[0].rstrip()), len(tool_row.rstrip()))
+
+    async def test_preview_window_slides_as_the_line_grows(self) -> None:
+        item = tflow.ThinkingItem(
+            parts=["a" * 60], started=time.monotonic() - 4.0,
+        )
+        first = (await self.rows(item, width=50))[0]
+        item.parts.append("b" * 10)
+        second = (await self.rows(item, width=50))[0]
+        self.assertTrue(first.rstrip().endswith("a"))
+        self.assertTrue(second.rstrip().endswith("bbbbbbbbbb"))
+        self.assertEqual(second.count("b"), 10)
+        self.assertGreater(first.count("a"), second.count("a"))  # slid left
+
+    async def test_settled_pill_keeps_time_and_tokens_without_preview(self) -> None:
+        item = tflow.ThinkingItem(parts=["last line"], tokens=1_234)
+        item.finish(4.2)
+        rows = await self.rows(item)
+        self.assertEqual(rows, ["Thinking 4s · 1.2k tokens"])
+
+    async def test_settled_expanded_block_stays_open_until_clicked(self) -> None:
+        item = tflow.ThinkingItem(parts=["line one\nline two"], expanded=True)
+        item.finish(4.2)
+        rows = await self.rows(item)
+        self.assertEqual(rows[0], "Thinking 4s")
+        self.assertIn("line one", "\n".join(rows[1:]))
+        item.handle_click(None)
+        self.assertEqual(await self.rows(item), ["Thinking 4s"])
 
 
 class CommandPathsTest(unittest.IsolatedAsyncioTestCase):
@@ -1084,7 +1207,7 @@ class AttachSeedsPumpTest(unittest.IsolatedAsyncioTestCase):
 
 class MultiRoundStreamTest(unittest.IsolatedAsyncioTestCase):
     """Rounds 2+ of a turn must stream into FRESH entries: the previous
-    round's thinking block is finished (collapsed) and its answer settled —
+    round's thinking block is finished and its answer settled —
     appending to them made later CoT and answers invisible until reload."""
 
     async def test_second_round_streams_into_new_widgets(self) -> None:
@@ -1133,11 +1256,11 @@ class LiveToolDetailTest(unittest.IsolatedAsyncioTestCase):
         """The header is not stored separately: once settled, the summary is
         rebuilt from the call's arguments."""
         from xarness.tui.tool_view import ToolCallView, summary_text
-        from xarness.tui.transcript import ToolStatus
+        from xarness.tui.transcript import ToolPhase
 
         def summary(name: str, args: str) -> str:
             return summary_text(ToolCallView(
-                name=name, args=args, status=ToolStatus.CALL_SUCCEEDED,
+                name=name, args=args, status=ToolPhase.CALL_SUCCEEDED,
             )).plain
 
         self.assertEqual(
@@ -1176,7 +1299,7 @@ class LiveToolDetailTest(unittest.IsolatedAsyncioTestCase):
         non-blank: leading newlines and multi-line scripts (heredocs) still
         have to say what is running, and agree with the settled label."""
         from xarness.tui.tool_view import ToolCallView, live_parts, summary_text
-        from xarness.tui.transcript import ToolStatus
+        from xarness.tui.transcript import ToolPhase
 
         cases = {
             "\nls -la": "ls -la",
@@ -1190,7 +1313,7 @@ class LiveToolDetailTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(
                 summary_text(ToolCallView(
                     name="run_bash", args=args,
-                    status=ToolStatus.CALL_SUCCEEDED,
+                    status=ToolPhase.CALL_SUCCEEDED,
                 )).plain,
                 f"run_bash {expected}",
             )
@@ -1214,14 +1337,14 @@ class LiveToolDetailTest(unittest.IsolatedAsyncioTestCase):
             live_parts,
             summary_text,
         )
-        from xarness.tui.transcript import ToolStatus
+        from xarness.tui.transcript import ToolPhase
 
         args = '{"path": "notes.md"}'
         self.assertEqual(
             live_parts("mcp__fs__read", args), ("fs · read", "notes.md"),
         )
         settled = summary_text(ToolCallView(
-            name="mcp__fs__read", args=args, status=ToolStatus.CALL_SUCCEEDED,
+            name="mcp__fs__read", args=args, status=ToolPhase.CALL_SUCCEEDED,
         ))
         self.assertEqual(settled.plain, "fs · read notes.md")
         body = body_renderable(ToolCallView(name="mcp__fs__read", args=args))
@@ -1236,12 +1359,12 @@ class LiveToolDetailTest(unittest.IsolatedAsyncioTestCase):
             live_parts,
             summary_text,
         )
-        from xarness.tui.transcript import ToolStatus
+        from xarness.tui.transcript import ToolPhase
 
         args = json.dumps({"command": "rg " + "x" * 200})
         live = live_parts("run_bash", args)[1]
         settled = summary_text(ToolCallView(
-            name="run_bash", args=args, status=ToolStatus.CALL_SUCCEEDED,
+            name="run_bash", args=args, status=ToolPhase.CALL_SUCCEEDED,
         )).plain
         self.assertEqual(live, settled[len("run_bash"):].strip())
         self.assertLessEqual(len(live), HEADER_MAX - len("run_bash") - 1)
@@ -1296,14 +1419,14 @@ class LiveToolDetailTest(unittest.IsolatedAsyncioTestCase):
         line, leaving the expanded block empty."""
         from xarness.tools import _format_edit_diff
         from xarness.tui.tool_view import ToolCallView, _edit_body
-        from xarness.tui.transcript import ToolStatus
+        from xarness.tui.transcript import ToolPhase
 
         output = "applied 1 edit to a.py\n" + _format_edit_diff(
             "a.py", "old\nkeep\n", "new\nkeep\n",
         )
         body = _edit_body(ToolCallView(
             name="edit_file", args='{"path": "a.py"}', output=output,
-            status=ToolStatus.CALL_SUCCEEDED, expanded=True,
+            status=ToolPhase.CALL_SUCCEEDED, expanded=True,
         ))
         self.assertIn("- old", body.plain)
         self.assertIn("+ new", body.plain)
@@ -1327,7 +1450,7 @@ class LiveToolDetailTest(unittest.IsolatedAsyncioTestCase):
             await pilot.pause()
             entry = next(e for e in app._flow_model.entries
                      if isinstance(e.item, tflow.ToolItem))
-            self.assertIs(entry.item.status, ToolStatus.MAKING_CALL)
+            self.assertIs(entry.item.status, ToolPhase.MAKING_CALL)
             # No auto-expand: a running call stays collapsed until clicked.
             self.assertFalse(entry.item.expanded)
             flow = app.query_one("#chat-log")
@@ -1906,6 +2029,90 @@ class SessionPopupRowTest(unittest.IsolatedAsyncioTestCase):
             await pilot.pause()
             self.assertEqual(ol.option_count, 0)
 
+class NewSessionWorkspaceTest(unittest.IsolatedAsyncioTestCase):
+    """`/new` keeps the folder and uses the workspace's defaults, not the
+    settings of a merely loaded session."""
+
+    async def test_new_keeps_the_folder_and_uses_workspace_defaults(self) -> None:
+        from xarness.tui.app import AgentApp
+
+        client = FakeClient(make_snapshot())
+
+        async def config():
+            return protocol.ConfigInfo(
+                models=[
+                    dict(_model_info(), name="glm-flash"),
+                    dict(_model_info(), name="active-model",
+                         model_id="active-id", cot_strength="high"),
+                ],
+                sandboxes=[{"name": "default"}, {"name": "strict"}],
+                default_model="glm-flash",
+            )
+
+        client.config = config
+        client.workspace_defaults_result = protocol.SessionDefaults(
+            model="active-model", cot_strength="high",
+            sandbox="strict", use_sandbox=True,
+        )
+        snap = make_snapshot()
+        object.__setattr__(
+            snap, "status",
+            Status(
+                session_name="other", workspace="/other/ws",
+                mode="write", model_name="loaded-model", model_id="loaded-model",
+                cot_strength="low", sandbox_name="default",
+                use_sandbox=False,
+            ),
+        )
+        client.snapshot_data = snap
+        app = AgentApp(client, workspace=Path("/tmp/ws"), session_name=None)
+        async with run_app(app) as pilot:
+            await app._attach("other")
+            await pilot.pause()
+            app._start_new_session()
+            await app._load_draft_defaults().wait()
+            await pilot.pause()
+            self.assertIsNone(app.session_name)
+            self.assertEqual(app.workspace, Path("/other/ws"))
+            self.assertEqual(client.workspace_default_calls[-1], "/other/ws")
+            # The draft shows the workspace's last active defaults, not the
+            # loaded session's own settings.
+            self.assertEqual(app.view_status.model_name, "active-model")
+            self.assertEqual(app.view_status.cot_strength, "high")
+            # Mode is per session: a new draft starts in write, never from
+            # the folder's defaults.
+            self.assertEqual(app.view_status.mode, "write")
+            self.assertEqual(app.view_status.sandbox_name, "strict")
+            self.assertTrue(app.view_status.use_sandbox)
+            request = app.draft_request
+            self.assertEqual(request.workspace, "/other/ws")
+            self.assertIsNone(request.model)
+            self.assertIsNone(request.sandbox)
+            self.assertNotIn("mode", request.model_fields_set)
+            self.assertTrue(await app._ensure_session(draft=True))
+            await pilot.pause()
+            created = client.created_requests[-1]
+            self.assertEqual(created.workspace, "/other/ws")
+            self.assertIsNone(created.model)
+            self.assertIsNone(created.sandbox)
+            self.assertNotIn("mode", created.model_fields_set)
+
+    async def test_workspace_default_unsandboxed_shows_on_the_draft(self) -> None:
+        from xarness.tui.app import AgentApp
+
+        client = FakeClient(make_snapshot())
+        client.workspace_defaults_result = protocol.SessionDefaults(
+            model="m", cot_strength="auto",
+            sandbox="default", use_sandbox=False,
+        )
+        app = AgentApp(client, workspace=Path("/other/ws"), session_name=None)
+        async with run_app(app) as pilot:
+            await app._load_draft_defaults().wait()
+            await pilot.pause()
+            self.assertEqual(app.view_status.sandbox_name, "default")
+            self.assertFalse(app.view_status.use_sandbox)
+
+
 class TerminalTitleTest(unittest.IsolatedAsyncioTestCase):
     """The CLI tab title follows the attached session's workspace."""
 
@@ -2034,7 +2241,7 @@ class InterruptSettleTest(unittest.IsolatedAsyncioTestCase):
             q.put_nowait(protocol.TurnEnded(outcome="cancelled"))
             await pilot.pause()
             # The half-streamed call settles as failed — no eternal shimmer.
-            self.assertEqual(blocks[0].item.status, ToolStatus.CALL_FAILED)
+            self.assertEqual(blocks[0].item.status, ToolPhase.CALL_FAILED)
             self.assertEqual(app._anim, {}, "repaint timer outlived the interrupt")
             self.assertFalse(
                 [e for e in app._flow_model.entries
@@ -2144,7 +2351,7 @@ class UndoTrimTest(unittest.IsolatedAsyncioTestCase):
             # Undo-from-here on "second" (u2): u2, a2 and u3 are gone.
             trimmed = make_snapshot()
             trimmed.page.messages = messages[:2]
-            client.queue.put_nowait(protocol.HistoryReplaced(snapshot=trimmed, reason="rollback"))
+            client.queue.put_nowait(protocol.HistoryReplaced(snapshot=trimmed, outcome=protocol.RollbackOutcome()))
             await pilot.pause()
             users = [e.item.message_id for e in app._flow_model.entries
                      if isinstance(e.item, tflow.UserItem)]
@@ -2168,7 +2375,7 @@ class UndoTrimTest(unittest.IsolatedAsyncioTestCase):
             windowed.page.total = 2
             windowed.page.has_more = True
             client.queue.put_nowait(protocol.HistoryReplaced(
-                snapshot=windowed, reason="compaction"))
+                snapshot=windowed, outcome=protocol.CompactionOutcome()))
             await pilot.pause()
             self.assertEqual(
                 [e.item.message_id for e in app._flow_model.entries
@@ -2206,6 +2413,38 @@ class DiffClickMinimizeTest(unittest.IsolatedAsyncioTestCase):
             # The file list itself stays expanded and populated.
             self.assertTrue(summary.has_class("expanded"))
             self.assertEqual(len(summary.query(".diff-file-row")), 1)
+
+
+class DiffPatchRefreshTest(unittest.IsolatedAsyncioTestCase):
+    """An undo rewrites the file under an open diff pane: the summary
+    refreshes the rows and totals, and the patch has to follow."""
+
+    async def test_refreshing_the_summary_rerenders_the_open_patch(self) -> None:
+        from xarness.protocol import DiffInfo
+        from xarness.tui.widgets import DiffSummary
+
+        client = FakeClient(make_snapshot())
+
+        async def diff(name, path=None, author=None):
+            return DiffInfo(
+                files=make_diff_stat().files,
+                text="--- a/a.py\n+++ b/a.py\n@@\n-x\n+z\n" if path else "",
+            )
+
+        client.diff = diff
+        app = make_app(client)
+        async with run_app(app) as pilot:
+            summary = app.query_one("#diff-summary", DiffSummary)
+            await summary.set_summary(make_diff_stat())
+            summary.show_diff(
+                ("a.py", None), "--- a/a.py\n+++ b/a.py\n@@\n-x\n+y\n",
+            )
+            await pilot.pause()
+
+            await app.refresh_diff_summary()
+            await pilot.pause()
+            self.assertTrue(summary.diff_shown)
+            self.assertIn("+z", summary._active_text)
 
 
 class DiffPanelOverlayTest(unittest.IsolatedAsyncioTestCase):
@@ -2324,6 +2563,124 @@ class DiffFileListScrollTest(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(row.region.bottom <= view.bottom, (view, row.region))
 
 
+class DiffFileListVirtualizationTest(unittest.IsolatedAsyncioTestCase):
+    """The file list is virtualized: only the rows around the 16-row viewport
+    are mounted (as a rebound widget pool), with spacers standing in for the
+    rest, so a pending set of hundreds of files stays cheap to scroll."""
+
+    @staticmethod
+    def _stat(count: int, bump: int = 0) -> DiffInfo:
+        from xarness.protocol import DiffFileInfo
+
+        return DiffInfo(files=[
+            DiffFileInfo(path=f"f{i}.py", additions=i + bump,
+                         deletions=0, kind="mine")
+            for i in range(count)
+        ])
+
+    @staticmethod
+    def _keys(summary) -> set:
+        return {row.diff_key for row in summary.query(".diff-row")}
+
+    async def test_only_the_window_mounts_and_scrolling_rebinds_it(self) -> None:
+        from xarness.tui.widgets import (
+            DIFF_LIST_ROWS,
+            DIFF_WINDOW_OVERSCAN,
+            DiffSummary,
+        )
+
+        app = make_app()
+        async with run_app(app, size=(100, 30)) as pilot:
+            summary = app.query_one("#diff-summary", DiffSummary)
+            await summary.set_summary(self._stat(300))
+            summary.add_class("expanded")
+            await pilot.pause()
+            files = summary.query_one("#diff-files")
+            self.assertLessEqual(
+                len(summary.query(".diff-row")),
+                DIFF_LIST_ROWS + 2 * DIFF_WINDOW_OVERSCAN,
+            )
+            # The spacers keep the full scroll height: 300 files + divider
+            # + the two foldable sections.
+            self.assertEqual(files.virtual_size.height, 303)
+            self.assertEqual(files.region.height, 16)
+
+            files.scroll_to(y=150, animate=False)
+            for _ in range(3):
+                await pilot.pause()
+            self.assertIn(("f150.py", None), self._keys(summary))
+            self.assertNotIn(("f0.py", None), self._keys(summary))
+            self.assertIsNotNone(summary._spacers[0])
+
+            files.scroll_home(animate=False)
+            for _ in range(3):
+                await pilot.pause()
+            self.assertIn(("f0.py", None), self._keys(summary))
+            self.assertIsNone(summary._spacers[0])
+            self.assertEqual(files.virtual_size.height, 303)
+
+    async def test_a_refresh_keeps_the_offset_and_repaints_its_window(self) -> None:
+        from textual.widgets import Static
+
+        from xarness.tui.widgets import DiffSummary
+
+        app = make_app()
+        async with run_app(app, size=(100, 30)) as pilot:
+            summary = app.query_one("#diff-summary", DiffSummary)
+            await summary.set_summary(self._stat(300))
+            summary.add_class("expanded")
+            await pilot.pause()
+            files = summary.query_one("#diff-files")
+            files.scroll_to(y=150, animate=False)
+            for _ in range(3):
+                await pilot.pause()
+            await summary.set_summary(self._stat(300, bump=1000))
+            for _ in range(3):
+                await pilot.pause()
+            self.assertEqual(int(files.scroll_offset.y), 150)
+            row = next(r for r in summary.query(".diff-row")
+                       if r.diff_key == ("f150.py", None))
+            add = row.query_one(".diff-file-add", Static)
+            self.assertEqual(add.render().plain.strip(), "+1150")
+            self.assertEqual(files.virtual_size.height, 303)
+
+    async def test_keyboard_navigation_reaches_an_offscreen_row(self) -> None:
+        from xarness.tui.widgets import DiffSummary
+
+        app = make_app()
+        async with run_app(app, size=(100, 30)) as pilot:
+            summary = app.query_one("#diff-summary", DiffSummary)
+            await summary.set_summary(self._stat(100))
+            summary.add_class("expanded")
+            await pilot.pause()
+            files = summary.query_one("#diff-files")
+            summary.focus()
+            await pilot.pause()
+            for _ in range(30):
+                await pilot.press("down")
+            for _ in range(3):
+                await pilot.pause()
+            self.assertEqual(summary._highlight_key, ("f29.py", None))
+            self.assertGreater(files.scroll_offset.y, 0)
+            self.assertEqual(
+                [r.diff_key for r in summary.query(".diff-row.active")],
+                [("f29.py", None)],
+            )
+            # Scrolled out of the window and back, the highlight returns
+            # with the row.
+            files.scroll_home(animate=False)
+            for _ in range(3):
+                await pilot.pause()
+            self.assertNotIn(("f29.py", None), self._keys(summary))
+            files.scroll_to(y=20, animate=False)
+            for _ in range(3):
+                await pilot.pause()
+            self.assertEqual(
+                [r.diff_key for r in summary.query(".diff-row.active")],
+                [("f29.py", None)],
+            )
+
+
 class SummaryHoverTest(unittest.IsolatedAsyncioTestCase):
     """Hovering anywhere on the summary line underlines the label and the
     +A/-D totals; the scope chip keeps its face and underlines only under the
@@ -2348,17 +2705,17 @@ class SummaryHoverTest(unittest.IsolatedAsyncioTestCase):
             for widget in (label, add, delete):
                 self.assertTrue(widget.styles.text_style.underline, widget.id)
             # The chip is its own click target: the line's hover leaves it
-            # alone (no underline) but it keeps its italic/bold face.
+            # alone (no underline) but it keeps its italic face.
             self.assertFalse(chip.styles.text_style.underline)
             self.assertTrue(chip.styles.text_style.italic)
-            self.assertTrue(chip.styles.text_style.bold)
-            self.assertTrue(label.styles.text_style.bold)
+            self.assertFalse(chip.styles.text_style.bold)
+            self.assertFalse(label.styles.text_style.bold)
 
             # Under the pointer it underlines itself, like any other row.
             self.assertTrue(await pilot.hover(chip))
             self.assertTrue(chip.styles.text_style.underline)
             self.assertTrue(chip.styles.text_style.italic)
-            self.assertTrue(chip.styles.text_style.bold)
+            self.assertFalse(chip.styles.text_style.bold)
 
             await pilot.hover(app.query_one("#chat-log"))
             self.assertFalse(row.has_class("hovered"))
@@ -2508,6 +2865,29 @@ class DraftDiffTest(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(summary.diff_shown)
             self.assertFalse(summary.has_class("visible"))
 
+    async def test_a_failed_diff_is_reported_not_shown_as_empty(self) -> None:
+        """A diff that cannot be computed must not read as "no pending
+        changes": the bar clears, and the error is said — once."""
+        from xarness.tui.widgets import DiffSummary
+
+        client, _, app = self._app(session_name="s1")
+
+        async def broken(name, path=None, author=None):
+            raise ClientError("diff failed: fatal: bad object deadbeef")
+
+        client.diff = broken
+        with patch.object(app, "_error") as reported:
+            async with run_app(app, size=(120, 40)) as pilot:
+                summary = app.query_one("#diff-summary", DiffSummary)
+                await app.refresh_diff_summary()
+                await pilot.pause()
+                seen = reported.call_count
+                self.assertGreater(seen, 0)  # said, not silently empty
+                self.assertFalse(summary.has_class("visible"))
+                await app.refresh_diff_summary()  # a repeat stays quiet
+                self.assertEqual(reported.call_count, seen)
+                self.assertIn("bad object", reported.call_args[0][0])
+
     async def test_new_does_not_carry_the_panel_into_the_draft(self) -> None:
         """The panel a session was showing belongs to that session: /new
         returns to a draft with no panel until /diff asks for one."""
@@ -2588,8 +2968,7 @@ class DraftStatusTest(unittest.IsolatedAsyncioTestCase):
                          cot_strength="high", max_context=200_000),
                 ],
                 sandboxes=[{"name": "default"}],
-                presets=["default"], themes=[],
-                default_model="glm-flash",
+                    default_model="glm-flash",
             )
 
         client.config = config
@@ -2636,7 +3015,7 @@ class SandboxStatusTest(unittest.IsolatedAsyncioTestCase):
         return protocol.ConfigInfo(
             models=[dict(_model_info(), name="glm-flash")],
             sandboxes=[{"name": "default"}, {"name": "offline", "use_sandbox": False}],
-            presets=["default"], default_model="glm-flash", default_sandbox="default",
+            default_model="glm-flash", default_sandbox="default",
         )
 
     @staticmethod
@@ -2786,6 +3165,134 @@ class ReplayShimmerAndTimingTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn("the handoff", items[1].text)
             self.assertEqual(items[2].chunks, ["after"])
 
+    async def test_compaction_handoff_expands_and_collapses_on_click(self) -> None:
+        """The handoff is a full-width surface panel with an accent bar down
+        its left edge: a collapsed header, clicked open to show the summary
+        prose inside the same panel."""
+        from textual_flowview import FlowView
+
+        from xarness import theme
+        from xarness.conversation import SUMMARY_PREFIX
+        from xarness.tui.transcript import DividerItem
+
+        snap = make_snapshot()
+        snap.page.messages = [
+            UserMessage(
+                parts=[TextPart(text=(
+                    f"{SUMMARY_PREFIX}\n\n## Handoff\n\nthe handoff body"
+                ))],
+                id="s0", is_summary=True,
+            ),
+            AssistantMessage(content="after", id="a0"),
+        ]
+        app = make_app(FakeClient(snap))
+        async with run_app(app, size=(80, 24)) as pilot:
+            await pilot.pause()
+            flow = app.query_one("#chat-log")
+            entry = next(
+                e for e in app._flow_model.entries
+                if isinstance(e.item, DividerItem)
+            )
+            self.assertFalse(entry.item.expanded)
+
+            def painted() -> list[str]:
+                return [
+                    flow.row_text(y).rstrip()
+                    for y in range(flow.row_count)
+                ]
+
+            rows = painted()
+            header = next(
+                r for r in rows if "earlier conversation, summarized" in r
+            )
+            # The panel starts at the left edge, its accent bar running
+            # through the header and its blank padding rows above and below.
+            self.assertTrue(header.startswith("▌  earlier conversation, summarized"))
+            self.assertNotIn("the handoff body", "\n".join(rows))
+            at = rows.index(header)
+            self.assertEqual(rows[at - 1], "▌")
+            self.assertEqual(rows[at + 1], "▌")
+
+            # Expand by clicking the panel (the real path, not the flag).
+            app.post_message(FlowView.Clicked(flow, entry, 0, 0))
+            await pilot.pause()
+            await pilot.pause()
+            self.assertTrue(entry.item.expanded)
+            rows = painted()
+            body = [r for r in rows if "the handoff body" in r]
+            self.assertTrue(body)
+            self.assertTrue(body[0].startswith("▌  "))
+            # The summary renders as markdown prose; the heading keeps its
+            # hashes, styled rather than shown as raw markdown.
+            self.assertIn("▌  ## Handoff", rows)
+            # Every cell of the panel (bar, text and padding) sits on the
+            # surface background.
+            presentation = await app._presenter.present(entry, 80)
+            bgs = {
+                segment.style.bgcolor.get_truecolor().hex.lower()
+                for strip in presentation.strips
+                for segment in strip
+                if segment.style is not None and segment.style.bgcolor
+            }
+            self.assertEqual(bgs, {theme.PALETTE["surface"].lower()})
+            # One copy entry per row: the header's flags must not be dropped
+            # by the body render (every row copies its own text).
+            self.assertEqual(len(presentation.copy), len(presentation.strips))
+
+            # Click again to shrink it back.
+            app.post_message(FlowView.Clicked(flow, entry, 0, 0))
+            await pilot.pause()
+            await pilot.pause()
+            self.assertFalse(entry.item.expanded)
+            self.assertNotIn("the handoff body", "\n".join(painted()))
+
+    async def test_closing_the_handoff_keeps_it_on_screen(self) -> None:
+        """Closing the panel shrinks it in place: a reader scrolled down into
+        the summary must not be left sitting below the panel once it shrinks."""
+        from textual_flowview import FlowView
+
+        from xarness.conversation import SUMMARY_PREFIX
+        from xarness.tui.transcript import DividerItem
+
+        snap = make_snapshot()
+        before = "\n".join(f"before {i}" for i in range(10))
+        snap.page.messages = [
+            UserMessage(parts=[TextPart(text=before)], id="u0"),
+            AssistantMessage(content=before, id="a0"),
+            UserMessage(
+                parts=[TextPart(text=f"{SUMMARY_PREFIX}\n\n" + "\n".join(
+                    f"summary line {i}" for i in range(40)
+                ))],
+                id="s0", is_summary=True,
+            ),
+            AssistantMessage(
+                content="\n".join(f"after {i}" for i in range(60)), id="a1",
+            ),
+        ]
+        app = make_app(FakeClient(snap))
+        async with run_app(app, size=(70, 20)) as pilot:
+            await pilot.pause()
+            flow = app.query_one("#chat-log")
+            entry = next(e for e in app._flow_model.entries
+                         if isinstance(e.item, DividerItem))
+            entry.item.expanded = True
+            entry.update()
+            await pilot.pause()
+            await pilot.pause()
+            flow.scroll_to(y=30, animate=False)  # down into the summary body
+            await pilot.pause()
+            self.assertIn("summary line", flow.row_text(30))
+
+            app.post_message(FlowView.Clicked(flow, entry, 0, 0))
+            for _ in range(3):
+                await pilot.pause()
+            self.assertFalse(entry.item.expanded)
+            top = int(flow.scroll_offset.y)
+            visible = [flow.row_text(y).rstrip()
+                       for y in range(top, min(flow.row_count, top + 20))]
+            # The panel is on screen where it was clicked, not scrolled past.
+            self.assertIn("▌  earlier conversation, summarized", visible)
+
     async def test_replay_has_no_shimmer_and_shows_timing(self) -> None:
 
         client = FakeClient(self._snapshot_with_history())
@@ -2797,17 +3304,17 @@ class ReplayShimmerAndTimingTest(unittest.IsolatedAsyncioTestCase):
             tools = [e.item for e in app._flow_model.entries
                      if isinstance(e.item, tflow.ToolItem)]
             self.assertEqual(len(tools), 1)
-            self.assertEqual(tools[0].status, ToolStatus.CALL_SUCCEEDED)
+            self.assertEqual(tools[0].status, ToolPhase.CALL_SUCCEEDED)
             # The settled summary shows the tool name, not "Running read_file".
             all_text = "\n".join(flow.row_text(y) for y in range(flow.row_count))
             self.assertIn("read_file", all_text)
             self.assertNotIn("Running read_file", all_text)
-            # The replayed CoT block shows its "Thought for Xs" pill.
+            # The replayed CoT block shows its "Thinking Xs" pill.
             thinking = [e.item for e in app._flow_model.entries
                         if isinstance(e.item, tflow.ThinkingItem)]
             self.assertEqual(len(thinking), 1)
             self.assertTrue(thinking[0].done)
-            self.assertIn("Thought for", all_text)
+            self.assertIn("Thinking", all_text)
             self.assertIn("Worked for 5.0s (4.0s | 1.0s)", all_text)
 
     async def test_replay_footer_shows_turn_token_counts(self) -> None:
@@ -2871,7 +3378,7 @@ class ReplayShimmerAndTimingTest(unittest.IsolatedAsyncioTestCase):
             tools = [e.item for e in app._flow_model.entries
                      if isinstance(e.item, tflow.ToolItem)]
             self.assertEqual(len(tools), 1)
-            self.assertIs(tools[0].status, ToolStatus.MAKING_CALL)
+            self.assertIs(tools[0].status, ToolPhase.MAKING_CALL)
             self.assertNotEqual(tools[0].output, "interrupted")
             self.assertNotIn("Worked for", all_text)  # the turn is still open
 
@@ -2899,7 +3406,7 @@ class ReplayShimmerAndTimingTest(unittest.IsolatedAsyncioTestCase):
             tools = [e.item for e in app._flow_model.entries
                      if isinstance(e.item, tflow.ToolItem)]
             self.assertEqual(len(tools), 1)
-            self.assertIs(tools[0].status, ToolStatus.MAKING_CALL)
+            self.assertIs(tools[0].status, ToolPhase.MAKING_CALL)
             self.assertNotEqual(tools[0].output, "interrupted")
 
 
@@ -3068,6 +3575,134 @@ class PresenterWidthTest(unittest.IsolatedAsyncioTestCase):
             next(color for chars, color in segments if "echo hi" in chars),
             theme.PALETTE["muted"],
         )
+
+
+class StreamingRenderTest(unittest.IsolatedAsyncioTestCase):
+    """A streaming item re-renders only what changed, and paints exactly what
+    a cold render of the whole item would.
+
+    An expanded CoT is the long case: it used to be wrapped end to end on
+    every delta *and* on every shimmer tick, so the CPU a turn burned grew
+    with the length of the text being streamed."""
+
+    _Entry = PresenterWidthTest._Entry
+
+    @staticmethod
+    def _painted(presentation):
+        return (
+            [strip.text for strip in presentation.strips],
+            [(c.starts, c.chrome, c.skip, c.source[1] if c.source else None)
+             for c in presentation.copy],
+        )
+
+    @contextmanager
+    def _rendered_rows(self):
+        """Count the strip rows rendered inside the block (the unit of work a
+        present does: wrapping the text it is asked to draw)."""
+        count = 0
+        render = tflow.render_strips
+
+        def counting(renderable, width):
+            nonlocal count
+            strips = render(renderable, width)
+            count += len(strips)
+            return strips
+
+        with patch.object(tflow, "render_strips", counting):
+            yield lambda: count
+
+    async def test_every_frame_paints_what_a_cold_render_would(self):
+        from xarness.tui.transcript import AssistantItem, Presenter, ThinkingItem
+
+        deltas = [
+            "first line\n", "\n",
+            ("a line long enough to wrap around the width of the terminal "
+             "several times over\n"),
+            "partial", " line", "\n",
+        ]
+        for item in (
+            ThinkingItem(parts=[], expanded=True, started=time.monotonic()),
+            AssistantItem(),
+        ):
+            presenter, entry = Presenter(), self._Entry(item)
+            for delta in deltas:
+                if hasattr(item, "parts"):
+                    item.parts.append(delta)
+                else:
+                    item.append_delta(delta)
+                painted = await presenter.present(entry, 60)
+                cold = await Presenter().present(self._Entry(item), 60)
+                self.assertEqual(
+                    self._painted(painted), self._painted(cold),
+                )
+
+    async def test_a_replaced_cot_body_or_width_rebuilds(self):
+        from xarness.tui.transcript import Presenter, ThinkingItem
+
+        item = ThinkingItem(parts=["a line of reasoning\n" * 20],
+                            expanded=True, started=time.monotonic())
+        presenter, entry = Presenter(), self._Entry(item)
+        await presenter.present(entry, 80)
+        item.parts = ["the text was replaced\n"]  # not an append: no reuse
+        for width in (80, 40, 120):
+            painted = await presenter.present(entry, width)
+            cold = await Presenter().present(self._Entry(item), width)
+            self.assertEqual(self._painted(painted), self._painted(cold))
+
+    async def test_a_cot_delta_renders_only_the_new_lines(self):
+        from xarness.tui.transcript import Presenter, ThinkingItem
+
+        item = ThinkingItem(parts=["a line of reasoning\n" * 200],
+                            expanded=True, started=time.monotonic())
+        presenter, entry = Presenter(), self._Entry(item)
+        await presenter.present(entry, 80)
+        with self._rendered_rows() as rendered:
+            item.parts.append("one more line\n")
+            presentation = await presenter.present(entry, 80)
+        self.assertGreater(len(presentation.strips), 200)  # the whole body
+        self.assertLess(rendered(), 10)  # but only the new line was drawn
+
+    async def test_a_shimmer_tick_renders_only_the_pill(self):
+        from xarness.tui.transcript import Presenter, ThinkingItem
+
+        item = ThinkingItem(parts=["a line of reasoning\n" * 200],
+                            expanded=True, started=time.monotonic())
+        presenter, entry = Presenter(), self._Entry(item)
+        await presenter.present(entry, 80)
+        phases = iter(range(1_000))
+        with self._rendered_rows() as rendered, \
+                patch.object(tflow, "shimmer_now", lambda span: next(phases)):
+            for _ in range(5):
+                await presenter.present(entry, 80)
+        self.assertLessEqual(rendered(), 5)  # one pill row per tick
+
+    async def test_an_answer_delta_renders_only_its_open_tail(self):
+        from xarness.tui.transcript import AssistantItem, Presenter
+
+        item = AssistantItem()
+        item.append_delta("a settled paragraph\n\n" * 100)
+        presenter, entry = Presenter(), self._Entry(item)
+        await presenter.present(entry, 80)
+        with self._rendered_rows() as rendered:
+            item.append_delta("the open tail grows\n")
+            await presenter.present(entry, 80)
+        self.assertLess(rendered(), 10)  # the tail, not the 100 blocks
+
+    async def test_a_tool_tick_does_not_redraw_its_expanded_output(self):
+        from xarness.tui.transcript import Presenter, ToolItem
+
+        item = ToolItem(call_id="c", name="run_bash",
+                        args='{"command": "seq 200"}',
+                        output="output line\n" * 200,
+                        status=ToolPhase.MAKING_CALL, expanded=True)
+        presenter, entry = Presenter(), self._Entry(item)
+        await presenter.present(entry, 80)
+        phases = iter(range(1_000))
+        with self._rendered_rows() as rendered, \
+                patch.object(tflow, "shimmer_now", lambda span: next(phases)):
+            for _ in range(5):
+                await presenter.present(entry, 80)
+        self.assertLessEqual(rendered(), 10)  # the header, not the output
 
 
 class TextSelectionTest(unittest.IsolatedAsyncioTestCase):
@@ -3273,7 +3908,7 @@ class WrappedCopyTest(unittest.IsolatedAsyncioTestCase):
         md = f"Intro\n\n{table}\n\nOutro"
         selected = (await self._select_all(AssistantItem(chunks=[md]))).lstrip("\n")
         self.assertEqual(selected, f"Intro\n{table}\nOutro")
-        for box_ch in "╭╮╰╯├┤│─":
+        for box_ch in "┌┐└┘├┤│─":
             self.assertNotIn(box_ch, selected)
 
     async def test_two_identical_blockquotes_both_copy(self) -> None:
@@ -4035,12 +4670,38 @@ class ShimmerDirectionTest(unittest.TestCase):
         }
         self.assertEqual(colors[0], "#f0f0f0")  # band centre
         self.assertEqual(colors[len(label) - 1], "#101010")  # resting text
-        # Peak is white, not the theme's text color, in every palette.
+
+    def test_peak_contrasts_with_the_pane_in_every_palette(self) -> None:
+        """The sweep peaks at white on a dark theme and at the text ink on a
+        light one (the web UI's --shimmer-peak rule), so the glyph never fades
+        into the background."""
         from xarness import theme
+
+        def luminance(color: str) -> float:
+            value = color.lstrip("#")
+            r, g, b = (int(value[i:i + 2], 16) / 255 for i in (0, 2, 4))
+            return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+        def contrast(first: str, second: str) -> float:
+            a, b = sorted((luminance(first), luminance(second)), reverse=True)
+            return (a + 0.05) / (b + 0.05)
+
         for name in theme.THEMES:
             theme.set_theme(name)
-            self.assertEqual(theme.SHIMMER_PROCESSING[1], "#ffffff")
-            self.assertEqual(theme.SHIMMER_THINKING[1], "#ffffff")
+            palette = theme.PALETTE
+            light = theme.is_light(palette["bg"])
+            expected = palette["text"] if light else "#ffffff"
+            for sweep in (theme.SHIMMER_PROCESSING, theme.SHIMMER_THINKING,
+                          theme.SHIMMER_TITLE):
+                self.assertEqual(sweep[1], expected, name)
+            self.assertGreaterEqual(
+                contrast(expected, palette["bg"]), 7.0, name,
+            )
+            self.assertEqual(
+                theme.SHIMMER_TITLE[0],
+                palette["muted"] if light else palette["text"],
+                name,
+            )
         theme.set_theme(theme.DEFAULT_THEME)
 
 
@@ -4169,7 +4830,8 @@ class RelativeTimeFormatTest(unittest.TestCase):
 
         now = datetime.now(UTC)
         self.assertEqual(relative_time((now - timedelta(days=2)).isoformat()), "2d")
-        self.assertEqual(relative_time((now - timedelta(hours=3)).isoformat()), "3h00m")
+        self.assertEqual(relative_time((now - timedelta(hours=3)).isoformat()), "3h")
+        self.assertEqual(relative_time((now - timedelta(minutes=5)).isoformat()), "5m")
         self.assertEqual(relative_time(None), "?")
 
 

@@ -437,6 +437,10 @@ class RollbackPlan:
     # True for a compaction undo: no messages but the summary are dropped,
     # the turn stays intact, no files are reverted.
     compaction: bool = False
+    # True when the clicked message was a steered one (sent mid-turn, so it
+    # has no checkpoint of its own): the drop started at the opening message
+    # of the turn it landed in instead, so its edits are reversed with it.
+    widened: bool = False
 
 
 class Conversation(BaseModel):
@@ -711,18 +715,31 @@ class Conversation(BaseModel):
         )
         if index is None:
             return None
-        # Revert only closed turns that are being dropped and actually
-        # changed files; their file edits can still be undone. A turn's id
-        # is its opening user message id.
+        widened = False
+        if message.id not in self.turns:
+            # A steered message (sent mid-turn) has no checkpoint of its own:
+            # it landed in the turn that was already open, so its edits belong
+            # to that turn. Drop from the turn's opening message, or the click
+            # would remove the message and leave every file it caused edited.
+            opener = next((
+                i for i in range(index - 1, -1, -1)
+                if self.messages[i].id in self.turns
+            ), None)
+            if opener is not None:
+                index, widened = opener, True
+                message = self.messages[opener]
+        # Revert every closed turn that is being dropped: undo looks at the
+        # turn's own events to decide what it changed, so a turn whose two
+        # snapshots agree (an edit to an ignored file, or a child turn's
+        # edits) still reaches it. A turn's id is its opening user message id.
         revert = [
             message.id for message in reversed(self.messages[index:])
             if (turn := self.turns.get(message.id)) is not None
             and turn.before_tree and turn.after_tree
-            and turn.before_tree != turn.after_tree
         ]
         return RollbackPlan(
             user_text=message.content, revert_turns=revert[::-1], drop_from=index,
-            images=image_refs(message) or None,
+            images=image_refs(message) or None, widened=widened,
         )
 
     def apply_rollback(self, plan: RollbackPlan) -> None:

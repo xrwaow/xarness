@@ -32,7 +32,7 @@ from ..protocol import (
     SessionSummary,
     SessionSummaryChanged,
 )
-from ..util import format_duration, parse_iso, same_path
+from ..util import parse_iso, same_path
 
 # State word per session state, colored with this palette key; states not
 # listed here (saved / not loaded) get no state word. "ask" is a session
@@ -107,17 +107,20 @@ class _RowLayout:
 
 
 def relative_time(iso: str | None) -> str:
-    """Format an ISO timestamp as age from now: 5m / 3h / 12d."""
+    """Format an ISO timestamp as age from now: 45s / 5m / 3h / 12d."""
     updated = parse_iso(iso)
     if updated is None:
         return "?"
     if updated.tzinfo is None:
         updated = updated.replace(tzinfo=UTC)
-    seconds = max(0.0, (datetime.now(UTC) - updated).total_seconds())
-    days, _remainder = divmod(int(seconds), 86400)
-    if days:
-        return f"{days}d"
-    return format_duration(seconds)
+    seconds = int(max(0.0, (datetime.now(UTC) - updated).total_seconds()))
+    if seconds < 60:
+        return f"{seconds}s"
+    minutes = seconds // 60
+    if minutes < 60:
+        return f"{minutes}m"
+    hours = minutes // 60
+    return f"{hours}h" if hours < 24 else f"{hours // 24}d"
 
 
 def innermost_dir(workspace: str | None) -> str:

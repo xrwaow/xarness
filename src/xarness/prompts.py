@@ -52,7 +52,7 @@ def system_prompt(
     lines = [
         (
             "You are a coding agent working in a container with the user's "
-            "project mounted at /workspace."
+            f"project mounted at {sandbox.tool_root}."
         )
         if container else (
             "You are a coding agent working directly in the user's project "
@@ -63,13 +63,21 @@ def system_prompt(
         "Environment",
     ]
     if container:
-        lines.append(
-            "- /tmp is the workspace's scratch space on the host (shared with "
-            "the shell, never the host's own /tmp); the host home and the "
-            "rest of the host filesystem are not mounted. /cache is the "
-            "exception: shared, writable toolchain state (uv, pip, cargo, "
-            "npm caches) that persists across sessions."
-        )
+        if sandbox.host_toolchain:
+            lines.append(
+                "- The workspace and the host's toolchain directories are "
+                "mounted at their real host paths, so builds, installs and "
+                "`.venv` are shared with the host; /cache holds the "
+                "sandbox's own pip/npm caches, /tmp the workspace scratch."
+            )
+        else:
+            lines.append(
+                "- /tmp is the workspace's scratch space on the host (shared "
+                "with the shell, never the host's own /tmp); the host home "
+                "and the rest of the host filesystem are not mounted. /cache "
+                "is the exception: shared, writable toolchain state (uv, pip, "
+                "cargo, npm caches) that persists across sessions."
+            )
     else:
         lines.append("- No container: tools run directly on the host.")
     lines.append(
@@ -112,7 +120,7 @@ def system_prompt(
                 "cached packages and index data are available."
             )
     if sandbox.uses_project_venv():
-        if container:
+        if container and not sandbox.host_toolchain:
             lines.append(
                 "- Python: `.venv` is the sandbox's uv-managed environment "
                 "(not the host's) and `uv.lock` is read-only; use "
@@ -124,11 +132,18 @@ def system_prompt(
                 "`uv run <cmd>` or `.venv/bin/python`."
             )
     if container and (sandbox.workspace / "Cargo.toml").is_file():
-        lines.append(
-            "- Cargo: builds use `target-sandbox/`, which is not tracked; "
-            "the user's `target/` is untouched. `Cargo.lock` is not tracked "
-            "either."
-        )
+        if sandbox.host_toolchain:
+            lines.append(
+                "- Cargo: builds use the host's `./target` and `~/.cargo` "
+                "(shared with the user's own builds). `Cargo.lock` is not "
+                "tracked."
+            )
+        else:
+            lines.append(
+                "- Cargo: builds use `target-sandbox/`, which is not tracked; "
+                "the user's `target/` is untouched. `Cargo.lock` is not "
+                "tracked either."
+            )
     # Nothing can change in READ mode, so git/undo facts only matter when
     # editing is possible.
     if shell and mode != "plan":

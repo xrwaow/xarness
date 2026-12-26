@@ -18,14 +18,14 @@ class MarkdownHeadingTest(unittest.TestCase):
     def test_h1_is_left_aligned_with_a_blank_line_above(self) -> None:
         rows = _render("Intro\n\n# Title\n\nbody\n")
 
-        index = rows.index("Title")
+        index = rows.index("# Title")
         self.assertEqual(rows[index - 1], "")
         self.assertFalse(rows[index].startswith(" "))
 
     def test_leading_heading_gets_no_top_padding(self) -> None:
         rows = _render("# Title\n\nbody\n")
 
-        self.assertEqual(rows[0], "Title")
+        self.assertEqual(rows[0], "# Title")
 
     def test_heading_opening_a_later_chunk_gets_top_padding(self) -> None:
         rows = [
@@ -35,18 +35,50 @@ class MarkdownHeadingTest(unittest.TestCase):
         ]
 
         self.assertEqual(rows[0], "")
-        self.assertEqual(rows[1], "Title")
+        self.assertEqual(rows[1], "# Title")
 
-    def test_every_heading_level_gets_top_padding_after_content(self) -> None:
+    def test_every_heading_level_prints_its_hashes_and_gets_top_padding(
+        self,
+    ) -> None:
         markdown = "intro\n\n" + "\n\n".join(
             f"{'#' * level} Level {level}" for level in range(1, 7)
         )
         rows = _render(markdown)
 
         for level in range(1, 7):
-            index = rows.index(f"Level {level}")
+            index = rows.index(f"{'#' * level} Level {level}")
             self.assertEqual(rows[index - 1], "")
             self.assertFalse(rows[index].startswith(" "))
+
+    def test_heading_hashes_keep_the_heading_color_and_bold(self) -> None:
+        from contextlib import contextmanager
+
+        from textual.app import App, active_app
+
+        @contextmanager
+        def active():
+            token = active_app.set(App())
+            try:
+                yield
+            finally:
+                active_app.reset(token)
+
+        with active():
+            strips, _ = transcript._settled_tagged("### Sub\n", 60)
+        row = strips[0]
+        hashes = [seg for seg in row if "#" in seg.text]
+        words = [seg for seg in row if "Sub" in seg.text]
+        self.assertTrue(hashes and words)
+        self.assertEqual(
+            [str(seg.style) for seg in hashes],
+            [str(seg.style) for seg in words],
+        )
+        self.assertIn("bold", str(hashes[0].style))
+        from xarness import theme
+        self.assertEqual(
+            hashes[0].style.color.get_truecolor().hex.lower(),
+            theme.PALETTE["status"].lower(),
+        )
 
 
 class MarkdownTableTest(unittest.TestCase):
@@ -58,8 +90,8 @@ class MarkdownTableTest(unittest.TestCase):
             "| b    | str  |\n"
         )
 
-        self.assertTrue(rows[0].startswith("╭"))
-        self.assertTrue(rows[-1].startswith("╰"))
+        self.assertTrue(rows[0].startswith("┌"))
+        self.assertTrue(rows[-1].startswith("└"))
         # Header separator between the header and the body rows.
         self.assertTrue(any(row.startswith("├") for row in rows))
         # Every row line is boxed: vertical border on both edges.
@@ -85,13 +117,13 @@ class MarkdownTableTest(unittest.TestCase):
             )[0]
         ]
         table_rows = [
-            row for row in rows if row.startswith(("╭", "│", "├", "╰"))
+            row for row in rows if row.startswith(("┌", "│", "├", "└"))
         ]
         self.assertTrue(table_rows)
         for row in table_rows:
             self.assertEqual(len(row), width)
             self.assertEqual(row[-1], " ")
-            self.assertIn(row.rstrip()[-1], "│╮╯┤")
+            self.assertIn(row.rstrip()[-1], "│┐┘┤")
 
     def test_every_body_row_is_separated_by_a_line(self) -> None:
         rows = _render(
@@ -116,7 +148,7 @@ class MarkdownTableTest(unittest.TestCase):
             "Outro\n"
         )
 
-        table = [row for row in rows if row.startswith(("╭", "│", "├", "╰"))]
+        table = [row for row in rows if row.startswith(("┌", "│", "├", "└"))]
         self.assertEqual(len(table), 5)
         self.assertIn("Intro", rows)
         self.assertIn("Outro", rows)
@@ -136,7 +168,7 @@ class MarkdownTableTest(unittest.TestCase):
         # be dropped.
         content = "".join(
             ch for ch in drawn
-            if not ch.isspace() and ch not in "╭╮╰╯├┤┬┴┼─│"
+            if not ch.isspace() and ch not in "┌┐└┘├┤┬┴┼─│"
         )
         # Column-width wrapping interleaves cells across lines, so compare
         # the characters as a multiset rather than a contiguous string.
@@ -153,7 +185,7 @@ class MarkdownTableTest(unittest.TestCase):
             width=30,
         )
 
-        self.assertTrue(rows[0].startswith("╭"))
-        self.assertTrue(rows[-1].startswith("╰"))
+        self.assertTrue(rows[0].startswith("┌"))
+        self.assertTrue(rows[-1].startswith("└"))
         wrapped = " ".join(" ".join(row.strip("│ ").split()) for row in rows)
         self.assertIn("a long note that should wrap across lines", wrapped)

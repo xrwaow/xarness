@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import json
+import subprocess
 import time
 from typing import Any
 from unittest import mock
@@ -221,7 +222,7 @@ def test_history_replaced_keeps_live_partial_round(tmp_path) -> None:
         session.subscribe()
         session.partial_round.content = "before"
         assert session.snapshot().partial_round.content == "before"
-        session._commit_history('rollback')
+        session._commit_history(protocol.RollbackOutcome())
         assert session.snapshot().partial_round.content == "before"
 
     asyncio.run(go())
@@ -369,8 +370,7 @@ def _blocking_session(tmp_path, started: asyncio.Event) -> Session:
 def _tracked_workspace(tmp_path) -> WorkspaceState:
     """A workspace state whose snapshots are faked by the caller."""
     return WorkspaceState(
-        root=tmp_path, git_dir=tmp_path,
-        baseline_tree="a" * 40, head_tree="a" * 40,
+        root=tmp_path, git_dir=tmp_path, baseline_tree="a" * 40,
     )
 
 
@@ -831,9 +831,10 @@ def test_compaction_emits_typed_outcome_event(tmp_path) -> None:
             events.append(queue.get_nowait())
         done = [e for e in events if isinstance(e, protocol.HistoryReplaced)]
         assert len(done) == 1, done
-        assert done[0].reason == "compaction"
-        assert (done[0].before_tokens, done[0].after_tokens) == (100, 30)
-        assert done[0].automatic is False
+        outcome = done[0].outcome
+        assert isinstance(outcome, protocol.CompactionOutcome)
+        assert (outcome.before_tokens, outcome.after_tokens) == (100, 30)
+        assert outcome.automatic is False
 
     asyncio.run(go())
 
@@ -854,9 +855,11 @@ def test_undo_emits_typed_rollback_event(tmp_path) -> None:
             events.append(queue.get_nowait())
         applied = [e for e in events if isinstance(e, protocol.HistoryReplaced)]
         assert len(applied) == 1, applied
-        assert applied[0].resend is False
-        assert applied[0].scope == "last turn"
-        assert applied[0].note == "no_tracking"
+        outcome = applied[0].outcome
+        assert isinstance(outcome, protocol.RollbackOutcome)
+        assert outcome.resend is False
+        assert outcome.scope == "last turn"
+        assert outcome.note == "no_tracking"
 
     asyncio.run(go())
 
@@ -1731,6 +1734,173 @@ def test_mutating_tool_and_turn_end_emit_diff_changed(tmp_path, monkeypatch) -> 
     asyncio.run(go())
 
 
+def test_undo_leaves_an_ignored_path_as_it_is(tmp_path, monkeypatch) -> None:
+    """edit_file on an ignored path (dist/) is a real pending row, but its
+    content never enters a snapshot: /undo leaves it alone and says so instead
+    of refusing the undo as a conflict or claiming it reverted edits."""
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+
+    async def go():
+        ws = tmp_path / "ws"
+
+        @tool("edit_file", "edit a file", _NoArgs)
+        async def edit(args) -> ToolResult:
+            (ws / "dist").mkdir(parents=True, exist_ok=True)
+            (ws / "dist" / "bundle.js").write_text("built\n")
+            return ToolResult(content="ok")
+
+        registry = ToolRegistry()
+        registry.register(edit)
+        session, state = await _tracked_session(
+            tmp_path,
+            [_tool_round(path="dist/bundle.js"), _round("done")],
+            registry,
+        )
+        session.subscribe()
+        await session.execute(SendMessage(text="hi"))
+        await wait_idle(session)
+        assert (ws / "dist" / "bundle.js").read_text() == "built\n"
+        rows = (await session.diff_info(None)).files
+        assert [(r.path, r.kind) for r in rows] == [("dist/bundle.js", "mine")]
+
+        queue = session.subscribe()[1]
+        user = session.conversation.messages[0]
+        await session.execute(Rollback(message_id=user.id))
+        events = []
+        while not queue.empty():
+            events.append(queue.get_nowait())
+
+        assert (ws / "dist" / "bundle.js").read_text() == "built\n"
+        notices = [e.text for e in events if isinstance(e, protocol.Notice)]
+        assert any("dist/bundle.js" in text and "left as they are" in text
+                   for text in notices), notices
+        applied = [e for e in events if isinstance(e, protocol.HistoryReplaced)]
+        assert applied and applied[0].outcome.note == "no_edits"
+        # The edit is still pending, so its event is kept (not acknowledged).
+        assert [event.turn for event in state.events] == [user.id]
+        rows = (await session.diff_info(None)).files
+        assert [(r.path, r.kind) for r in rows] == [("dist/bundle.js", "mine")]
+
+    asyncio.run(go())
+
+
+def test_the_rebaseline_notice_reaches_only_the_first_attach(tmp_path) -> None:
+    """A session over a re-baselined workspace tells the first attaching
+    client once; a later reconnect does not repeat stale news."""
+    async def go():
+        ws = tmp_path / "ws"
+        ws.mkdir()
+        state = await open_workspace(ws, persist=False)
+        assert state is not None
+        state.reset_reason = "stale_baseline"
+        session = Session(
+            name="test", workspace=ws, profile=PROFILE, profile_name="test",
+            api_key="key", client=FakeClient([]), workspace_state=state,
+        )
+        assert state.reset_reason is None  # consumed by the session
+
+        _, first = session.subscribe()
+        _, second = session.subscribe()
+
+        assert isinstance(first.get_nowait(), protocol.Notice)
+        assert first.empty()
+        assert second.empty()
+
+    asyncio.run(go())
+
+
+def test_prompt_git_fact_follows_the_shim(tmp_path) -> None:
+    """The prompt's git line describes what the shell can actually do: the
+    read-only shim is only installed when tracking is on, so a session with
+    no tracking must not be told git is read-only."""
+    from xarness.config import SandboxSettings
+    from xarness.sandbox import SandboxConfig, SandboxRuntime
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    untracked = SandboxRuntime.make(
+        ws, SandboxSettings(use_sandbox=False), None, name="off",
+    )
+    session = Session(
+        name="t", workspace=ws, profile=PROFILE, profile_name="test",
+        api_key="key", client=FakeClient([]), sandbox=untracked,
+        workspace_state=None,
+    )
+    assert "git is read-write in the shell" in session.system_prompt
+
+    # A tracked workspace gets the shim; the prompt matches it.
+    shimmed = SandboxConfig(workspace=ws, use_sandbox=False, git_shim=True)
+    session.sandbox = SandboxRuntime(
+        config=shimmed, name="off", settings=SandboxSettings(use_sandbox=False),
+    )
+    session._refresh_system_prompt()
+    assert "git in the shell is read-only" in session.system_prompt
+
+
+def test_a_cancelled_tool_call_still_records_its_write(tmp_path, monkeypatch) -> None:
+    """The write landed before the cancel did, so the call still logs its
+    event: with no event the turn had no paths to reverse, and /undo claimed
+    "file edits reverted" without touching a byte."""
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+
+    async def go():
+        ws = tmp_path / "ws"
+        registry, started, _release = _blocking_edit(ws)
+        session, state = await _tracked_session(
+            tmp_path, [_tool_round()], registry, files={"a.txt": "base\n"},
+        )
+        await session.execute(SendMessage(text="hi"))
+        await asyncio.wait_for(started.wait(), 5)
+        await session.execute(Cancel())
+        await wait_idle(session)
+
+        assert [event.paths for event in state.events] == [("a.txt",)]
+        user = session.conversation.messages[0]
+        assert (await session._revert_changes([user.id])).turns == [user.id]
+        assert (ws / "a.txt").read_text() == "base\n"
+
+    asyncio.run(go())
+
+
+def test_a_rollback_pushes_the_refreshed_diff(tmp_path, monkeypatch) -> None:
+    """Undo moves files, so the host's workspace refresh is nudged as it is
+    after /accept and /reject: without it the counters keep the numbers from
+    before the undo."""
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+
+    async def go():
+        @tool("edit_file", "edit a file", _NoArgs)
+        async def edit(args) -> ToolResult:
+            (tmp_path / "ws" / "a.txt").write_text("agent\n")
+            return ToolResult(content="ok")
+
+        registry = ToolRegistry()
+        registry.register(edit)
+        session, _info = await _tracked_session(
+            tmp_path, [_tool_round(), _round("done")], registry,
+            files={"a.txt": "base\n"},
+        )
+        _, queue = session.subscribe()
+        await session.execute(SendMessage(text="hi"))
+        await wait_idle(session)
+
+        user = session.conversation.messages[0]
+        await session.execute(Rollback(message_id=user.id))
+        summaries: list = []
+        for _ in range(100):
+            while not queue.empty():
+                event = queue.get_nowait()
+                if isinstance(event, protocol.DiffChanged):
+                    summaries.append(event.summary)
+            if any(not summary.files for summary in summaries):
+                break
+            await asyncio.sleep(0.02)
+        assert any(not summary.files for summary in summaries), summaries
+        assert (tmp_path / "ws" / "a.txt").read_text() == "base\n"
+
+    asyncio.run(go())
+
+
 def test_diff_info_path_snapshots_workspace_once(tmp_path, monkeypatch) -> None:
     """`/diff <path>` needs the stat rows and the text; both must share a
     single workspace snapshot instead of running two full snapshots."""
@@ -2000,7 +2170,7 @@ def test_compaction_keeps_open_turn_attribution_and_undo(tmp_path, monkeypatch) 
 
         with mock.patch.object(compaction_mod, "summarize", fake_summarize):
             await session.compact()
-        assert session._open_turn_before() is not None
+        assert session.conversation.open_turn.before_tree is not None
 
         (tmp_path / "ws" / "b.txt").write_text("later edit\n")
         stat = await session.diff_info(None)
@@ -2268,7 +2438,7 @@ def test_load_starts_watermark_at_end_and_closes_crashed_turns(tmp_path) -> None
             conversation=session.conversation,
             profile="test", workspace=str(tmp_path),
         )
-        loaded = Session.load(
+        loaded = await Session.load(
             "test", parts=_parts(tmp_path), state=stored,
         )
         # The watermark starts "everything persisted": the first write must
@@ -2279,6 +2449,51 @@ def test_load_starts_watermark_at_end_and_closes_crashed_turns(tmp_path) -> None
         # tracking" sentinel, so it never looks open again.
         assert all(t.after_tree == ""
                    for t in loaded.conversation.turns.values())
+
+    asyncio.run(go())
+
+
+def test_load_untracks_a_turn_whose_checkpoint_trees_are_gone(tmp_path) -> None:
+    """A checkpoint's trees live in the store that wrote them. When the store
+    no longer holds them (the workspace became a repo, or its objects were
+    pruned), the turn loads untracked — so /undo skips it instead of reading
+    a dead object."""
+    async def go():
+        from dataclasses import replace
+
+        ws = tmp_path / "ws"
+        ws.mkdir()
+        (ws / "a.txt").write_text("one\n")
+        state = await open_workspace(ws, persist=False)
+        assert state is not None
+        before = state.baseline_tree
+        (ws / "a.txt").write_text("two\n")
+        after = await state.refresh()
+
+        session = make_session([], ws)
+        user = session.conversation.add(user_message("edit"))
+        session.conversation.begin_turn(user, before, baseline_tree=before)
+        session.conversation.turns[user.id].after_tree = after
+        stored = session_store.StoredSession(
+            conversation=session.conversation,
+            profile="test", workspace=str(ws),
+        )
+        # git init puts the store the trees live in out of reach: the next
+        # open tracks the repo, whose store has never seen them.
+        await asyncio.to_thread(subprocess.run, ["git", "init", "-q"], cwd=ws, check=True)
+        repo_state = await open_workspace(ws, persist=False)
+        assert repo_state is not None and not repo_state.external
+
+        loaded = await Session.load(
+            "test", parts=replace(_parts(ws), workspace_state=repo_state),
+            state=stored,
+        )
+        turn = loaded.conversation.turns[user.id]
+        assert (turn.before_tree, turn.after_tree, turn.baseline_tree) == (
+            None, "", "",
+        )
+        # No tracking means no revert: the turn is a clean no-op for /undo.
+        assert (await loaded._revert_changes([user.id])).turns == []
 
     asyncio.run(go())
 
@@ -2299,7 +2514,7 @@ def test_view_state_is_saved_with_the_session(tmp_path) -> None:
         stored = session_store.load_state("test")
         assert stored.view.diff_scope == "mine"
 
-        loaded = Session.load("test", parts=_parts(tmp_path), state=stored)
+        loaded = await Session.load("test", parts=_parts(tmp_path), state=stored)
         assert loaded.status().view.diff_scope == "mine"
 
     asyncio.run(go())
@@ -2313,6 +2528,39 @@ def _parts(tmp_path):
         api_key="key", config_path=None,
         sandbox=SandboxRuntime(), workspace_state=None, tool_output_limit=None,
     )
+
+
+def test_session_parts_build_forwards_every_field() -> None:
+    """``build`` passes ``Session``'s arguments by name instead of splatting
+    the dataclass, so the field list is spelled out twice: a new field that
+    nobody adds to ``build`` would silently fall back to ``Session``'s
+    default, and one whose name stops matching ``Session`` would be a
+    ``TypeError`` at the first session built. Both halves are checked here."""
+    import inspect
+    from dataclasses import fields
+
+    from xarness import session as session_mod
+    from xarness.session import SessionParts
+
+    names = {f.name for f in fields(SessionParts)}
+    accepted = set(inspect.signature(session_mod.Session).parameters)
+    assert names <= accepted, sorted(names - accepted)
+
+    sentinel = object()
+    parts = SessionParts(**{name: sentinel for name in names})
+    seen: dict[str, Any] = {}
+
+    class Recorder:
+        def __init__(self, **kwargs: Any) -> None:
+            seen.update(kwargs)
+
+    with mock.patch.object(session_mod, "Session", Recorder):
+        parts.build("s1", mode="plan", conversation="c")
+
+    assert not names - set(seen), sorted(names - set(seen))
+    assert all(seen[name] is sentinel for name in names)
+    assert seen["name"] == "s1"
+    assert (seen["mode"], seen["conversation"]) == ("plan", "c")
 
 
 def test_repair_inserts_synthetic_result_next_to_its_call() -> None:

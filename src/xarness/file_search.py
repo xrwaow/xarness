@@ -222,7 +222,9 @@ def _grep(
             break
         scanned += 1
         try:
-            info = (root / rel).stat()
+            # lstat: a symlink is never followed out of the workspace (the
+            # same rule ignored_diff and the snapshot scan apply).
+            info = os.lstat(root / rel)
             if not stat.S_ISREG(info.st_mode) or info.st_size > _GREP_FILE_BYTES:
                 continue
             data = (root / rel).read_bytes()

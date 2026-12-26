@@ -21,7 +21,8 @@
   --diff-hunk: #5ac1fe;
   --diff-meta: #8a8986;
   --shimmer-peak: #ffffff;
-  --font-prose: "Univers LT Std", system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --shimmer-title-base: var(--text);
+  --font-prose: "Adwaita Sans", "Univers LT Std", system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
   --font-mono: "TX-02", "Ioskeley Mono", monospace;
   --radius: 3px;
   --radius-sm: 2px;
@@ -64,7 +65,11 @@
     --diff-del-bg: #ffebe9;
     --diff-hunk: #4a6fe0;
     --diff-meta: #6b6c72;
-    --shimmer-peak: #ffffff;
+    /* White is the page itself on a light theme (1.04:1), so a white peak
+       erases the glyphs into a moving gap. The peak goes to full text ink
+       instead (16.3:1), the mirror of dark's muted -> white (5.4:1 -> 18.7:1). */
+    --shimmer-peak: var(--text);
+    --shimmer-title-base: var(--muted);
     --shape-stroke: var(--text);
   }
 }
@@ -92,6 +97,7 @@
   --diff-hunk: #5ac1fe;
   --diff-meta: #8a8986;
   --shimmer-peak: #ffffff;
+  --shimmer-title-base: var(--text);
   --shape-stroke: var(--border);
 }
 
@@ -117,7 +123,36 @@
   --diff-del-bg: #ffebe9;
   --diff-hunk: #4a6fe0;
   --diff-meta: #6b6c72;
-  --shimmer-peak: #ffffff;
+  --shimmer-peak: var(--text);
+  --shimmer-title-base: var(--muted);
+  --shape-stroke: var(--text);
+}
+
+:root[data-theme="carbonfox-white"] {
+  --bg: #ffffff;
+  --surface: #f4f4f4;
+  --border: #dcdcdc;
+  --text: #161616;
+  --muted: #6f6f6f;
+  --user: #198038;
+  --reasoning: #6f6f6f;
+  --accent: #6929c4;
+  --accent2: #007d79;
+  --status: #0043ce;
+  --error: #9f1853;
+  --success: #198038;
+  --warning: #007d79;
+  --highlight: #161616;
+  --cursor: #6929c4;
+  --sidebar-bg: color-mix(in srgb, var(--bg) 45%, var(--surface));
+  --diff-add: #198038;
+  --diff-add-bg: #defbe6;
+  --diff-del: #9f1853;
+  --diff-del-bg: #fff1f1;
+  --diff-hunk: #0043ce;
+  --diff-meta: #6f6f6f;
+  --shimmer-peak: var(--text);
+  --shimmer-title-base: var(--muted);
   --shape-stroke: var(--text);
 }
 * { box-sizing: border-box; }
@@ -373,14 +408,35 @@ button { cursor: pointer; touch-action: manipulation; }
   gap: 2px;
   width: 100%;
   min-height: 44px;
-  padding: 7px 8px;
+  padding: 0;
   background: transparent;
   border: 0;
   border-radius: 7px;
   text-align: left;
   transition: background 120ms ease, color 120ms ease;
 }
-.session-row:hover, .session-row:focus-visible { background: color-mix(in srgb, var(--surface) 80%, transparent); outline: none; }
+.session-row:hover, .session-row:focus-within { background: color-mix(in srgb, var(--surface) 80%, transparent); }
+/* The row holds two sibling buttons (open + subagent toggle); the open one
+   fills the row (its padding included, so the whole box stays one touch
+   target) and carries the keyboard focus. The highlight stays on the row box,
+   so focus looks exactly as it did when the row itself was the control. */
+.session-open {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  width: 100%;
+  padding: 7px 8px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.session-open:focus-visible { outline: none; }
+/* Room for the toggle, which sits in the meta line's right end. */
+.session-row.has-subagents .session-meta { padding-right: 36px; }
 .session-row:active { background: color-mix(in srgb, var(--surface) 70%, var(--border)); }
 .session-row[aria-current="true"] {
   background: color-mix(in srgb, var(--accent) 11%, var(--surface));
@@ -445,13 +501,16 @@ button { cursor: pointer; touch-action: manipulation; }
 .session-meta .ws { overflow: hidden; text-overflow: ellipsis; opacity: 0.85; }
 .session-meta .age { flex: 0 0 auto; font-variant-numeric: tabular-nums; opacity: 0.85; }
 
-/* Subagent toggle chip on a parent session row */
+/* Subagent toggle chip on a parent session row: a sibling of the open button,
+   pinned to the meta line's right end (the row is its containing block). */
 .session-sub-toggle {
   flex: 0 0 auto;
   display: inline-flex;
   align-items: center;
   gap: 3px;
-  margin-left: auto;
+  position: absolute;
+  right: 8px;
+  bottom: 7px;
   padding: 0 5px;
   min-height: 17px;
   border: 0;
@@ -490,9 +549,9 @@ button { cursor: pointer; touch-action: manipulation; }
 /* Vertical rail connecting parent to children; stops cleanly at the last child */
 .session-child {
   min-height: 30px;
-  padding: 5px 8px 5px 8px;
   border-radius: 6px;
 }
+.session-child > .session-open { padding: 5px 8px; }
 .session-child::before {
   content: '';
   position: absolute;
@@ -583,6 +642,8 @@ button { cursor: pointer; touch-action: manipulation; }
   --log-top: calc(var(--top-h) + 6px);
   position: absolute; top: var(--log-top); right: 0; bottom: 0; left: 0;
   overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain;
+  /* the copy chip asks the log's width, not the window's: the panel moves it */
+  container-type: inline-size;
   padding: 0 var(--gutter) calc(var(--composer-h, 0px) + 4px);
   scrollbar-color: var(--border) transparent; scrollbar-width: thin;
 }
@@ -605,8 +666,26 @@ button { cursor: pointer; touch-action: manipulation; }
 .item-user .undo:hover { text-decoration: underline; }
 .item-user.armed .undo { display: block; }
 .chip { display: inline-block; padding: 0 4px; margin: 0 1px; border-radius: var(--radius-sm); background: var(--border); color: var(--muted); font-family: var(--font-mono); font-size: 0.85em; }
-.item-answer .body { display: flex; align-items: flex-start; min-width: 0; }
+.item-answer { display: flex; align-items: flex-start; }
+.item-answer .body { display: flex; flex: 1; align-items: flex-start; min-width: 0; }
 .item-answer .prose { flex: 1; min-width: 0; }
+/* The copy chip rides a zero-width sticky box at the end of the message row, so
+   it pins to the top of the log while a long message is hovered and scrolled
+   without taking room from the prose. Where the log leaves a margin it hangs
+   there — in the article's own right padding, which keeps the message's hover
+   box over the gap, and hidden by opacity alone so it stays hit-testable and
+   the pointer can cross to it or come in from the margin. Else: the corner. */
+.md-tools { position: sticky; top: 0; z-index: 4; flex: 0 0 0; }
+.md-copy { position: absolute; top: 2px; right: 0; min-height: 24px; padding: 0 8px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg); color: var(--muted); font-family: var(--font-mono); font-size: 10.5px; line-height: 1; white-space: nowrap; opacity: 0; transition: opacity 120ms ease 90ms, color 120ms ease, border-color 120ms ease; }
+.md-copy[hidden] { display: none; }
+@container (min-width: 1024px) {
+  .log > .item.item-answer { max-width: calc(var(--col) + 88px); padding-right: 88px; }
+  .md-copy { right: auto; left: 8px; max-width: calc(50vw - 430px); overflow: hidden; text-overflow: ellipsis; }
+}
+/* hidden but still tabbable; the 90ms delay lets the pointer cross the gap */
+.item-answer:hover .md-copy, .item-answer:focus-within .md-copy, .md-copy:hover { opacity: 1; transition-delay: 0s; }
+.md-copy:hover { color: var(--text); border-color: var(--muted); }
+.md-copy.copied { color: var(--success); border-color: var(--success); }
 .prose { overflow-wrap: anywhere; }
 .prose > :first-child { margin-top: 0; }
 .prose > :last-child { margin-bottom: 0; }
@@ -616,6 +695,7 @@ button { cursor: pointer; touch-action: manipulation; }
 .prose h2 { font-size: 1.08em; }
 .prose ul, .prose ol { margin: 0.2em 0 0.7em; padding-left: 1.4em; }
 .prose li { margin: 0.15em 0; }
+.prose li > ul, .prose li > ol { margin: 0.15em 0 0; }
 .prose blockquote { margin: 0.5em 0; padding-left: 12px; border-left: 2px solid var(--border); color: var(--muted); }
 .prose hr { border: 0; border-top: 1px solid var(--border); margin: 1em 0; }
 .prose a { color: var(--status); text-decoration: underline; text-underline-offset: 2px; }
@@ -639,14 +719,18 @@ pre.md-code { margin: 0.6em 0; padding: 0; overflow-x: auto; font-family: var(--
 :is(.md-code, .dv-code) .tok-pseudo { font-style: italic; }
 :is(.md-code, .dv-code) .tok-constant { color: var(--error); }
 :is(.md-code, .dv-code) .tok-tag { color: var(--accent); font-weight: 600; }
-.prose .table-wrap { margin: 0.7em 0; max-width: 100%; overflow-x: auto; overscroll-behavior-x: contain; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); -webkit-overflow-scrolling: touch; }
-.prose .md-table { border-collapse: collapse; min-width: 100%; font-size: 13px; line-height: 1.45; }
-.prose .md-table th, .prose .md-table td { padding: 7px 10px; text-align: left; vertical-align: top; border-bottom: 1px solid var(--border); border-right: 1px solid var(--border); }
+/* Tables: roomy cells, columns sized by their content (a cell wraps at spaces
+   only — never mid-word), row and column lines for separation, and a wide
+   table scrolls inside its wrapper. */
+.prose .table-wrap { margin: 0.9em 0; max-width: 100%; overflow-x: auto; overscroll-behavior-x: contain; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); -webkit-overflow-scrolling: touch; }
+.prose .md-table { width: 100%; border-collapse: collapse; font-size: 13px; line-height: 1.55; font-variant-numeric: tabular-nums; }
+.prose .md-table th, .prose .md-table td { padding: 10px 15px; text-align: left; vertical-align: top; white-space: normal; overflow-wrap: normal; word-break: normal; border-bottom: 1px solid var(--border); border-right: 1px solid var(--border); }
 .prose .md-table th:last-child, .prose .md-table td:last-child { border-right: 0; }
+.prose .md-table th { padding: 9px 15px; background: color-mix(in srgb, var(--bg) 45%, transparent); color: var(--muted); font-family: var(--font-mono); font-size: 10.5px; font-weight: 600; letter-spacing: 0.07em; text-transform: uppercase; }
 .prose .md-table tbody tr:last-child td { border-bottom: 0; }
-.prose .md-table th { background: var(--bg); color: var(--muted); font-family: var(--font-mono); font-size: 10.5px; font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; white-space: nowrap; }
-.prose .md-table tbody tr:nth-child(even) { background: color-mix(in srgb, var(--bg) 55%, transparent); }
-.prose .md-table .align-right { text-align: right; font-variant-numeric: tabular-nums; }
+.prose .md-table tbody tr { transition: background 120ms ease; }
+.prose .md-table tbody tr:hover { background: color-mix(in srgb, var(--border) 28%, transparent); }
+.prose .md-table .align-right { text-align: right; }
 .prose .md-table .align-center { text-align: center; }
 .md-live { white-space: pre-wrap; overflow-wrap: anywhere; font-family: var(--font-prose); }
 /* prose that hands over to an activity block: the trailing gap of the last
@@ -690,6 +774,15 @@ pre.md-code { margin: 0.6em 0; padding: 0; overflow-x: auto; font-family: var(--
   font-family: var(--font-prose);
   font-size: 13.5px;
   line-height: 1.55;
+}
+/* a finished thought renders as markdown in the prose face, capped like the
+   streaming tail it replaces */
+.md-thought {
+  max-height: min(50dvh, 32em);
+  overflow: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border) transparent;
+  -webkit-overflow-scrolling: touch;
 }
 .tool-args { white-space: pre-wrap; overflow-wrap: anywhere; color: var(--muted); }
 .tool-error { color: var(--error); }
@@ -782,6 +875,17 @@ pre.md-code { margin: 0.6em 0; padding: 0; overflow-x: auto; font-family: var(--
 .activity-head:focus-visible { background: var(--surface); }
 .activity-copy { grid-area: copy; position: relative; display: flex; align-self: stretch; flex-direction: column; min-width: 0; }
 .activity-title { color: var(--text); font-family: var(--font-mono); font-size: 12px; font-weight: 600; line-height: 1.35; white-space: normal; overflow-wrap: anywhere; }
+/* The title ends on whatever is happening right now — `Thinking`, `Writing
+   edit`, `Running bash`, or the pending `Processing` — and that one piece sits
+   in its own inline span so it can shimmer. The `, ` before it, a solo tool's
+   argument detail and the pending elapsed/hint are plain title text. */
+.title-live[hidden], .title-live-sep[hidden], .title-live-detail[hidden],
+.pending-elapsed[hidden], .pending-hint[hidden], .activity-title-text[hidden] { display: none; }
+/* In the title the sweep runs from the title's own colour up to the peak on
+   dark (resting the same colour as the summary around it). On light there is
+   no colour brighter than the page, so the live word rests dimmed and the
+   peak inks it up to the summary's own colour instead. */
+.activity-title .title-live { --shimmer-base: var(--shimmer-title-base); }
 .activity-title .activity-shape { margin-left: 6px; vertical-align: -1px; }
 .activity-shapes { grid-area: shapes; display: flex; flex-wrap: wrap; align-items: center; gap: 2px 3px; margin-top: 3px; min-width: 0; }
 .activity-shapes[hidden] { display: none; }
@@ -796,7 +900,6 @@ pre.md-code { margin: 0.6em 0; padding: 0; overflow-x: auto; font-family: var(--
 .activity-usage[hidden] { display: none; }
 .activity-time { padding-top: 1px; color: var(--muted); font-family: var(--font-mono); font-size: 10px; letter-spacing: 0.02em; font-variant-numeric: tabular-nums; white-space: nowrap; text-align: right; }
 .activity-time[hidden] { display: none; }
-.activity-time[data-state="failed"] { color: var(--error); }
 
 .shape { display: inline-block; width: 12px; height: 12px; flex: 0 0 auto; overflow: visible; }
 .shape-thinking { color: var(--status); }
@@ -822,9 +925,9 @@ pre.md-code { margin: 0.6em 0; padding: 0; overflow-x: auto; font-family: var(--
 .activity-row:only-child::before { bottom: calc(100% - var(--activity-line-top)); }
 /* when a live tail follows, the rail does not stop at the last shape: the row's
    stroke falls to the panel edge and the tail picks it up with no gap */
-.activity.live:has(> .activity-preview:not([hidden])) .activity-row:last-child::before { bottom: 0; }
-.activity.live:has(> .activity-preview:not([hidden])) .activity-row:last-child .activity-row-body { margin-bottom: 0; }
-.activity.live:has(> .activity-preview:not([hidden])) .activity-panel + .activity-preview { margin-top: 0; padding-top: 8px; }
+.activity:is(.live, .waiting):has(> .activity-preview:not([hidden])) .activity-row:last-child::before { bottom: 0; }
+.activity:is(.live, .waiting):has(> .activity-preview:not([hidden])) .activity-row:last-child .activity-row-body { margin-bottom: 0; }
+.activity:is(.live, .waiting):has(> .activity-preview:not([hidden])) .activity-panel + .activity-preview { margin-top: 0; padding-top: 8px; }
 .activity-row-head {
   display: grid;
   grid-template-columns: var(--row-icon-w) minmax(0, 1fr) auto;
@@ -880,7 +983,7 @@ pre.md-code { margin: 0.6em 0; padding: 0; overflow-x: auto; font-family: var(--
   pointer-events: none;
 }
 .activity-preview[hidden] { display: none; }
-.activity:not(.live):not(.solo) .activity-preview { display: none; }
+.activity:not(.live):not(.waiting):not(.solo) .activity-preview { display: none; }
 /* One activity is not a run: no list under it, and the eight-line window is
    the body its header toggles (or, for a settled tool, the real tool body). */
 .activity.solo > .activity-panel { display: none; }
@@ -910,6 +1013,10 @@ pre.md-code { margin: 0.6em 0; padding: 0; overflow-x: auto; font-family: var(--
   overflow-wrap: anywhere;
   tab-size: 4;
 }
+/* A live tail holds all eight lines, across a thought into a tool and on —
+   and so does one waiting on the next round (the "Processing" strip), so the
+   transcript does not step down and back up between rounds. */
+.activity:is(.live, .waiting) .activity-lines { height: calc(8 * 1.5em); }
 .activity-lines::-webkit-scrollbar { width: 6px; }
 .activity-lines::-webkit-scrollbar-thumb { background: var(--border); border-radius: var(--radius-sm); }
 
@@ -933,10 +1040,24 @@ pre.md-code { margin: 0.6em 0; padding: 0; overflow-x: auto; font-family: var(--
 .diff-line.meta { color: var(--diff-meta); }
 .prose-diff { margin: 0.7em 0; padding: 8px 10px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); font-size: 12px; }
 .item-pending { display: flex; flex-wrap: wrap; align-items: baseline; gap: 10px; font-family: var(--font-mono); font-size: 12px; margin-top: 8px; }
-.shimmer, .pending-label {
+/* The TUI's sweep (theme.SHIMMER_*): a triangular band six characters wide —
+   three either side of the peak — crossing the label, so it reads as a soft
+   glow rather than a hard scan line. The image is the label plus the two band
+   widths the peak travels off either end, so the percentage sweep covers the
+   label and its exits instead of racing a fixed distance past it. The peak
+   always moves *away* from the page colour: white on dark (5.4:1 -> 18.7:1),
+   text ink on light (5.0:1 -> 16.3:1). A white peak on a white page only
+   drops contrast to 1.04:1, which is what made it look like a scanning gap. */
+.shimmer, .pending-label, .title-live {
   --shimmer-base: var(--muted);
-  background-image: linear-gradient( 90deg, var(--shimmer-base) 0%, var(--shimmer-base) 46%, var(--shimmer-peak) 50%, var(--shimmer-base) 54%, var(--shimmer-base) 100%);
-  background-size: 300% 100%;
+  --shimmer-band: 6ch;
+  background-image: linear-gradient(
+    90deg,
+    var(--shimmer-base) calc(50% - var(--shimmer-band) / 2),
+    var(--shimmer-peak) 50%,
+    var(--shimmer-base) calc(50% + var(--shimmer-band) / 2)
+  );
+  background-size: calc(200% + var(--shimmer-band) * 2) 100%;
   background-repeat: no-repeat;
   -webkit-background-clip: text;
   background-clip: text;
@@ -944,24 +1065,23 @@ pre.md-code { margin: 0.6em 0; padding: 0; overflow-x: auto; font-family: var(--
   color: transparent;
   -webkit-box-decoration-break: clone;
   box-decoration-break: clone;
-  animation: shimmer-sweep 3.4s linear infinite;
+  /* the TUI's pace: 8 ch/s over the label plus a band off each end, which is
+     2.75s for the ten-character "Processing"/"Compacting" labels */
+  animation: shimmer-sweep 2.75s linear infinite;
 }
 
 @keyframes shimmer-sweep {
   from { background-position: 100% 0; }
   to { background-position: 0% 0; }
 }
-.pending-elapsed, .pending-hint { color: var(--muted); }
+.item-pending .pending-elapsed, .item-pending .pending-hint { color: var(--muted); }
 
 @media (prefers-reduced-motion: reduce) {
-  .shimmer, .pending-label, .session-dot { animation: none; }
-  .shimmer, .pending-label { background: none; color: var(--shimmer-base); -webkit-text-fill-color: currentColor; }
+  .shimmer, .pending-label, .title-live, .session-dot { animation: none; }
+  .shimmer, .pending-label, .title-live { background: none; color: var(--shimmer-base); -webkit-text-fill-color: currentColor; }
   .sidebar, .scrim, .session-row, .session-sub-toggle .chev { transition: none !important; }
 }
 .item-line { font-size: 12.5px; font-family: var(--font-mono); color: var(--muted); overflow-wrap: anywhere; white-space: pre-wrap; }
-.item-line[data-kind="warn"] { color: var(--warning); }
-.item-line[data-kind="error"] { color: var(--error); }
-.item-line[data-kind="success"] { color: var(--success); }
 .item-footer { font-size: 11.5px; font-family: var(--font-mono); color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .item-divider { margin-top: 14px; }
 .handoff { background: var(--surface); border-left: 2px solid var(--accent); border-radius: 0 var(--radius) var(--radius) 0; padding: 6px 12px; }
@@ -976,8 +1096,31 @@ pre.md-code { margin: 0.6em 0; padding: 0; overflow-x: auto; font-family: var(--
    and scrolls the same way; the composer below is the same composer, so a
    draft can be typed before any session exists. */
 .home { position: absolute; inset: 0; overflow-y: auto; overscroll-behavior: contain; padding: 0 var(--gutter) calc(var(--composer-h, 0px) + 10px); scrollbar-color: var(--border) transparent; scrollbar-width: thin; }
-.main[data-view="home"] .log, .main[data-view="home"] .jump { display: none; }
+.main[data-view="home"] .log, .main[data-view="home"] .jump, .main[data-view="home"] .msg-rail { display: none; }
 .main[data-view="chat"] .home { display: none; }
+/* Right-edge index of the reader's user messages (centered, half height). */
+.msg-rail {
+  --rail-top: calc(var(--top-h) + 16px); --rail-bottom: calc(var(--composer-h, 0px) + 20px);
+  position: absolute; z-index: 9; top: calc(var(--rail-top) + (100% - var(--rail-top) - var(--rail-bottom)) / 4); height: calc((100% - var(--rail-top) - var(--rail-bottom)) / 2); right: 1px; width: 22px; pointer-events: none;
+}
+.msg-rail[hidden] { display: none; }
+.msg-rail::before { content: ''; position: absolute; top: 0; bottom: 0; left: 50%; width: 1px; transform: translateX(-50%); background: var(--border); }
+.msg-rail-dot { position: absolute; left: 50%; display: flex; align-items: center; justify-content: center; width: 22px; height: 18px; padding: 0; border: 0; background: transparent; transform: translate(-50%, -50%); pointer-events: auto; }
+.msg-rail-dot:focus-visible { outline: none; }
+.msg-rail-dot::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: var(--muted); box-shadow: 0 0 0 2px var(--bg); opacity: 0.7; transition: background 120ms ease, opacity 120ms ease; }
+.msg-rail-dot:hover::before, .msg-rail-dot:focus-visible::before { background: var(--accent2); opacity: 1; }
+.msg-rail-dot[aria-current="true"]::before { background: var(--accent); opacity: 1; }
+.msg-rail-tip {
+  position: absolute; top: 50%; right: calc(100% + 12px); display: flex; flex-direction: column; gap: 3px; width: max-content; max-width: min(300px, calc(100vw - 56px)); padding: 8px 10px 9px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); color: var(--highlight); box-shadow: 0 8px 24px rgb(0 0 0 / 0.24); text-align: left; opacity: 0; visibility: hidden; transform: translate(8px, -50%); transition: opacity 300ms ease, transform 300ms ease, visibility 0s linear 300ms; pointer-events: none;
+}
+.msg-rail-tip::after { content: ''; position: absolute; top: var(--tip-arrow, 50%); right: -5px; width: 8px; height: 8px; background: var(--surface); border-top: 1px solid var(--border); border-right: 1px solid var(--border); transform: translateY(-50%) rotate(45deg); }
+.msg-rail-tip-label { font-family: var(--font-mono); font-size: 10px; line-height: 1.2; letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); }
+.msg-rail-tip-text { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 4; overflow: hidden; font-family: var(--font-prose); font-size: 12.5px; line-height: 1.4; color: var(--highlight); overflow-wrap: anywhere; }
+.msg-rail-dot:hover .msg-rail-tip, .msg-rail-dot:focus-visible .msg-rail-tip { opacity: 1; visibility: visible; transform: translate(0, -50%); transition: opacity 300ms ease, transform 300ms ease, visibility 0s; }
+@media (min-width: 768px) { .msg-rail { --rail-top: 16px; --rail-bottom: calc(var(--composer-h, 0px) + 24px); right: 8px; } }
+/* Phone: no right-edge message index (it sits under the thumb and eats the log). */
+@media (max-width: 767px) { .msg-rail { display: none; } }
+@media (prefers-reduced-motion: reduce) { .msg-rail-dot::before, .msg-rail-tip { transition: none; } }
 .home-inner { max-width: var(--col); margin: 0 auto; padding: max(7vh, var(--top-h)) 0 0; }
 .home-brand { display: flex; flex-direction: column; gap: 10px; }
 .home-art { margin: 0; font-family: var(--font-mono); font-size: 10.5px; line-height: 1.15; color: var(--border); white-space: pre; overflow-x: auto; max-width: 100%; scrollbar-width: none; }
@@ -1049,7 +1192,9 @@ pre.md-code { margin: 0.6em 0; padding: 0; overflow-x: auto; font-family: var(--
   min-width: 0;
   min-height: 30px;
   max-height: 40vh;
-  padding: 7px 2px 5px;
+  /* symmetric block padding sized so a one-line box equals the 38px send
+     button: with the bar bottom-aligned, the text then sits dead centre */
+  padding: calc((38px - 1.45em) / 2) 2px;
   background: transparent;
   border: 0;
   outline: none;
@@ -1191,10 +1336,13 @@ pre.md-code { margin: 0.6em 0; padding: 0; overflow-x: auto; font-family: var(--
 .ask-option[aria-checked="true"] { border-color: var(--accent); color: var(--highlight); }
 .ask-option .num { font-family: var(--font-mono); font-size: 12px; color: var(--muted); }
 .ask-hint { font-size: 11px; color: var(--muted); font-family: var(--font-mono); margin-top: 8px; }
-.steerbar { border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); padding: 6px 10px; margin-bottom: 8px; }
-.steer-item { font-size: 13px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.steer-foot { display: flex; align-items: center; gap: 8px; margin-top: 4px; }
-.steer-note { font-family: var(--font-mono); font-size: 10.5px; color: var(--muted); }
+/* queued messages: the reader's own words, waiting for the next round */
+.steerbar { border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); padding: 8px 8px 4px 11px; margin-bottom: 8px; }
+.steer-item { font-size: 13px; color: var(--highlight); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.steer-item + .steer-item { margin-top: 3px; }
+.steer-foot { display: flex; align-items: center; gap: 2px; margin-top: 3px; }
+.steer-note { order: -1; margin-right: auto; font-family: var(--font-mono); font-size: 10.5px; color: var(--muted); }
+.steer-foot .btn { min-height: 30px; padding: 0 8px; }
 .diffbar { margin: 0 -8px; border-radius: 14px 14px 0 0; background: transparent; overflow: hidden; font-family: var(--font-mono); }
 .diff-head { display: flex; align-items: center; gap: 10px; min-height: var(--tap); padding: 0 10px; width: 100%; background: none; border: 0; text-align: left; cursor: pointer; }
 .diffbar.open .diff-head { border-bottom: 1px solid var(--border); }
@@ -1250,7 +1398,9 @@ pre.md-code { margin: 0.6em 0; padding: 0; overflow-x: auto; font-family: var(--
 .diff-hint .cmd { color: var(--accent); background: var(--bg); border-radius: var(--radius-sm); padding: 1px 4px; }
 
 /* ------------------------------------------------- the file diff panel */
-.diffview { position: fixed; top: 0; right: 0; bottom: 0; z-index: 40; width: clamp(320px, 40vw, 680px); display: flex; flex-direction: column; background: var(--bg); border-left: 1px solid var(--border); }
+/* on a pc the panel stops at the centred column: it takes the margin beside
+   the chat and the input (40vw up to 680px) and keeps 240px when there is less */
+.diffview { position: fixed; top: 0; right: 0; bottom: 0; z-index: 40; width: min(clamp(320px, 40vw, 680px), max(240px, calc(50vw - 418px))); display: flex; flex-direction: column; background: var(--bg); border-left: 1px solid var(--border); }
 .diffview[hidden] { display: none; }
 .diffview-head { flex: 0 0 auto; display: flex; align-items: center; gap: 8px; min-height: var(--head-h); padding: calc(4px + env(safe-area-inset-top)) 6px 4px 14px; border-bottom: 1px solid var(--border); }
 .diffview-title { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; justify-content: center; gap: 1px; padding: 3px 0; }
@@ -1481,30 +1631,72 @@ pre.md-code { margin: 0.6em 0; padding: 0; overflow-x: auto; font-family: var(--
   .sheet-row .cell.model-id { display: none; }
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .sheet, .sheet::backdrop { animation: none; }
-}
-.toast {
+/* Popup notifications: a stack of flat cards under the pinned header
+   (--top-h), over the top of the log — where the eye already is, and never
+   over the composer or the diff bar at the foot of the page. */
+.toasts {
   position: fixed;
+  z-index: 50;
+  top: calc(var(--top-h) + 8px);
   left: 50%;
   transform: translateX(-50%);
-  bottom: calc(16px + env(safe-area-inset-bottom));
-  z-index: 50;
-  max-width: calc(100vw - 32px);
-  padding: 8px 14px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  width: min(520px, calc(100vw - 24px));
+  pointer-events: none;
+}
+.toast {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  max-width: 100%;
+  padding: 9px 12px 9px 10px;
+  border: 1px solid var(--border);
   border-radius: var(--radius);
   background: var(--surface);
-  border: 1px solid var(--border);
+  box-shadow: 0 8px 24px rgb(0 0 0 / 0.24);
   color: var(--text);
   font-family: var(--font-mono);
   font-size: 12.5px;
+  line-height: 1.45;
+  animation: toast-in 160ms ease-out;
+}
+.toast.leaving { animation: toast-out 140ms ease-in forwards; }
+@keyframes toast-in {
+  from { opacity: 0; transform: translateY(-6px); }
+}
+@keyframes toast-out {
+  to { opacity: 0; transform: translateY(-4px); }
+}
+.toast[data-level="warn"] { border-color: color-mix(in srgb, var(--warning) 36%, var(--border)); }
+.toast[data-level="error"] { border-color: color-mix(in srgb, var(--error) 42%, var(--border)); }
+.toast[data-level="success"] { border-color: color-mix(in srgb, var(--success) 36%, var(--border)); }
+.toast-glyph { flex: 0 0 auto; width: 1ch; text-align: center; color: var(--muted); font-weight: 600; }
+.toast[data-level="warn"] .toast-glyph { color: var(--warning); }
+.toast[data-level="error"] .toast-glyph { color: var(--error); }
+.toast[data-level="success"] .toast-glyph { color: var(--success); }
+.toast-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  white-space: pre-line;
+}
+.toast-detail { color: var(--muted); font-size: 11.5px; }
+
+@media (prefers-reduced-motion: reduce) {
+  .sheet, .sheet::backdrop, .toast, .toast.leaving { animation: none; }
 }
 
 @media (min-width: 768px) {
   :root { --col: 820px; --gutter: 4px; --head-h: 48px; }
   /* on a desktop the controls sit in the gutter beside the column, so the
-     conversation starts at the very top of the window */
-  .log { --log-top: 10px; }
+     conversation starts at the very top of the window: no band above the
+     first line, and scrolled content clips at the window edge */
+  .log { --log-top: 0px; }
   .head-title { flex: 0 1 auto; max-width: calc(var(--sidebar-w) - 96px); }
   /* The content column is centered on the *window*, not on what is left of it
      beside the sessions panel: opening the panel moves the sidebar, not the

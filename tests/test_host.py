@@ -16,7 +16,7 @@ from xarness import host as host_mod, protocol, session_store
 from xarness.conversation import user_message
 from xarness.host import Host
 from xarness.protocol import ContentDelta, RoundComplete, SendMessage, Snapshot, Usage
-from xarness.session import SessionError
+from xarness.session import Session, SessionError
 from xarness.workspace import WorkspaceState
 
 
@@ -161,6 +161,58 @@ def test_draft_session_is_unlisted_until_first_message(tmp_path) -> None:
     asyncio.run(go())
 
 
+def test_a_refused_first_message_leaves_no_session_behind(
+    tmp_path, monkeypatch,
+) -> None:
+    """The first message is part of the create: when that send is refused,
+    neither the hosted session nor the row the registration wrote may
+    survive — the listing would keep an empty session nobody asked for."""
+
+    async def go():
+        host = make_host(tmp_path)
+        ws = tmp_path / "ws"
+        ws.mkdir()
+
+        async def refuse(self, command):
+            raise SessionError("the send was refused")
+
+        monkeypatch.setattr(Session, "execute", refuse)
+        with pytest.raises(SessionError, match="the send was refused"):
+            await host.create_session(protocol.CreateSessionRequest(
+                workspace=str(ws), first_message="hi",
+            ))
+        assert host.sessions == {}
+        assert await host.list_sessions() == []
+        assert session_store.load_metas() == {}
+
+    asyncio.run(go())
+
+
+def test_list_sessions_active_false_lists_only_the_inactive(tmp_path) -> None:
+    """``active=False`` filters to non-active rows (saved-only and idle
+    hosted); it used to behave like no filter at all."""
+    async def go():
+        host = make_host(tmp_path)
+        ws = tmp_path / "ws"
+        ws.mkdir()
+        attached = await host.create_session(
+            protocol.CreateSessionRequest(workspace=str(ws)))
+        saved = await host.create_session(
+            protocol.CreateSessionRequest(workspace=str(ws)))
+        attached.subscribe()  # an open stream makes the row active
+        await host.unload_session(saved.name)
+
+        def names(rows):
+            return sorted(row.name for row in rows)
+
+        assert names(await host.list_sessions(active=False)) == [saved.name]
+        assert names(await host.list_sessions(active=True)) == [attached.name]
+        assert names(await host.list_sessions()) == sorted(
+            [attached.name, saved.name])
+
+    asyncio.run(go())
+
+
 def test_create_session_creates_missing_workspace(tmp_path) -> None:
     """A workspace path that doesn't exist yet is created (mkdir -p), not
     refused — starting a session on a brand-new directory is normal."""
@@ -180,6 +232,45 @@ def test_create_session_creates_missing_workspace(tmp_path) -> None:
                 await host.create_session(protocol.CreateSessionRequest(workspace=str(blocked)))
         finally:
             task.cancel()
+
+    asyncio.run(go())
+
+
+def test_a_draft_uses_the_saved_baseline_and_can_reject(tmp_path) -> None:
+    """A draft chat is a chat in the same workspace: its /diff and /reject act
+    on the workspace's saved tracked state, never on a fresh baseline of its
+    own (which would hide the pending changes and make /reject a no-op)."""
+
+    async def go():
+        ws = tmp_path / "ws"
+        ws.mkdir()
+        (ws / "base.txt").write_text("one\n")
+        first = make_host(tmp_path)
+        session = await first.create_session(
+            protocol.CreateSessionRequest(workspace=str(ws)),
+        )
+        saved_baseline = session.workspace_state.baseline_tree
+        await session.stop()
+
+        # The user's own edit while no session runs is pending against that
+        # baseline.
+        (ws / "base.txt").write_text("one\ndrift\n")
+
+        again = make_host(tmp_path)
+        draft = await again.create_session(protocol.CreateSessionRequest(
+            workspace=str(ws), draft=True,
+        ))
+        try:
+            assert draft.workspace_state.baseline_tree == saved_baseline
+            rows = (await draft.diff_info(None)).files
+            assert [(r.path, r.kind) for r in rows] == [("base.txt", "drift")]
+
+            await draft.execute(protocol.Reject())
+
+            assert (ws / "base.txt").read_text() == "one\n"
+            assert (await draft.diff_info(None)).files == []
+        finally:
+            await draft.stop()
 
     asyncio.run(go())
 
@@ -512,17 +603,30 @@ def test_load_session_restores_saved_baseline(tmp_path) -> None:
 
     async def go():
         host = make_host(tmp_path)
-        (tmp_path / "ws").mkdir()
-        summary = await host.create_session(protocol.CreateSessionRequest(workspace=str(tmp_path / "ws")))
+        ws = tmp_path / "ws"
+        ws.mkdir()
+        (ws / "app.py").write_text("one\n")
+        summary = await host.create_session(protocol.CreateSessionRequest(workspace=str(ws)))
         name = summary.name
         session = host.sessions[name]
-        assert session.workspace_state is not None
-        # Simulate a finished turn that changed the workspace (never accepted).
-        session.workspace_state.baseline_tree = "b" * 40
+        state = session.workspace_state
+        assert state is not None
+        baseline = state.baseline_tree
+        # A finished turn that changed the workspace (never accepted), with
+        # real trees so the checkpoints still resolve after the reload.
+        (ws / "app.py").write_text("one\ntwo\n")
+        after = await state.refresh()
+        state.baseline_tree = baseline
+        state.save()
         user = session.conversation.add(user_message("do things"))
         session.conversation.begin_turn(
-            user, "b" * 40, baseline_tree="b" * 40)
-        session.conversation.turns[user.id].after_tree = "c" * 40
+            user, baseline, baseline_tree=baseline)
+        session.conversation.turns[user.id].after_tree = after
+        # The turn's edit is in the workspace's event log, as a real one is.
+        state.record(
+            session=name, tool="edit_file", turn=user.id,
+            paths=("app.py",), auto=(),
+        )
         session._persist()
         await host.unload_session(name)
 
@@ -531,15 +635,14 @@ def test_load_session_restores_saved_baseline(tmp_path) -> None:
         assert info is not None
         # The saved baseline survived the round-trip — it was NOT reset to
         # the workspace's current state by the fresh setup_tracking().
-        assert info.baseline_tree == "b" * 40
+        assert info.baseline_tree == baseline
         turns = loaded.turn_checkpoints()
-        assert turns and turns[-1].after_tree == "c" * 40
+        assert turns and turns[-1].after_tree == after
         # /undo still sees the turn's tree pair (not flattened to one sha).
         assert turns[-1].before_tree != turns[-1].after_tree
-        # Drift compares current state against the last known tree — with the
-        # saved (real) baseline restored, no drift is reported after a
-        # clean exit. (Fake shas above only test persistence.)
-        assert loaded.workspace_state is not None
+        # The saved (real) baseline restored: the loaded session still knows
+        # the turn's tree pair and /undo reverses it.
+        assert (await loaded._revert_changes([user.id])).turns == [user.id]
     asyncio.run(go())
 
 
@@ -833,7 +936,6 @@ def test_clientlib_replaces_a_stale_host_with_no_work(
     """The other half of the handshake: a mismatched host with no active
     session is shut down (and the client reconnects, respawning it) rather
     than left running."""
-    from xarness import host as host_mod
     from xarness.clientlib import XarnessClient
 
     class Replaced(Exception):
@@ -1412,7 +1514,7 @@ def test_the_stop_endpoint_shuts_the_host_down(tmp_path) -> None:
         task = await _serve(host)
         async with _unix_http(host.unix_socket) as unix:
             stopped = await unix.post("/v1/server/stop")
-        assert stopped.json() == {"stopping": True}
+        assert stopped.json() == {}
         await asyncio.wait_for(task, timeout=5)
 
     asyncio.run(go())
@@ -1529,6 +1631,169 @@ def test_config_defaults_endpoint_is_host_owned(tmp_path) -> None:
         finally:
             await host.request_shutdown()
             await asyncio.wait_for(task, timeout=5)
+
+    asyncio.run(go())
+
+
+def _probe_advertises(monkeypatch, *levels: str) -> None:
+    """Pin the model probe's answer so reasoning effort (which falls back to
+    "auto" when the provider advertises nothing) is deterministic here."""
+    from xarness.probe import ModelFacts
+
+    async def fake_probe(profile, api_key=None, transport=None, refresh=False):
+        return ModelFacts(efforts=list(levels))
+
+    monkeypatch.setattr("xarness.session.probe_profile", fake_probe)
+
+
+async def _facts_settled(session) -> None:
+    """Wait for the background probe: /effort before it lands falls back to
+    "auto" because the provider has not advertised its levels yet."""
+    for _ in range(1000):
+        if session._facts is not None:
+            return
+        await asyncio.sleep(0.001)
+    raise AssertionError("the model facts probe never landed")
+
+
+def _defaults_config(tmp_path) -> None:
+    (tmp_path / "config.json").write_text(json.dumps({
+        "models": {n: {"base_url": "https://api.example.test/v1",
+                       "api_key_env": "XARNESS_TEST_KEY", "model_id": f"{n}-m"}
+                   for n in ("test", "other")},
+        "sandboxes": {"default": {}, "strict": {"use_sandbox": False}},
+        "presets": {"default": {"model": "test", "sandbox": "default"},
+                    "clean": {"model": "test", "sandbox": "default"}},
+        "defaults": {"preset": "default"},
+    }))
+
+
+def test_only_active_sessions_record_the_workspace_defaults(
+    tmp_path, monkeypatch,
+) -> None:
+    """A setting change records the session's settings as the folder's
+    defaults; creating a session, a draft or a --no-session run does not.
+    Mode is per session and is never part of the folder's defaults."""
+    from xarness.workspace import load_workspace_defaults
+
+    _probe_advertises(monkeypatch, "low", "high")
+
+    async def go():
+        host = make_host(tmp_path)
+        ws = tmp_path / "ws"
+        ws.mkdir()
+        draft = await host.create_session(protocol.CreateSessionRequest(
+            workspace=str(ws), draft=True))
+        await draft.execute(protocol.SetMode(mode="plan"))
+        transient = await host.create_session(protocol.CreateSessionRequest(
+            workspace=str(ws), no_session=True))
+        await transient.execute(protocol.SetEffort(effort="high"))
+        assert load_workspace_defaults(ws) is None
+
+        session = await host.create_session(protocol.CreateSessionRequest(
+            workspace=str(ws)))
+        await _facts_settled(session)
+        await session.execute(protocol.SetMode(mode="plan"))
+        await session.execute(protocol.SetEffort(effort="high"))
+        await session.execute(protocol.SetSandbox(name="default", use_sandbox=False))
+        assert session.mode == "plan"
+        assert load_workspace_defaults(ws) == protocol.SessionDefaults(
+            model="test", cot_strength="high",
+            sandbox="default", use_sandbox=False)
+        assert host.workspace_defaults(str(ws)) == load_workspace_defaults(ws)
+
+    asyncio.run(go())
+
+
+def test_new_sessions_and_the_endpoint_apply_the_workspace_defaults(
+    tmp_path, monkeypatch,
+) -> None:
+    """Omitted model/effort/sandbox inherit the folder's defaults; an
+    explicit request or named preset wins; removed profiles fall back to the
+    preset; mode is per session so a new session always starts in write."""
+    from xarness.clientlib import XarnessClient
+    from xarness.workspace import save_workspace_defaults
+
+    _defaults_config(tmp_path)
+    _probe_advertises(monkeypatch, "low", "high")
+
+    def fields(session):
+        return (session.profile_name, session.profile.cot_strength.value,
+                session.mode, session.sandbox.name, session.sandbox.use_sandbox)
+
+    async def go():
+        host = make_host(tmp_path)
+        ws = tmp_path / "ws"
+        ws.mkdir()
+        save_workspace_defaults(ws, protocol.SessionDefaults(
+            model="other", cot_strength="high",
+            sandbox="strict", use_sandbox=False))
+        inherited = await host.create_session(protocol.CreateSessionRequest(
+            workspace=str(ws), draft=True))
+        assert fields(inherited) == ("other", "high", "write", "strict", False)
+        explicit = await host.create_session(protocol.CreateSessionRequest(
+            workspace=str(ws), draft=True, model="test", mode="write",
+            sandbox="default", use_sandbox=True))
+        assert fields(explicit) == ("test", "auto", "write", "default", True)
+        preset = await host.create_session(protocol.CreateSessionRequest(
+            workspace=str(ws), draft=True, preset="clean"))
+        assert fields(preset) == ("test", "auto", "write", "default", True)
+        save_workspace_defaults(ws, protocol.SessionDefaults(
+            model="gone", sandbox="gone", use_sandbox=False))
+        stale = await host.create_session(protocol.CreateSessionRequest(
+            workspace=str(ws), draft=True))
+        assert fields(stale) == ("test", "auto", "write", "default", True)
+
+        task = await _serve(host)
+        try:
+            client = await XarnessClient.connect_unix(host.unix_socket, spawn=False)
+            try:
+                got = await client.workspace_defaults(str(ws))
+                plain = await client.workspace_defaults(str(tmp_path / "fresh"))
+            finally:
+                await client.aclose()
+        finally:
+            await host.request_shutdown()
+            if not task.done():
+                await asyncio.wait_for(task, timeout=5)
+        expected = protocol.SessionDefaults(
+            model="test", cot_strength="auto",
+            sandbox="default", use_sandbox=True)
+        assert got == plain == expected
+
+    asyncio.run(go())
+
+
+def test_loading_a_saved_session_keeps_its_settings_and_the_defaults(
+    tmp_path, monkeypatch,
+) -> None:
+    """Only an *active* session writes the workspace defaults: loading a
+    saved one restores its own settings (mode included) and leaves the
+    defaults alone, and a new session never inherits the saved mode."""
+    from xarness.workspace import load_workspace_defaults, save_workspace_defaults
+
+    _probe_advertises(monkeypatch, "low", "high")
+
+    async def go():
+        host = make_host(tmp_path)
+        ws = tmp_path / "ws"
+        ws.mkdir()
+        old = await host.create_session(protocol.CreateSessionRequest(
+            workspace=str(ws), mode="write"))
+        await _facts_settled(old)
+        await old.execute(protocol.SetEffort(effort="high"))
+        await old.execute(protocol.SetMode(mode="plan"))
+        assert await host.unload_session(old.name)
+        later = protocol.SessionDefaults(
+            model="test", cot_strength="low",
+            sandbox="default", use_sandbox=True)
+        save_workspace_defaults(ws, later)
+        loaded = await host.load_session(old.name)
+        assert (loaded.profile.cot_strength.value, loaded.mode) == ("high", "plan")
+        assert load_workspace_defaults(ws) == later
+        fresh = await host.create_session(protocol.CreateSessionRequest(
+            workspace=str(ws), draft=True))
+        assert (fresh.profile.cot_strength.value, fresh.mode) == ("low", "write")
 
     asyncio.run(go())
 
@@ -2132,10 +2397,10 @@ def test_system_prompt_matches_tracking_status(tmp_path) -> None:
             prompt = session.system_prompt
             assert status.enable_tracking is (session.workspace_state is not None)
             if status.enable_tracking:
-                assert "Changes are snapshotted" in prompt
+                assert "snapshotted so the user can review and undo" in prompt
                 assert "git in the shell is read-only" in prompt
             else:
-                assert "Changes are snapshotted" not in prompt
+                assert "snapshotted so the user can review and undo" not in prompt
             assert "Mode: WRITE (read/write)" in prompt
             # A fresh session reports tracking on (the workspace is auto-inited).
             assert status.enable_tracking is True
@@ -2170,6 +2435,9 @@ def test_draft_rebaseline_totals_come_from_the_rows(tmp_path, monkeypatch) -> No
     as a started session."""
     class FakeState:
         root = tmp_path / "ws"
+        git_dir = None
+        external = False
+        reset_reason = None
 
         async def diff(self, viewer, **kwargs):
             return protocol.DiffInfo(files=[protocol.DiffFileInfo(

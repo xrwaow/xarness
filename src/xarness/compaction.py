@@ -56,7 +56,7 @@ def context_tokens(
     steering — are estimated from their characters. ``keep_reasoning``
     matches the request that will follow: with reasoning off, those tokens
     are not re-sent and must not count toward the threshold."""
-    estimated_from = len(messages) - 1
+    estimated_from = -1
     total = 0
     for index in range(len(messages) - 1, -1, -1):
         message = messages[index]
@@ -93,7 +93,9 @@ async def summarize(
             raise RuntimeError(event.message)  # noqa: TRY004 - stream failure, not a type error
         elif isinstance(event, RoundComplete):
             usage = event.usage
-            break
+            # The round is complete: keep draining (the stream ends here) so
+            # the client's response is closed by the generator itself rather
+            # than whenever it is garbage collected.
     summary = "".join(parts).strip()
     if not summary:
         raise RuntimeError("summarization returned no content")

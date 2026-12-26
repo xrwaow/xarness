@@ -420,6 +420,18 @@ class WorkspaceTest(unittest.IsolatedAsyncioTestCase):
         (repo / "app.py").write_text("line1\nline2\nline3\n")
         assert "+line3" in await state.file_diff("app.py")
 
+    async def test_file_diff_refuses_a_path_outside_the_repo(self) -> None:
+        """Ignored paths are diffed through git --no-index, whose pathspec
+        does not confine a relative path: ``..`` and absolute paths must be
+        refused before git sees them."""
+        from xarness.errors import SessionError
+
+        repo = self.make_repo()
+        state = await open_state(repo)
+        for bad in ("node_modules/../../etc/passwd", "/etc/passwd", "../x"):
+            with self.assertRaises(SessionError):
+                await state.file_diff(bad)
+
     async def test_explicit_edit_to_an_ignored_path_is_a_pending_row(self) -> None:
         """An ignored path never enters a tree, so it has no stat row: the
         event's own write is its pending row."""
@@ -472,6 +484,25 @@ class WorkspaceTest(unittest.IsolatedAsyncioTestCase):
             "dist/bundle.js", author="A",
         )
 
+    async def test_a_shared_ignored_paths_row_counts_the_whole_log_span(
+        self,
+    ) -> None:
+        """A, B, then A again: the row and its patch end on A's *last* write,
+        not on the B entry that happened to be inserted last."""
+        repo = self.make_repo()
+        (repo / "dist").mkdir()
+        (repo / "dist" / "bundle.js").write_text("old\n")
+        state = await open_state(repo)
+        await self.write_path(state, "A", "t1", "dist/bundle.js", "A1\n")
+        await self.write_path(state, "B", "t2", "dist/bundle.js", "A1\nB\n")
+        await self.write_path(state, "A", "t3", "dist/bundle.js", "A1\nB\nA2\n")
+
+        rows = (await state.diff("A")).files
+        assert [(r.path, r.additions, r.deletions, r.authors) for r in rows] == [
+            ("dist/bundle.js", 3, 1, ("A", "B")),
+        ]
+        assert "+A2" in await state.file_diff("dist/bundle.js")
+
     async def test_reject_lists_an_ignored_explicit_write_as_unrestorable(
         self,
     ) -> None:
@@ -515,6 +546,22 @@ class WorkspaceTest(unittest.IsolatedAsyncioTestCase):
             baseline_tree=state.baseline_tree,
         )
 
+    async def test_accept_notice_counts_ignored_groups(self) -> None:
+        from xarness.workspace import rebaseline
+
+        repo = self.make_repo()
+        state = await open_state(repo)
+        (repo / "build").mkdir()
+        (repo / "build" / "out.o").write_text("x\n")
+        state.record(
+            session="A", tool="run_bash", turn="t1", paths=(), auto=("build",),
+        )
+
+        result = await rebaseline(state, accept=True, viewer="A")
+
+        assert "no pending changes" not in result.notice
+        assert "1 ignored path(s)" in result.notice
+
     async def test_accept_absorbs_drift(self) -> None:
         repo = self.make_repo()
         state = await open_state(repo)
@@ -536,7 +583,6 @@ class WorkspaceTest(unittest.IsolatedAsyncioTestCase):
         assert await gitwork.tree_entry(state, state.baseline_tree, "agent.txt")
         assert await gitwork.tree_entry(state, state.baseline_tree, "drift.txt")
         assert state.events == []
-        assert state.head_tree == state.baseline_tree
 
     async def test_accept_records_a_deletion(self) -> None:
         repo = self.make_repo()
@@ -612,8 +658,10 @@ class WorkspaceTest(unittest.IsolatedAsyncioTestCase):
         )
         (repo / "unrelated.txt").write_text("user\n")
 
-        assert await state.undo("A", [("t1", turn)]) == []
+        result = await state.undo("A", [("t1", turn)])
 
+        assert result.conflicts == []
+        assert result.turns == ["t1"]
         assert (repo / "app.py").read_text() == "line1\nline2\n"
         assert not (repo / "new.txt").exists()
         assert (repo / "unrelated.txt").read_text() == "user\n"
@@ -625,9 +673,10 @@ class WorkspaceTest(unittest.IsolatedAsyncioTestCase):
         turn = await self.make_turn(state, "A", "t1", {"app.py": "agent\n"})
         (repo / "app.py").write_text("manual\n")
 
-        conflicts = await state.undo("A", [("t1", turn)])
+        result = await state.undo("A", [("t1", turn)])
 
-        assert conflicts == ["app.py"]
+        assert result.conflicts == ["app.py"]
+        assert result.turns == []
         assert (repo / "app.py").read_text() == "manual\n"  # untouched
         assert len(state.events) == 1  # not dropped on refusal
 
@@ -649,7 +698,7 @@ class WorkspaceTest(unittest.IsolatedAsyncioTestCase):
             "one\nAGENT\nthree\nfour\nfive\nsix\nseven\nOTHER\nnine\n"
         )
 
-        assert await state.undo("A", [("t1", turn)]) == []
+        assert (await state.undo("A", [("t1", turn)])).conflicts == []
 
         assert (repo / "big.txt").read_text() == (
             "one\ntwo\nthree\nfour\nfive\nsix\nseven\nOTHER\nnine\n"
@@ -663,7 +712,7 @@ class WorkspaceTest(unittest.IsolatedAsyncioTestCase):
         )
         (repo / "app.py").write_text("manual\nline2\n")
 
-        assert await state.undo("A", [("t1", turn)]) == ["app.py"]
+        assert (await state.undo("A", [("t1", turn)])).conflicts == ["app.py"]
 
         assert (repo / "app.py").read_text() == "manual\nline2\n"  # untouched
 
@@ -675,11 +724,37 @@ class WorkspaceTest(unittest.IsolatedAsyncioTestCase):
         first = await self.make_turn(state, "A", "t1", {"one.txt": "one\n"})
         second = await self.make_turn(state, "A", "t2", {"one.txt": "two\n"})
 
-        assert await state.undo(
+        assert (await state.undo(
             "A", [("t1", first), ("t2", second)],
-        ) == []
+        )).conflicts == []
 
         assert not (repo / "one.txt").exists()
+
+    async def test_undo_reverses_a_parent_and_child_on_the_same_path(self) -> None:
+        """A child turn's checkpoint sits inside its parent's: undoing both
+        reverses the union (parent + child), not two overlapping spans that
+        would merge into a conflict."""
+        repo = self.make_repo()
+        state = await open_state(repo)
+        before = await state.refresh()
+        await self.write_path(state, "A", "t1", "app.py", "parent\n")
+        child_before = await state.refresh()
+        await self.write_path(state, "C", "c1", "app.py", "child\n")
+        after = await state.refresh()
+        parent = TurnCheckpoint(
+            before_tree=before, after_tree=after, baseline_tree=state.baseline_tree,
+        )
+        child = TurnCheckpoint(
+            before_tree=child_before, after_tree=after,
+            baseline_tree=state.baseline_tree,
+        )
+
+        result = await state.undo(
+            "A", [("t1", parent)], children={"t1": [("C", "c1", child)]},
+        )
+
+        assert (result.conflicts, result.turns) == ([], ["t1"])
+        assert (repo / "app.py").read_text() == "line1\nline2\n"
 
     async def test_undo_reverts_a_range_to_the_oldest_before_tree(self) -> None:
         repo = self.make_repo()
@@ -687,9 +762,129 @@ class WorkspaceTest(unittest.IsolatedAsyncioTestCase):
         first = await self.make_turn(state, "A", "t1", {"one.txt": "one\n"})
         second = await self.make_turn(state, "A", "t2", {"two.txt": "two\n"})
 
-        assert await state.undo("A", [("t1", first), ("t2", second)]) == []
+        result = await state.undo("A", [("t1", first), ("t2", second)])
+
+        assert result.conflicts == []
+        assert result.turns == ["t1", "t2"]
         assert not (repo / "one.txt").exists()
         assert not (repo / "two.txt").exists()
+
+    async def test_undo_skips_ignored_writes(self) -> None:
+        """Ignored paths never enter a snapshot tree, so their content is not
+        kept: undo leaves them as they are and names them in ``skipped``, while
+        a tracked file of the same turn is still reversed."""
+        repo = self.make_repo()
+        (repo / "dist").mkdir()
+        (repo / "dist" / "bundle.js").write_text("old\n")
+        state = await open_state(repo)
+        before = await state.refresh()
+        await self.write_path(state, "A", "t1", "dist/bundle.js", "new\n")
+        (repo / "app.py").write_text("agent\n")
+        state.record(
+            session="A", tool="edit_file", turn="t1", paths=("app.py",), auto=(),
+        )
+        after = await state.refresh()  # differs: app.py is tracked
+        turn = TurnCheckpoint(
+            before_tree=before, after_tree=after, baseline_tree=state.baseline_tree,
+        )
+
+        result = await state.undo("A", [("t1", turn)])
+
+        assert (result.conflicts, result.turns) == ([], ["t1"])
+        assert result.skipped == ["dist/bundle.js"]
+        assert (repo / "app.py").read_text() == "line1\nline2\n"
+        assert (repo / "dist" / "bundle.js").read_text() == "new\n"  # left
+        assert state.events == []  # the reverted turn's events are acknowledged
+
+        # A turn whose only edit is ignored: nothing was reverted, the file
+        # stays, and its event is kept (the pending row still names it).
+        before = await state.refresh()
+        await self.write_path(state, "A", "t2", "dist/c.js", "created\n")
+        after = await state.refresh()
+        assert before == after
+        turn = TurnCheckpoint(
+            before_tree=before, after_tree=after, baseline_tree=state.baseline_tree,
+        )
+
+        result = await state.undo("A", [("t2", turn)])
+
+        assert (result.conflicts, result.turns, result.skipped) == (
+            [], [], ["dist/c.js"],
+        )
+        assert (repo / "dist" / "c.js").read_text() == "created\n"
+        assert [event.turn for event in state.events] == ["t2"]
+
+    async def test_undo_leaves_a_file_that_entered_tracking_mid_turn(self) -> None:
+        """A file that was ignored at the turn's start and tracked at its end
+        was there before the turn: undoing must not treat it as created and
+        delete content it never kept."""
+        repo = self.make_repo()
+        (repo / ".gitignore").write_text("out/\n")
+        (repo / "out").mkdir()
+        (repo / "out" / "bundle.js").write_text("old\n")
+        state = await open_state(repo)
+        before = await state.refresh()
+        # The turn un-ignores out/ and edits the bundle inside it.
+        await self.write_path(state, "A", "t1", ".gitignore", "")
+        await self.write_path(state, "A", "t1", "out/bundle.js", "new\n")
+        after = await state.refresh()
+        assert after != before  # the bundle is tracked now
+        turn = TurnCheckpoint(
+            before_tree=before, after_tree=after, baseline_tree=state.baseline_tree,
+        )
+
+        result = await state.undo("A", [("t1", turn)])
+
+        assert (result.conflicts, result.turns) == ([], ["t1"])
+        assert result.skipped == ["out/bundle.js"]
+        assert (repo / ".gitignore").read_text() == "out/\n"
+        assert (repo / "out" / "bundle.js").read_text() == "new\n"  # not deleted
+
+    async def test_undo_leaves_a_command_created_ignored_group(self) -> None:
+        """A build-output group a shell command created is an ignored path:
+        undo neither removes it nor counts the turn as reverting files."""
+        repo = self.make_repo()
+        state = await open_state(repo)
+        before = await state.refresh()
+        (repo / "build").mkdir()
+        (repo / "build" / "app.o").write_text("object\n")
+        after = await state.refresh()
+        state.record(
+            session="A", tool="run_bash", turn="t1",
+            paths=(), auto=("build",),
+        )
+        turn = TurnCheckpoint(
+            before_tree=before, after_tree=after, baseline_tree=state.baseline_tree,
+        )
+
+        result = await state.undo("A", [("t1", turn)])
+
+        assert (result.conflicts, result.turns, result.skipped) == ([], [], [])
+        assert (repo / "build" / "app.o").read_text() == "object\n"
+
+    async def test_undo_reverses_a_bash_rename(self) -> None:
+        """A rename's event names both sides (deletion + addition), so undo
+        puts the old name back instead of deleting the file."""
+        repo = self.make_repo()
+        state = await open_state(repo)
+        before = await state.refresh()
+        (repo / "app.py").rename(repo / "renamed.py")
+        after = await state.refresh()
+        files = await gitwork.tree_diff_stat(state, before, after)
+        assert sorted(f.path for f in files) == ["app.py", "renamed.py"]
+        state.record(
+            session="A", tool="run_bash", turn="t1",
+            paths=tuple(sorted(f.path for f in files)), auto=(),
+        )
+        turn = TurnCheckpoint(
+            before_tree=before, after_tree=after, baseline_tree=state.baseline_tree,
+        )
+
+        result = await state.undo("A", [("t1", turn)])
+
+        assert (result.conflicts, result.turns) == ([], ["t1"])
+        assert (repo / "app.py").read_text() == "line1\nline2\n"
+        assert not (repo / "renamed.py").exists()
 
     async def test_undo_leaves_other_sessions_events_alone(self) -> None:
         repo = self.make_repo()
@@ -701,8 +896,9 @@ class WorkspaceTest(unittest.IsolatedAsyncioTestCase):
             paths=("two.txt",), auto=(),
         )
 
-        await state.undo("A", [("t1", turn)])
+        result = await state.undo("A", [("t1", turn)])
 
+        assert result.conflicts == []
         assert [(e.session, e.turn) for e in state.events] == [("B", "tb")]
         assert (repo / "two.txt").read_text() == "two\n"
 
@@ -728,7 +924,6 @@ class WorkspaceTest(unittest.IsolatedAsyncioTestCase):
         )
         first, second = await asyncio.gather(state.accept(), state.accept())
         assert first == second == state.baseline_tree
-        assert state.head_tree == state.baseline_tree
         assert state.events == []
         assert await self.kinds(state, "A") == {}
         assert (repo / "a.txt").read_text() == "a\n"
@@ -787,6 +982,56 @@ class WorkspaceTest(unittest.IsolatedAsyncioTestCase):
             rows = (await reopened.diff("A")).files
         assert [(row.path, row.kind) for row in rows] == [("app.py", "mine")]
 
+    async def test_git_init_in_a_tracked_workspace_rebaselines(self) -> None:
+        """``git init`` mid-work moves the workspace from the private store
+        to the repo's: the saved baseline and the event log address a store
+        the repo never wrote, so reopening re-baselines instead of failing
+        every diff with 'bad object'."""
+        repo = self.base / "proj"
+        repo.mkdir()
+        (repo / "a.txt").write_text("one\n")
+        db_dir = self.base / "db"
+        with mock.patch.object(session_store, "SESSIONS_DIR", db_dir):
+            first = await open_workspace(repo)
+            assert first is not None and first.external
+            await self.write_path(first, "A", "t1", "a.txt", "changed\n")
+
+            _git(repo, "init", "-q")
+            _git(repo, "add", ".")
+
+            reopened = await open_workspace(repo)
+            assert reopened is not None
+            assert not reopened.external
+            assert reopened.baseline_tree != first.baseline_tree
+            assert reopened.reset_reason == "stale_baseline"
+            assert reopened.events == []  # its blob shas died with the store
+            assert await self.kinds(reopened, "A") == {}
+            (repo / "c.txt").write_text("three\n")
+            assert await self.kinds(reopened, "A") == {"c.txt": "drift"}
+            await reopened.accept()
+
+    async def test_a_pruned_baseline_rebaselines(self) -> None:
+        """``git gc --prune=now`` drops the unreachable snapshot objects:
+        the reopen re-baselines instead of diffing against a dead sha."""
+        repo = self.make_repo()
+        db_dir = self.base / "db"
+        with mock.patch.object(session_store, "SESSIONS_DIR", db_dir):
+            # Uncommitted work: the snapshot tree is unreachable, so a prune
+            # takes it (the committed tree would survive any gc).
+            (repo / "app.py").write_text("changed\n")
+            state = await open_workspace(repo)
+            assert state is not None
+            _git(repo, "gc", "--prune=now", "-q")
+
+            reopened = await open_workspace(repo)
+            assert reopened is not None
+            # The re-snapshot writes the same content, so the same tree sha:
+            # what proves the re-baseline is the reason plus a diff that works.
+            assert reopened.reset_reason == "stale_baseline"
+            assert await self.kinds(reopened, "A") == {}
+            (repo / "b.txt").write_text("new\n")
+            assert await self.kinds(reopened, "A") == {"b.txt": "drift"}
+
     async def test_excludes_persist_as_rows_and_drop_stale_ones(self) -> None:
         """The auto/oversized/binary sets live in ``workspace_excludes`` and
         are synced on save: a reopened workspace has them, and a path that
@@ -831,10 +1076,52 @@ class WorkspaceTest(unittest.IsolatedAsyncioTestCase):
             reopened = await open_workspace(repo)  # persist=True
         assert reopened is not None
         assert reopened.baseline_tree == state.baseline_tree
-        assert reopened.head_tree == state.head_tree
         assert [(e.session, e.tool, e.paths) for e in reopened.events] == [
             ("A", "edit_file", ("a.txt",)),
         ]
+
+    async def test_enable_persistence_keeps_the_saved_state(self) -> None:
+        """The in-memory state adopts the saved baseline and exclusion cache
+        instead of overwriting state it never read."""
+        repo = self.make_repo()
+        (repo / "dist").mkdir()
+        (repo / "dist" / "out.js").write_text("built\n")
+        db_dir = self.base / "db"
+        with mock.patch.object(session_store, "SESSIONS_DIR", db_dir):
+            saved = await open_state(repo)
+            await saved.refresh()
+            saved.enable_persistence()
+            baseline = saved.baseline_tree
+
+            memory = await open_state(repo)  # a --no-session run
+            memory.baseline_tree = "in-memory"
+            memory.auto = ()
+            memory.enable_persistence()
+
+            assert memory.baseline_tree == baseline
+            assert memory.auto == ("dist",)
+
+
+def test_workspace_defaults_round_trip_and_clear(tmp_path, monkeypatch) -> None:
+    """The workspace defaults live in the same JSON settings column as the
+    workspace's MCP picks: writing one never drops the other."""
+    from xarness import protocol, workspace
+
+    monkeypatch.setattr(session_store, "SESSIONS_DIR", tmp_path / "db")
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    assert workspace.load_workspace_defaults(ws) is None
+    saved = protocol.SessionDefaults(
+        model="test", cot_strength="high",
+        sandbox="default", use_sandbox=False)
+    workspace.save_workspace_mcp_servers(ws, ["s1"])
+    workspace.save_workspace_defaults(ws, saved)
+    assert workspace.load_workspace_defaults(ws) == saved
+    assert workspace.load_workspace_mcp_servers(ws) == {"s1"}
+
+    workspace.save_workspace_defaults(ws, None)
+    assert workspace.load_workspace_defaults(ws) is None
+    assert workspace.load_workspace_mcp_servers(ws) == {"s1"}
 
 
 def test_collapse_ignored_drops_descendants_of_a_kept_parent() -> None:

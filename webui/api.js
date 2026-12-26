@@ -56,7 +56,7 @@ export class Api {
 
   setToken(token) {
     this.token = token;
-    this._images.clear();
+    this.releaseImages();
   }
 
   headers(extra = {}) {
@@ -105,6 +105,10 @@ export class Api {
 
   workspaceRefs(workspace) {
     return this.get('/v1/workspaces/refs', { workspace });
+  }
+
+  workspaceDefaults(workspace) {
+    return this.get('/v1/workspaces/defaults', { workspace });
   }
 
   workspaces() {
@@ -166,6 +170,16 @@ export class Api {
       body: data,
       headers: { 'Content-Type': 'application/octet-stream' },
     });
+  }
+
+  /** Release the cached image blob URLs — all of them, or every session but
+   * `keep`. A detached session's transcript is gone; nothing can reuse them. */
+  releaseImages(keep = null) {
+    for (const [key, url] of this._images) {
+      if (keep && key.startsWith(`${keep}/`)) continue;
+      URL.revokeObjectURL(url);
+      this._images.delete(key);
+    }
   }
 
   async imageUrl(name, imageId) {

@@ -16,10 +16,10 @@ Screen {
     padding: 0;
     background: $c-bg;
     /* NOTE: transcript text colors do NOT come from CSS — the presenter
-       paints raw strips and gives every cell an explicit foreground base
-       (see Presenter.present in flow.py). The background deliberately stays
-       unstyled on text cells: a baked bgcolor would defeat Textual's
-       screen--selection highlight, so the bg comes from this rule instead. */
+       paints raw strips and gives every cell an explicit palette base, fg
+       AND bg (see Presenter.present in transcript.py), so the selection
+       highlight is re-applied over them there. This rule only fills the
+       empty area below the last row. */
 }
 
 StatusBar {
@@ -178,7 +178,6 @@ DiffSummary.expanded #diff-panel {
     width: 1fr;
     text-overflow: ellipsis;
     color: $c-text;
-    text-style: bold;
 }
 
 #diff-summary-add {
@@ -196,11 +195,11 @@ DiffSummary.expanded #diff-panel {
     width: auto;
     height: 1;
     margin-left: 1;
-    text-style: italic bold;
+    text-style: italic;
 }
 
 .diff-filter:hover {
-    text-style: italic bold underline;
+    text-style: italic underline;
 }
 
 #diff-summary-del {
@@ -224,7 +223,7 @@ DiffSummary.expanded #diff-panel {
 }
 
 #diff-summary-row.hovered > #diff-summary-text {
-    text-style: bold underline;
+    text-style: underline;
 }
 
 /* Expanded: the whole bar (summary, file list, diff pane) sits on a
@@ -261,13 +260,24 @@ DiffSummary.expanded #diff-body {
     /* Capped: past 16 rows the list scrolls under the summary line instead of
        growing the panel off the top of the screen (the scrollbar visual stays
        hidden app-wide; the wheel scrolls it, and DiffSummary keeps the active
-       row in view). */
+       row in view). Only the rows in this window (plus an overscan) are
+       mounted; spacers stand in for the rest so the scroll height is the
+       whole list (keep DIFF_LIST_ROWS in widgets.py in step with 16). */
     height: auto;
     max-height: 16;
     overflow-y: auto;
     /* Textual shows a spurious horizontal scrollbar on scroll containers
        even with no horizontal overflow; names ellipsize instead. */
     overflow-x: hidden;
+}
+
+/* Virtualization padding inside #diff-files: blank rows standing in for the
+   rows above/below the mounted window (their height is set in code). */
+.diff-spacer {
+    height: 0;
+    width: 1fr;
+    padding: 0;
+    margin: 0;
 }
 
 /* One click target in the list: a file row or an ignored-path group row. */
@@ -695,13 +705,20 @@ ConfirmScreen, RefsScreen, ListPicker, ToolsScreen {
     padding: 0 1;
 }
 
+#steer-items {
+    height: auto;
+    max-height: 4;  /* four rows, then scroll (hidden scrollbar app-wide) */
+    overflow-y: auto;
+    overflow-x: hidden;
+}
+
 #steer-queue-bar.visible {
     display: block;
     /* Separator between the queued messages and the input below. */
     border-bottom: solid $c-border;
 }
 
-#steer-queue-bar > .steer-item {
+#steer-items > .steer-item {
     width: 1fr;
 }
 

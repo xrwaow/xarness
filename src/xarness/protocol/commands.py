@@ -191,6 +191,9 @@ class CreateSessionRequest(BaseModel):
     cot_strength: str | None = None
     sandbox: str | None = None
     preset: str | None = None
+    # Plan/write mode is per session: an omitted mode starts the session in
+    # "write". The field's default keeps old clients valid; the host checks
+    # whether it was actually sent (``model_fields_set``).
     mode: Mode = "write"
     no_init_repo: bool = False
     use_sandbox: bool | None = None

@@ -58,7 +58,7 @@
       </header>
       <div class="body">
         <aside class="sidebar" id="sidebar" aria-label="Sessions and status" tabindex="-1">
-          <div class="session-list" id="session-list" role="list"></div>
+          <div class="session-list" id="session-list" role="group" aria-label="Sessions"></div>
           <div class="sidebar-foot">
             <div class="info" id="info"></div>
             <div class="sidebar-actions">
@@ -74,6 +74,7 @@
         <main class="main" id="main" data-view="home">
           <div class="logwrap">
             <div class="log" id="log" role="log" aria-live="polite" aria-label="Conversation" tabindex="0"></div>
+            <nav class="msg-rail" id="msg-rail" aria-label="Your messages" hidden></nav>
             <div class="home" id="home" aria-label="Home"></div>
             <button class="jump" id="jump" type="button" hidden>↓ jump to latest</button>
           </div>
@@ -139,7 +140,7 @@
         <aside class="diffview" id="diffview" aria-label="File diff" hidden></aside>
       </div>
     </div>
-    <div class="toast" id="toast" role="status" hidden></div>
+    <div class="toasts" id="toasts" role="status" aria-live="polite"></div>
     <dialog class="sheet" id="sheet">
       <form method="dialog" class="sheet-form">
         <header class="sheet-head">

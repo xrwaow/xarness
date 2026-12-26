@@ -24,10 +24,9 @@ from ..images import ImageRef
 # states (blocked on the ask tool / on a tool call), and ``saved`` is the
 # listing's not-loaded state; keeping them in one literal stops the clients
 # from shadowing the server's answer with their own enum.
-SessionState = Literal[
+State = Literal[
     "idle", "running", "compacting", "ask", "waiting", "saved",
 ]
-State = SessionState
 Mode = Literal["plan", "write"]
 
 
@@ -86,6 +85,23 @@ class RefInfo(BaseModel):
 
     path: str
     mount: str
+
+
+class SessionDefaults(BaseModel):
+    """The settings a session runs with, and the per-workspace defaults
+    remembered for its next session.
+
+    ``None`` means "no opinion": callers fall through to the config preset
+    or the profile's own value. A stored workspace record normally carries
+    concrete values for every field.
+
+    The plan/write mode is deliberately absent: it belongs to the session,
+    so a new chat never inherits another session's mode."""
+
+    model: str | None = None
+    cot_strength: str | None = None
+    sandbox: str | None = None
+    use_sandbox: bool | None = None
 
 
 class WorkspaceRefUpdate(BaseModel):
@@ -336,9 +352,10 @@ class WebUpdate(BaseModel):
 
 
 class StopResult(BaseModel):
-    """POST /v1/server/stop: the host is on its way down (sessions saved)."""
+    """POST /v1/server/stop: the host is on its way down (sessions saved).
 
-    stopping: bool = True
+    An empty body on purpose: the response going out is the only signal a
+    client needs, and none of them read a field from it."""
 
 
 class SessionSummary(BaseModel):
@@ -349,7 +366,7 @@ class SessionSummary(BaseModel):
     # "ask", "waiting" and "saved" are host-level states, not conversation
     # states: "ask" means the turn is blocked on the ask tool (the user owes
     # it an answer), "waiting" that it is blocked on a tool call.
-    state: SessionState = "saved"
+    state: State = "saved"
     # True while the host holds the Session in memory. A hosted session that
     # is not running reads ``idle``; only a saved-on-disk one reads ``saved``.
     # Clients use this to tell "warm but idle" from "not loaded".
@@ -363,6 +380,7 @@ class SessionSummary(BaseModel):
     # session saved before it existed has none — display the id instead.
     title: str | None = None
     model: str | None = None
+    mode: Mode = "write"
     sandbox: str | None = None
     last_user_message_at: str | None = None
     # Last write to disk: the listing's idea of "recently used".
@@ -474,7 +492,6 @@ class ConfigInfo(BaseModel):
 
     models: list[ModelInfo] = Field(default_factory=list)
     sandboxes: list[SandboxInfo] = Field(default_factory=list)
-    presets: list[str] = Field(default_factory=list)
     # What a fresh session starts on (from the default preset), so the
     # client's draft status bar shows real values before any session exists.
     default_model: str | None = None

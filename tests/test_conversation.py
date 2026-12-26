@@ -27,6 +27,25 @@ def test_steered_user_message_does_not_own_a_checkpoint() -> None:
     assert steered.id not in conversation.turns
 
 
+def test_rollback_to_a_steered_message_drops_from_its_turn() -> None:
+    """A message sent mid-turn has no checkpoint of its own, so its edits
+    belong to the turn it landed in: the drop starts at that turn's opening
+    message. Starting at the steered message would remove it and leave every
+    file it caused edited."""
+    conversation = Conversation()
+    opener = conversation.add(user_message("do it"))
+    conversation.begin_turn(opener, "a")
+    conversation.turns[opener.id].after_tree = "b"
+    steered = conversation.add(user_message("also this"))
+
+    plan = conversation.rollback_plan_to(steered)
+
+    assert plan.widened
+    assert plan.drop_from == 0
+    assert plan.user_text == "do it"
+    assert plan.revert_turns == [opener.id]
+
+
 def test_open_and_finished_turn() -> None:
     conversation = Conversation()
     user = conversation.add(user_message("hi"))

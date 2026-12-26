@@ -1,4 +1,4 @@
-"""The host process: runs sessions and serves the FastAPI app.
+"""The host service: owns sessions and serves the FastAPI app.
 
 One host owns many :class:`~xarness.session.Session` objects. It serves the
 API on a unix socket under the xarness data dir (mode 0600 in a 0700
@@ -11,9 +11,8 @@ period. ``xarness --server`` runs it in the foreground in persistent mode
 (never exits on its own); with a terminal it opens the live dashboard, and
 piped it prints the stats.
 
-**Hardening.** An exclusive startup lock keeps racing clients from
-spawning two hosts (the loser retries connecting); a stale socket file
-(connection refused) is removed and treated as "no host".
+The process side of that — spawning, attaching, the dashboard and the
+``python -m xarness.host`` entrypoint — lives at the bottom of this module.
 """
 
 from __future__ import annotations
@@ -38,6 +37,7 @@ from .config import (
     DEFAULT_CONFIG_PATH,
     ConfigError,
     CotStrength,
+    PresetSettings,
     SandboxSettings,
     SectionedConfig,
     ensure_config,
@@ -45,8 +45,8 @@ from .config import (
     resolve_api_key,
     save_preferences,
 )
-from .errors import SessionError
-from .gitwork import GitWorktreeError
+from .errors import SessionError, SessionNotFound
+from .gitwork import ChildTurn, GitWorktreeError
 from .probe import peek, probe_profile, resolve_max_context
 from .protocol import ServerInfo, ServerStats, SessionSummary
 from .sandbox import SandboxConfig, SandboxRuntime, ref_infos
@@ -57,6 +57,7 @@ from .workspace import (
     WorkspaceState,
     change_workspace_ref,
     has_workspace_state,
+    load_workspace_defaults,
     load_workspace_refs,
     open_workspace,
 )
@@ -216,6 +217,10 @@ class Host:
                 if opened is None:
                     return None
                 existing = self._workspace_states.setdefault(opened.root, opened)
+                # A session opened on a repo subdirectory resolves to the repo
+                # root's state: alias the key so it is not opened a second time
+                # (a second open would re-read the row and redo the snapshot).
+                self._workspace_states[root] = existing
             if persist:
                 existing.enable_persistence()
             return existing
@@ -232,18 +237,127 @@ class Host:
                 best = meta
         return (best.model, best.sandbox) if best else (None, None)
 
+    def _resolve_profile(
+        self, request: protocol.CreateSessionRequest, sectioned: SectionedConfig,
+        ws: Path, *,
+        defaults: protocol.SessionDefaults | None = None,
+    ) -> tuple[PresetSettings | None, str, ProviderProfile, str, SandboxSettings]:
+        """The model/sandbox a session starts on.
+
+        Precedence: explicit request (or explicitly named preset) > the
+        workspace defaults (the last active session's settings) > preset >
+        the legacy most-recently-saved meta fallback. ``defaults`` is None
+        when resuming a saved session, which keeps its own recorded settings."""
+        preset = sectioned.presets.get(request.preset or sectioned.default_preset)
+        stored = defaults
+        last_model, last_sandbox = self._workspace_last_used(ws)
+
+        def choose(required, remembered, fallback, last, resolve):
+            if required:
+                return required
+            if remembered:
+                try:
+                    resolve(remembered)
+                    return remembered
+                except ConfigError:
+                    LOG.warning(
+                        "ignoring workspace default %r: not in the config",
+                        remembered,
+                    )
+            return fallback or last
+
+        explicit = request.preset is not None
+        model_name = choose(
+            request.model or (preset.model if explicit and preset else None),
+            stored.model if stored else None,
+            preset.model if preset else None, last_model,
+            sectioned.resolve_model,
+        )
+        sandbox_name = choose(
+            request.sandbox or (preset.sandbox if explicit and preset else None),
+            stored.sandbox if stored else None,
+            preset.sandbox if preset else None, last_sandbox,
+            sectioned.resolve_sandbox,
+        )
+        try:
+            profile_name, profile = sectioned.resolve_model(model_name)
+            sandbox_key, settings = sectioned.resolve_sandbox(sandbox_name)
+        except ConfigError as exc:
+            raise SessionError(str(exc)) from exc
+        # Effort and container mode ride along only when the record came with
+        # the model/sandbox this session actually resolved to.
+        effort = request.cot_strength or (
+            stored.cot_strength if stored and request.model is None
+            and (stored.model is None or model_name == stored.model) else None
+        )
+        if effort:
+            try:
+                profile = profile.model_copy(
+                    update={"cot_strength": CotStrength(effort)})
+            except ValueError:
+                raise SessionError(
+                    f"unknown reasoning effort: {effort!r}"
+                ) from None
+        if (
+            stored and stored.use_sandbox is not None
+            and request.use_sandbox is None and request.sandbox is None
+            and request.preset is None
+            and (stored.sandbox is None or sandbox_key == stored.sandbox)
+        ):
+            settings = settings.model_copy(
+                update={"use_sandbox": stored.use_sandbox},
+            )
+        return preset, profile_name, profile, sandbox_key, settings
+
+    @staticmethod
+    def _subagent_model(
+        preset_settings: PresetSettings | None, profile_name: str,
+    ) -> str:
+        """Which model this session's subagents run. "same" borrows the
+        spawning agent's model (an override may have picked another one);
+        unset falls back to the preset's own model, which is usually what
+        the parent resolved to anyway."""
+        subagent_model = preset_settings.subagent_model if preset_settings else None
+        if subagent_model == "same":
+            return profile_name
+        if subagent_model is None:
+            return (
+                preset_settings.model if preset_settings and preset_settings.model
+                else profile_name
+            )
+        return subagent_model
+
+    async def _open_tracking(
+        self, ws: Path, settings: SandboxSettings,
+        request: protocol.CreateSessionRequest,
+    ) -> WorkspaceState | None:
+        """The workspace's tracked state, or None when tracking is off or
+        the workspace cannot be snapshotted (best-effort: the chat still
+        works without /diff and /undo)."""
+        if not settings.enable_tracking:
+            return None
+        try:
+            return await self.open_workspace(
+                ws, allow_init=not request.no_init_repo,
+                # A draft is a chat in the same workspace: its /diff, /accept
+                # and /reject act on the workspace's real tracked state, so it
+                # opens (and may write) the saved row like any other session.
+                # Only --no-session stays memory-only.
+                persist=not request.no_session,
+            )
+        except (GitWorktreeError, OSError) as exc:
+            LOG.warning("change tracking off for %s: %s", ws, exc)
+            return None
+
     async def _build_parts(
         self,
         request: protocol.CreateSessionRequest,
         *,
-        session_name: str,
         saved_sandbox_name: str | None = None,
         saved_sandbox_settings: SandboxSettings | None = None,
+        inherit_defaults: bool = True,
     ) -> SessionParts:
-        """Everything Session needs, from the sectioned config.
-
-        Model/sandbox precedence: explicit request > preset > the
-        workspace's most recently used choice > the default preset."""
+        """Everything Session needs, from the sectioned config."""
         try:
             sectioned = load_sectioned(self.config_path)
         except ConfigError as exc:
@@ -262,30 +376,11 @@ class Host:
                     f"({exc}): {ws}"
                 ) from None
 
-        preset_name = request.preset or sectioned.default_preset
-        preset_settings = sectioned.presets.get(preset_name)
-        last_model, last_sandbox = self._workspace_last_used(ws)
-        model_name = request.model or (
-            preset_settings.model if preset_settings else None
-        ) or last_model
-        sandbox_name = request.sandbox or (
-            preset_settings.sandbox if preset_settings else None
-        ) or last_sandbox
-        try:
-            profile_name, profile = sectioned.resolve_model(model_name)
-            sandbox_key, settings = sectioned.resolve_sandbox(sandbox_name)
-        except ConfigError as exc:
-            raise SessionError(str(exc)) from exc
-        # The creating client's effort pick (the footer chip) shadows the
-        # profile's own value for this session.
-        if request.cot_strength:
-            try:
-                profile = profile.model_copy(
-                    update={"cot_strength": CotStrength(request.cot_strength)})
-            except ValueError:
-                raise SessionError(
-                    f"unknown reasoning effort: {request.cot_strength!r}"
-                ) from None
+        preset_settings, profile_name, profile, sandbox_key, settings = (
+            self._resolve_profile(
+                request, sectioned, ws,
+                defaults=load_workspace_defaults(ws) if inherit_defaults else None,
+            ))
         # An existing session keeps the sandbox state it was saved with
         # (its /sandbox and /filter choices), not a fresh resolution.
         # Workspace refs are NEVER baked into the settings: they are per
@@ -312,43 +407,11 @@ class Host:
             if not request.draft:
                 raise SessionError(str(exc)) from exc
             api_key = None
-        # Which model this session's subagents run. "same" borrows the
-        # spawning agent's model (an override may have picked another one);
-        # unset falls back to the preset's own model, which is usually what
-        # the parent resolved to anyway.
-        subagent_model = preset_settings.subagent_model if preset_settings else None
-        if subagent_model == "same":
-            subagent_model = profile_name
-        elif subagent_model is None:
-            subagent_model = (
-                preset_settings.model if preset_settings and preset_settings.model
-                else profile_name
-            )
-
-        # Tracking off (profile or --enable_tracking false): no checkpoints,
-        # so skip the workspace scan instead of doing it and discarding the
-        # result. Otherwise open the workspace's state — the row already
-        # carries the baseline, so only a first run pays for a snapshot.
-        workspace_state: WorkspaceState | None = None
-        if settings.enable_tracking:
-            try:
-                workspace_state = await self.open_workspace(
-                    ws, allow_init=not request.no_init_repo,
-                    persist=not request.no_session and not request.draft,
-                )
-            except (GitWorktreeError, OSError) as exc:
-                # Tracking is best-effort: a workspace that cannot be
-                # snapshotted (too big, git missing, index refused) must never
-                # stop the session from starting — the chat works without
-                # /diff and /undo.
-                LOG.warning("change tracking off for %s: %s", ws, exc)
-                workspace_state = None
-
+        workspace_state = await self._open_tracking(ws, settings, request)
         sandbox = SandboxRuntime.open(
             ws, settings, workspace_state, name=sandbox_key,
             extra_refs=workspace_refs,
         )
-
         return SessionParts(
             workspace=ws,
             profile=profile,
@@ -358,7 +421,7 @@ class Host:
             sandbox=sandbox,
             workspace_state=workspace_state,
             tool_output_limit=sectioned.tool_output_limit,
-            subagent_model=subagent_model,
+            subagent_model=self._subagent_model(preset_settings, profile_name),
             # Copy: a session toggles its own servers in memory, and the
             # sectioned config object is cached/shared across sessions.
             mcp=sectioned.mcp.model_copy(deep=True),
@@ -383,23 +446,23 @@ class Host:
         until /tools or their first message) until :meth:`_promote_session`
         promotes them."""
         self.sessions[session.name] = session
-        session.ensure_facts()
         if session.draft:
+            session.ensure_facts()
             return
-        session.ensure_mcp()
-        if persist:
-            session._persist()
-        self._broadcast_session(session)
-        self._schedule_stats(session.workspace_state)
+        self._publish(session, persist=persist)
 
     async def _promote_session(self, session: Session) -> None:
         """Promote a draft session on its first user message: enable
         persistence, start MCP, and publish it to session-list watchers."""
         if session.workspace_state is not None and not session.no_save:
             session.workspace_state.enable_persistence()
-        session.ensure_mcp()
+        self._publish(session, persist=not session.no_save)
+
+    def _publish(self, session: Session, *, persist: bool) -> None:
+        """Warm a listed session's probes and announce it to the watchers."""
         session.ensure_facts()
-        if not session.no_save:
+        session.ensure_mcp()
+        if persist:
             session._persist()
         self._broadcast_session(session)
         self._schedule_stats(session.workspace_state)
@@ -408,21 +471,33 @@ class Host:
         self, request: protocol.CreateSessionRequest,
     ) -> Session:
         name = session_store.new_session_name()
-        parts = await self._build_parts(request, session_name=name)
-        session = Session(
-            **parts.session_kwargs(name),
-            mode=request.mode,
-            no_save=request.no_session,
-            draft=request.draft,
-            view=request.view,
+        # Plan/write mode is tracked per session, never inherited from the
+        # workspace: an omitted mode starts in "write".
+        mode = request.mode
+        parts = await self._build_parts(request)
+        session = parts.build(
+            name, mode=mode, no_save=request.no_session,
+            draft=request.draft, view=request.view,
         )
         self._register_session(
             session, persist=not request.no_session and not request.draft,
         )
         if request.first_message:
-            await session.execute(
-                protocol.SendMessage(text=request.first_message),
-            )
+            try:
+                await session.execute(
+                    protocol.SendMessage(text=request.first_message),
+                )
+            except BaseException:
+                # The send was refused: do not leave the session (and its
+                # sandbox) hosted for a request that failed, nor the row the
+                # registration wrote — the listing would keep an empty session
+                # nobody ever got to use. Evicting first flushes the pending
+                # persist (which would otherwise re-create the row after the
+                # delete), then the row goes and the removal is broadcast.
+                await self._evict(session)
+                if session_store.delete_session(name):
+                    self._broadcast_removed([name])
+                raise
         return session
 
     def _next_agent_name(self, parent_name: str) -> str:
@@ -507,7 +582,20 @@ class Host:
             # A cancelled tool call must not leave the child running: stop()
             # cancels its turn, flushes the save and closes its shell.
             self.sessions.pop(name, None)
+            # Read the parent's open turn before the await: the parent's turn
+            # can finish while the child unwinds, and its checkpoint must
+            # still get the child's turns.
+            open_turn = parent.conversation.open_turn
             await child.shutdown()
+            # The child's turn ran inside the parent's, so its edits are the
+            # parent turn's work too: keep its checkpoint on the parent turn so
+            # /undo of the parent reverses them as well.
+            if open_turn is not None:
+                open_turn.children += [
+                    ChildTurn(session=child.name, turn_id=turn_id,
+                              before_tree=t.before_tree, after_tree=t.after_tree)
+                    for turn_id, t in child.conversation.turns.items()
+                ]
             # Still on disk: the row falls back to its saved meta.
             self._broadcast_released(name)
 
@@ -526,7 +614,7 @@ class Host:
 
     async def _load_session_locked(self, name: str) -> Session:
         if session_store.load_meta(name) is None:
-            raise SessionError(f"no saved session named {name!r}")
+            raise SessionNotFound(f"no saved session named {name!r}")
         try:
             state = await asyncio.to_thread(session_store.load_state, name)
         except (OSError, ValueError, KeyError) as exc:
@@ -543,12 +631,13 @@ class Host:
         parts = await self._build_parts(
             protocol.CreateSessionRequest(
                 workspace=state.workspace, model=state.profile,
+                cot_strength=state.cot_strength,
             ),
-            session_name=name,
             saved_sandbox_name=state.sandbox_name,
             saved_sandbox_settings=state.sandbox_settings,
+            inherit_defaults=False,
         )
-        session = Session.load(name, parts=parts, state=state)
+        session = await Session.load(name, parts=parts, state=state)
         self._register_session(session)
         return session
 
@@ -558,7 +647,10 @@ class Host:
             if session.state != "idle":
                 raise SessionError("wait for the current turn to finish before deleting")
             await self._evict(session)
-        deleted = session_store.delete_session(name)
+        try:
+            deleted = session_store.delete_session(name)
+        except ValueError as exc:
+            raise SessionError(str(exc)) from exc
         if deleted:
             # Gone for good: the eviction above pushed the saved row, this
             # takes the row away entirely (saved-only sessions get this too).
@@ -619,7 +711,7 @@ class Host:
             if session.draft or not same_path(session.workspace, workspace):
                 continue
             summaries.append(session.summary())
-        if active is None or active is False:
+        if active is not True:
             hosted_names = {
                 name for name, s in self.sessions.items() if not s.draft
             }
@@ -629,8 +721,8 @@ class Host:
                 if not same_path(meta.workspace, workspace):
                     continue
                 summaries.append(meta)
-        if active is True:
-            summaries = [s for s in summaries if s.active]
+        if active is not None:
+            summaries = [s for s in summaries if s.active == active]
         summaries.sort(key=lambda s: s.last_user_message_at or s.name, reverse=True)
         if window is not None:
             start, stop = parse_range(window, len(summaries))
@@ -892,6 +984,25 @@ class Host:
                     pending.append(child)
         return subtree
 
+    def workspace_defaults(self, workspace: str) -> protocol.SessionDefaults:
+        """The defaults a new session in ``workspace`` starts with: the
+        folder's last active session's settings over the config preset."""
+        ws = Path(workspace).expanduser().resolve()
+        stored = load_workspace_defaults(ws)
+        try:
+            _, profile_name, profile, sandbox_key, settings = self._resolve_profile(
+                protocol.CreateSessionRequest(workspace=str(ws)),
+                load_sectioned(self.config_path), ws, defaults=stored,
+            )
+        except (ConfigError, SessionError):
+            return stored or protocol.SessionDefaults()
+        return protocol.SessionDefaults(
+            model=profile_name,
+            cot_strength=profile.cot_strength.value,
+            sandbox=sandbox_key,
+            use_sandbox=settings.use_sandbox,
+        )
+
     def workspace_refs(self, workspace: str) -> list[protocol.RefInfo]:
         """Canonical workspace refs, without hosting a session."""
         ws = Path(workspace).expanduser().resolve()
@@ -997,10 +1108,9 @@ class Host:
                 name=name, use_sandbox=sectioned.resolve_sandbox(name)[1].use_sandbox)
             for name in sectioned.sandboxes
         ]
-        presets = list(sectioned.presets)
         default_model = sectioned.default_preset_model()
         return protocol.ConfigInfo(
-            models=models, sandboxes=sandboxes, presets=presets,
+            models=models, sandboxes=sandboxes,
             default_model=default_model,
             default_sandbox=sectioned.default_preset_sandbox(),
         )
@@ -1144,6 +1254,7 @@ class Host:
             if web is not None:
                 await self.enable_web(web)
             self._reaper = loop.create_task(self._reap())
+            self._reaper.add_done_callback(self._record_reaper)
             if on_ready is not None:
                 on_ready()
             while True:
@@ -1221,35 +1332,51 @@ class Host:
                 return
             except TimeoutError:
                 pass
-            now = time.monotonic()
-            ttl = _idle_ttl()
-            warm = False
-            for session in list(self.sessions.values()):
-                if session.is_active:
-                    inactive.pop(session.name, None)
-                    continue
-                since = inactive.setdefault(session.name, now)
-                if now - since < ttl:
-                    warm = True
-                    continue
+            try:
+                quiet_since = await self._reap_once(inactive, quiet_since)
+            except Exception:  # noqa: BLE001 - the lifecycle loop must survive
+                LOG.exception("the session reaper failed")
+
+    async def _reap_once(
+        self, inactive: dict[str, float], quiet_since: float | None,
+    ) -> float | None:
+        """One reaper tick (see :meth:`_reap`); returns the new quiet clock."""
+        now = time.monotonic()
+        ttl = _idle_ttl()
+        warm = False
+        for session in list(self.sessions.values()):
+            if session.is_active:
                 inactive.pop(session.name, None)
-                session._persist()
-                await self._evict(session)
-            # Sessions that left the host by another path (unload, delete)
-            # must not keep their clock around.
-            for name in [n for n in inactive if n not in self.sessions]:
-                del inactive[name]
-            if warm or any(s.is_active for s in self.sessions.values()):
-                quiet_since = None
-            elif self.persistent or self.web is not None:
-                # A browser listener is a reason to stay: it outlives the
-                # sessions, and a UI pointed at a dead port is worse than an
-                # idle process. `--kill` still ends it.
-                quiet_since = None
-            elif quiet_since is None:
-                quiet_since = now
-            elif now - quiet_since >= GRACE_SECONDS:
-                self._shutdown_event.set()
+                continue
+            since = inactive.setdefault(session.name, now)
+            if now - since < ttl:
+                warm = True
+                continue
+            inactive.pop(session.name, None)
+            session._persist()
+            await self._evict(session)
+        # Sessions that left the host by another path (unload, delete)
+        # must not keep their clock around.
+        for name in [n for n in inactive if n not in self.sessions]:
+            del inactive[name]
+        if warm or any(s.is_active for s in self.sessions.values()):
+            return None
+        if self.persistent or self.web is not None:
+            # A browser listener is a reason to stay: it outlives the
+            # sessions, and a UI pointed at a dead port is worse than an
+            # idle process. `--kill` still ends it.
+            return None
+        if quiet_since is None:
+            return now
+        if now - quiet_since >= GRACE_SECONDS:
+            self._shutdown_event.set()
+        return quiet_since
+
+    def _record_reaper(self, task: asyncio.Task[None]) -> None:
+        """Report a reaper that died: without it sessions are never evicted
+        and a non-persistent host never exits on its own."""
+        if not task.cancelled() and task.exception() is not None:
+            LOG.error("the session reaper stopped", exc_info=task.exception())
 
     async def request_shutdown(self, delay: float = 0) -> None:
         """Stop the host; a delay lets a caller's HTTP response go out first
@@ -1263,18 +1390,88 @@ class Host:
             self._shutdown_event.set()
 
 
+def _socket_alive_at(path: Path) -> bool:
+    """Whether something is listening at ``path``."""
+    if not path.exists():
+        return False
+    try:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(1.0)
+        sock.connect(str(path))
+        sock.close()
+        return True
+    except (TimeoutError, OSError):
+        return False
+
+
+def _lan_address() -> str | None:
+    """The machine's primary LAN address, for the printed URL (best effort:
+    a UDP connect sends no packet, but an offline host has no route)."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.connect(("192.0.2.1", 9))  # TEST-NET-1: never actually reached
+        address = sock.getsockname()[0]
+        return None if address.startswith("127.") else address
+    except OSError:
+        return None
+    finally:
+        sock.close()
+
+
+def _web_urls(web: WebListen) -> list[str]:
+    """The URLs to print: the bind address, plus the LAN address when the
+    listener is reachable from other machines."""
+    if web.bind in ("0.0.0.0", "::"):
+        urls = [f"http://127.0.0.1:{web.port}/"]
+        lan = _lan_address()
+        if lan:
+            urls.append(f"http://{lan}:{web.port}/")
+        return urls
+    return [f"http://{web.bind}:{web.port}/"]
+
+
+def _format_stats(stats: ServerStats) -> str:
+    """The one-line session/client/token summary shared by the foreground
+    stats printer and the periodic live-stats loop."""
+    states = ", ".join(
+        f"{state}={count}" for state, count in sorted(stats.by_state().items())
+    ) or "none"
+    return (
+        f"sessions: {len(stats.sessions)} ({states}), "
+        f"clients: {stats.clients_attached}, "
+        f"tokens: {stats.total_input_tokens} in / "
+        f"{stats.total_output_tokens} out"
+    )
+
+
+def web_listen(
+    *,
+    bind: str = DEFAULT_WEB_HOST,
+    port: int = DEFAULT_WEB_PORT,
+    token: str | None = None,
+) -> WebListen:
+    """The browser-facing listener, with a token when it is not loopback.
+
+    The API can run shell commands in the workspace, so an address reachable
+    from the LAN never goes unauthenticated."""
+    web = WebListen(bind=bind, port=port, token=token or None)
+    if not web.loopback and not web.token:
+        web = WebListen(
+            bind=web.bind, port=web.port, token=secrets.token_urlsafe(18),
+        )
+    return web
+
+
 # ---------------------------------------------------------------------------
 # uvicorn server
 
 
 async def _start_unix_server(host: Host):
-    import uvicorn
-
     from .api import create_app
+
     # Facts for "auto" config profiles (draft footer, pickers): probed
     # once per host, in the background.
     host.start_config_probes()
-    app = create_app(host)
     if host.unix_socket.exists():
         if _socket_alive_at(host.unix_socket):
             raise RuntimeError(
@@ -1282,8 +1479,10 @@ async def _start_unix_server(host: Host):
                 "— never unbinding a live socket"
             )
         host.unix_socket.unlink()  # stale socket from a dead host
-    config = uvicorn.Config(app, log_level="warning", uds=str(host.unix_socket))
-    return await _serve_uvicorn(config, wait_for=lambda: host.unix_socket)
+    return await _serve_app(
+        create_app(host), uds=str(host.unix_socket),
+        wait_for=lambda: host.unix_socket,
+    )
 
 
 async def _start_web_server(host: Host):
@@ -1294,20 +1493,18 @@ async def _start_web_server(host: Host):
     what lets ``enable_web`` retune it without rebinding. It gates ``/v1/*``
     when set (one is always set off loopback — see :func:`web_listen`).
     """
-    import uvicorn
-
     from .api import create_app
+
     web = host.web
     assert web is not None
     app = create_app(
         host, admin=False,
         auth=lambda: host.web.token if host.web is not None else None,
     )
-    config = uvicorn.Config(
-        app, host=web.bind, port=web.port, log_level="warning",
-    )
     try:
-        return await _serve_uvicorn(config, wait_for=lambda: None)
+        return await _serve_app(
+            app, host=web.bind, port=web.port, wait_for=lambda: None,
+        )
     except (OSError, SystemExit) as exc:
         # A bind that went wrong after the probe (another process took the
         # port in between): uvicorn answers with a raw ``sys.exit`` from
@@ -1316,6 +1513,14 @@ async def _start_web_server(host: Host):
             f"cannot listen on {web.bind}:{web.port} ({_bind_reason(exc)}) — "
             "check --host/--port, or that the port is free",
         ) from None
+
+
+async def _serve_app(app, *, wait_for, **config_kwargs):
+    """One uvicorn listener serving ``app`` (see :func:`_serve_uvicorn`)."""
+    import uvicorn
+
+    config = uvicorn.Config(app, log_level="warning", **config_kwargs)
+    return await _serve_uvicorn(config, wait_for=wait_for)
 
 
 def _probe_bind(bind: str, port: int) -> None:
@@ -1433,20 +1638,6 @@ def connect_or_spawn(
     finally:
         fcntl.flock(lock_handle, fcntl.LOCK_UN)
         lock_handle.close()
-
-
-def _socket_alive_at(path: Path) -> bool:
-    """Whether something is listening at ``path``."""
-    if not path.exists():
-        return False
-    try:
-        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        sock.settimeout(1.0)
-        sock.connect(str(path))
-        sock.close()
-        return True
-    except (TimeoutError, OSError):
-        return False
 
 
 def _socket_alive() -> bool:
@@ -1705,24 +1896,11 @@ def _run_dashboard(
         print(f"{left} · {_format_stats(view.stats)}", flush=True)
 
 
-def _format_stats(stats: ServerStats) -> str:
-    """The one-line session/client/token summary shared by the foreground
-    stats printer and the periodic live-stats loop."""
-    states = ", ".join(
-        f"{state}={count}" for state, count in sorted(stats.by_state().items())
-    ) or "none"
-    return (
-        f"sessions: {len(stats.sessions)} ({states}), "
-        f"clients: {stats.clients_attached}, "
-        f"tokens: {stats.total_input_tokens} in / "
-        f"{stats.total_output_tokens} out"
-    )
-
-
 def _print_live_stats() -> None:
     """Print the stats of the host already listening on the socket."""
-    import httpx
     try:
+        import httpx
+
         with httpx.Client(
             transport=httpx.HTTPTransport(uds=str(SOCKET_PATH)),
             base_url="http://localhost", timeout=5.0,
@@ -1741,32 +1919,6 @@ def _print_live_stats() -> None:
 
 # ---------------------------------------------------------------------------
 # web UI (``xarness --web``)
-
-
-def _lan_address() -> str | None:
-    """The machine's primary LAN address, for the printed URL (best effort:
-    a UDP connect sends no packet, but an offline host has no route)."""
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    try:
-        sock.connect(("192.0.2.1", 9))  # TEST-NET-1: never actually reached
-        address = sock.getsockname()[0]
-        return None if address.startswith("127.") else address
-    except OSError:
-        return None
-    finally:
-        sock.close()
-
-
-def _web_urls(web: WebListen) -> list[str]:
-    """The URLs to print: the bind address, plus the LAN address when the
-    listener is reachable from other machines."""
-    if web.bind in ("0.0.0.0", "::"):
-        urls = [f"http://127.0.0.1:{web.port}/"]
-        lan = _lan_address()
-        if lan:
-            urls.append(f"http://{lan}:{web.port}/")
-        return urls
-    return [f"http://{web.bind}:{web.port}/"]
 
 
 def _web_banner(info: protocol.WebInfo, workspace: Path | None = None) -> None:
@@ -1792,24 +1944,6 @@ def _web_banner(info: protocol.WebInfo, workspace: Path | None = None) -> None:
         )
 
 
-def web_listen(
-    *,
-    bind: str = DEFAULT_WEB_HOST,
-    port: int = DEFAULT_WEB_PORT,
-    token: str | None = None,
-) -> WebListen:
-    """The browser-facing listener, with a token when it is not loopback.
-
-    The API can run shell commands in the workspace, so an address reachable
-    from the LAN never goes unauthenticated."""
-    web = WebListen(bind=bind, port=port, token=token or None)
-    if not web.loopback and not web.token:
-        web = WebListen(
-            bind=web.bind, port=web.port, token=secrets.token_urlsafe(18),
-        )
-    return web
-
-
 def main(argv: list[str] | None = None) -> None:
     """Host process entrypoint: ``python -m xarness.host`` (auto-start mode)."""
     host = Host(persistent=False)
@@ -1820,4 +1954,8 @@ def main(argv: list[str] | None = None) -> None:
 
 
 if __name__ == "__main__":
+    # `-m xarness.host` (the spawn command): run the canonical module's
+    # entrypoint, so the `__main__` copy never owns a second Host class.
+    from xarness.host import main
+
     main()

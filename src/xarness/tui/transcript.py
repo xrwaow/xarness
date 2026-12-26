@@ -4,16 +4,19 @@ The item types and :class:`Transcript` are pure data — no Textual, no Rich —
 so a fresh snapshot (``load``) and the live event stream (``apply``) build
 the same items and a mid-turn attach cannot drift from a live turn.
 
-:class:`Presenter` turns those items into strips for the chat log, a
-``textual_flowview.FlowView`` that paints only the visible rows
-(O(viewport) — one widget regardless of transcript length), so a 1k+ message
-session scrolls as smoothly as a fresh one. Interactions map onto FlowView's
-model:
+:class:`Presenter` turns those items into strips for the chat log
+(``ChatFlowView``, a ``textual_flowview.FlowView``) that paints only the
+visible rows (O(viewport) — one widget regardless of transcript length), so a
+1k+ message session scrolls as smoothly as a fresh one. Interactions map onto
+FlowView's model:
 
-* click-to-expand tool calls / thinking blocks — ``AgentApp.on_flow_view_clicked``
-  flips the item's ``expanded`` flag and calls ``entry.update()``;
+* click-to-expand tool calls / thinking blocks / the compaction handoff —
+  ``AgentApp.on_flow_view_clicked`` flips the item's ``expanded`` flag and
+  calls ``entry.update()``;
 * streaming — deltas mutate the item and bump the entry; the presenter keeps
-  per-item strip caches so a flush re-renders only the live tail;
+  per-item caches of *laid-out* rows, so a flush renders only the live tail
+  (an append-only body extends its rows, and the piece a shimmer tick
+  changes is cached apart from the body under it);
 * the shimmer ("Thinking", "Running <tool>", "Processing") — pure style:
   the sweep phase is derived from the shared wall-time clock at render time
   (``shimmer_now``); ``FlowView.animate_entry`` ticks only drive repaints
@@ -27,16 +30,15 @@ import re
 import time
 import traceback
 from dataclasses import dataclass, field
-from enum import Enum
-from functools import singledispatch
 from pathlib import Path
-from typing import ClassVar
+from typing import Callable, ClassVar
 
 from markdown_it import MarkdownIt
 from rich import box
 from rich.cells import cell_len
 from rich.console import Console
 from rich.markdown import (
+    CodeBlock as RichCodeBlock,
     Heading as RichHeading,
     ListItem as RichListItem,
     Markdown as RichMarkdown,
@@ -76,12 +78,13 @@ from ..util import format_duration, format_elapsed, format_tokens, format_usage
 from .tool_view import (
     HEADER_MAX,
     ToolCallView,
+    ToolPhase,
     body_renderable,
     display_name,
     live_parts as _stream_parts,
     summary_text as _tool_summary_text,
 )
-from .widgets import highlight_code
+from .widgets import NOTICE_GLYPHS, highlight_code
 
 _MD_PARSER = MarkdownIt().enable("strikethrough").enable("table")
 
@@ -135,15 +138,6 @@ def split_settled(text: str) -> tuple[str, str]:
     if settle_to <= 0:
         return "", text
     return "".join(complete_lines[:settle_to]), "".join(complete_lines[settle_to:]) + trailing
-
-
-class ToolStatus(Enum):
-    """Lifecycle of one tool call, driving the status-dot color in the UI."""
-
-    MAKING_CALL = "making_call"  # yellow — arguments streaming / call in flight
-    PARSING_ERROR = "parsing_error"  # red — model produced invalid arguments JSON
-    CALL_SUCCEEDED = "call_succeeded"  # green
-    CALL_FAILED = "call_failed"  # red — tool ran but errored
 
 
 # ---------------------------------------------------------------------------
@@ -249,12 +243,13 @@ class AssistantItem(TranscriptItem):
 
 @dataclass
 class ThinkingItem(TranscriptItem):
-    """Reasoning channel. Click toggles the text; the pill shows the time."""
+    """Reasoning channel. Collapsed by default: the pill shows the time and,
+    while streaming, the CoT line being written. Click toggles the text."""
 
     parts: list[str] = field(default_factory=list)
     done: bool = False
     duration: float | None = None
-    expanded: bool = True
+    expanded: bool = False
     # The round's reasoning-token spend, stamped once ``RoundComplete``
     # carries it (the deltas themselves report no counts). None until then,
     # and when the provider reports none.
@@ -263,21 +258,24 @@ class ThinkingItem(TranscriptItem):
     # "Thinking 4s" pill. Never used for the settled duration, which stays
     # the host's measurement.
     started: float | None = None
+    # last_line's cache (the newest line, keyed by total text length).
+    _last_len: int = field(default=-1, repr=False, compare=False)
+    _last: str = field(default="", repr=False, compare=False)
 
     @property
     def reasoning(self) -> str:
         return "".join(self.parts)
 
     def finish(self, duration: float | None) -> None:
-        """Collapse to a summary. The first duration (stamped when the block
-        ends) wins; a later one only fills an unknown ("…") duration."""
+        """Settle the block. The first duration (stamped when the block
+        ends) wins; a later one only fills an unknown ("…") duration. Never
+        collapses: an expanded CoT stays open until the user clicks it."""
         if self.done:
             if duration is not None and self.duration is None:
                 self.duration = duration
             return
         self.done = True
         self.duration = duration
-        self.expanded = False  # auto-collapse once the round moves on
 
     def running_time(self, now: float | None = None) -> str:
         """The live elapsed text, empty once settled or without a start
@@ -286,6 +284,19 @@ class ThinkingItem(TranscriptItem):
         if self.done or self.started is None or now is None:
             return ""
         return format_elapsed(max(0.0, now - self.started))
+
+    def last_line(self) -> str:
+        """The CoT line being streamed: the collapsed pill's preview (empty
+        once settled). Cached by text length so a shimmer tick does not
+        re-split a long CoT on every frame."""
+        if self.done:
+            return ""
+        total = sum(map(len, self.parts))
+        if total != self._last_len:
+            self._last_len = total
+            text = self.reasoning.rstrip()
+            self._last = text[text.rfind("\n") + 1:].strip()
+        return self._last
 
     def summary_text(self, now: float | None = None) -> str:
         """The pill: live running time while streaming, then the host's
@@ -297,8 +308,8 @@ class ThinkingItem(TranscriptItem):
             elapsed = self.running_time(now)
             return f"Thinking {elapsed}" if elapsed else "Thinking"
         text = (
-            f"Thought for {format_elapsed(self.duration)}"
-            if self.duration is not None else "Thought for …"
+            f"Thinking {format_elapsed(self.duration)}"
+            if self.duration is not None else "Thinking …"
         )
         return f"{text} · {format_tokens(self.tokens)} tokens" if self.tokens else text
 
@@ -306,8 +317,8 @@ class ThinkingItem(TranscriptItem):
         return not self.done
 
     def handle_click(self, app) -> bool:
-        """Toggleable at any time — mid-stream too (the user can collapse
-        the live CoT and reopen it; finish() re-collapses at round end)."""
+        """Toggleable at any time — mid-stream too: collapsing the live CoT
+        swaps its body for the last-line preview, and reopens it."""
         self.expanded = not self.expanded
         return True
 
@@ -323,25 +334,25 @@ class ToolItem(TranscriptItem):
     name: str
     args: str = ""
     output: str = ""
-    status: ToolStatus = ToolStatus.MAKING_CALL
+    status: ToolPhase = ToolPhase.MAKING_CALL
     expanded: bool = False
     usage: Usage | None = None  # subagent spend (live, then final)
 
     STATUS_COLOR_KEY: ClassVar = {
-        ToolStatus.MAKING_CALL: "warning",
-        ToolStatus.PARSING_ERROR: "error",
-        ToolStatus.CALL_SUCCEEDED: "success",
-        ToolStatus.CALL_FAILED: "error",
+        ToolPhase.MAKING_CALL: "warning",
+        ToolPhase.PARSING_ERROR: "error",
+        ToolPhase.CALL_SUCCEEDED: "success",
+        ToolPhase.CALL_FAILED: "error",
     }
     STATUS_VERB: ClassVar = {
-        ToolStatus.MAKING_CALL: "Running",
-        ToolStatus.PARSING_ERROR: "Failed",
-        ToolStatus.CALL_SUCCEEDED: "",
-        ToolStatus.CALL_FAILED: "Failed",
+        ToolPhase.MAKING_CALL: "Running",
+        ToolPhase.PARSING_ERROR: "Failed",
+        ToolPhase.CALL_SUCCEEDED: "",
+        ToolPhase.CALL_FAILED: "Failed",
     }
 
     def streaming(self) -> bool:
-        return self.status is ToolStatus.MAKING_CALL
+        return self.status is ToolPhase.MAKING_CALL
 
     def handle_click(self, app) -> bool:
         self.expanded = not self.expanded
@@ -410,9 +421,25 @@ class TurnSummaryItem(TranscriptItem):
 
 @dataclass
 class DividerItem(TranscriptItem):
-    """A divider line (the compaction handoff marker)."""
+    """The compaction handoff: a click-to-expand panel over the summary.
+
+    Collapsed by default; expanded, the summary prose sits under the header
+    inside the same panel (see the presenter's ``_divider``)."""
+
+    full_width = True
+
+    HEADER = "earlier conversation, summarized"
 
     text: str
+    expanded: bool = False
+
+    def handle_click(self, app) -> bool:
+        """Toggle the summary: the whole panel is one click target."""
+        self.expanded = not self.expanded
+        return True
+
+    def leading_blanks(self, prev) -> int:
+        return 0 if prev is None else 1
 
 
 def turn_summary(messages) -> TurnSummaryItem | None:
@@ -571,7 +598,7 @@ class Transcript:
             if message.reasoning:
                 self.items.append(ThinkingItem(
                     parts=[message.reasoning], done=True,
-                    duration=message.timing.reasoning_seconds, expanded=False,
+                    duration=message.timing.reasoning_seconds,
                     tokens=(
                         message.usage.reasoning_tokens
                         if message.usage is not None else None
@@ -589,9 +616,9 @@ class Transcript:
                 result = results.get(call.call_id)
                 if result is not None:
                     item.status = (
-                        ToolStatus.CALL_SUCCEEDED if result.status == "ok"
-                        else ToolStatus.PARSING_ERROR if result.status == "parse_error"
-                        else ToolStatus.CALL_FAILED
+                        ToolPhase.CALL_SUCCEEDED if result.status == "ok"
+                        else ToolPhase.PARSING_ERROR if result.status == "parse_error"
+                        else ToolPhase.CALL_FAILED
                     )
                     item.output = result.content
                     # Local-only spend of a tool that ran its own rounds.
@@ -600,9 +627,9 @@ class Transcript:
                     # The snapshot says the turn is running, so an unanswered
                     # call is the one in flight. Claiming "interrupted" here
                     # is what made a reattach mid-tool look like a dead turn.
-                    item.status = ToolStatus.MAKING_CALL
+                    item.status = ToolPhase.MAKING_CALL
                 else:
-                    item.status = ToolStatus.CALL_FAILED
+                    item.status = ToolPhase.CALL_FAILED
                     item.output = "interrupted"
                 self.tool_blocks[call.call_id] = item
                 self.items.append(item)
@@ -637,13 +664,13 @@ class Transcript:
             item.args = call.arguments
             item.output = call.content
             if call.status is None:
-                item.status = ToolStatus.MAKING_CALL
+                item.status = ToolPhase.MAKING_CALL
             elif call.status == "parse_error":
-                item.status = ToolStatus.PARSING_ERROR
+                item.status = ToolPhase.PARSING_ERROR
             elif call.status == "ok":
-                item.status = ToolStatus.CALL_SUCCEEDED
+                item.status = ToolPhase.CALL_SUCCEEDED
             else:
-                item.status = ToolStatus.CALL_FAILED
+                item.status = ToolPhase.CALL_FAILED
         if self.thinking is not None and (partial.content or partial.tool_calls):
             # Reasoning precedes the answer/tool phase; settle it without a
             # duration. The stamp that would have ended the block is not part
@@ -778,9 +805,9 @@ class Transcript:
                 item.usage = event.usage
             else:
                 item.status = (
-                    ToolStatus.PARSING_ERROR if event.status == "parse_error"
-                    else ToolStatus.CALL_SUCCEEDED if event.status == "ok"
-                    else ToolStatus.CALL_FAILED
+                    ToolPhase.PARSING_ERROR if event.status == "parse_error"
+                    else ToolPhase.CALL_SUCCEEDED if event.status == "ok"
+                    else ToolPhase.CALL_FAILED
                 )
                 item.output = event.content
             return [item]
@@ -828,8 +855,8 @@ class Transcript:
         # repaint timer) outlives the interrupt. Mirrors the "interrupted"
         # result the host persists, so a reload shows the same state.
         for item in self.tool_blocks.values():
-            if item.status is ToolStatus.MAKING_CALL:
-                item.status = ToolStatus.CALL_FAILED
+            if item.status is ToolPhase.MAKING_CALL:
+                item.status = ToolPhase.CALL_FAILED
                 item.output = item.output or "interrupted"
                 changed.append(item)
         return changed
@@ -984,7 +1011,8 @@ def shimmer_now(span: float) -> float:
 def shimmer_text(
     label: str, base_color: str, peak_color: str, phase: float,
 ) -> Text:
-    """One frame of the shimmer sweep (the former ShimmerText widget)."""
+    """One frame of the shimmer sweep (the former ShimmerText widget):
+    colored only, the sweep is in the color, never a bold face."""
     text = Text()
     peak = phase - theme.SHIMMER_BAND_WIDTH
     half_band = max(theme.SHIMMER_BAND_WIDTH / 2, 1e-6)
@@ -994,58 +1022,88 @@ def shimmer_text(
         # ``blend_hex(fg, bg, alpha)`` weights its first argument, so pass
         # the peak first to get the base at intensity 0 and peak at 1.
         color = _lerp_hex(peak_color, base_color, intensity)
-        text.append(ch, style=Style(color=color, bold=intensity > 0.6))
+        text.append(ch, style=Style(color=color))
     return text
-
-
-_GLYPHS = {"error": "✗ ", "warn": "! ", "success": "✓ "}
 
 
 # ---------------------------------------------------------------------------
 # presenter
 
 
+@dataclass(slots=True)
+class _Settled:
+    """A growing body rendered so far: ``text`` is its settled prefix and
+    ``rows``/``copy`` the laid-out rows for it."""
+
+    key: tuple
+    text: str
+    rows: list[Strip]
+    copy: list[RowCopy]
+
+
+def _split_lines(text: str) -> tuple[str, str]:
+    """Split at the last newline: the closed lines and the open line still
+    being written (Rich wraps each line on its own, so closed rows are
+    final)."""
+    cut = text.rfind("\n")
+    return ("", text) if cut < 0 else (text[:cut + 1], text[cut + 1:])
+
+
+def _tail_fit(text: str, budget: int) -> str:
+    """The newest end of ``text`` that fits in ``budget`` cells, led by an
+    ellipsis when the head was dropped (the pill shifts left as the line
+    grows)."""
+    room = budget - 1  # one cell for the ellipsis
+    if room < 0:
+        return ""
+    if cell_len(text) <= budget:
+        return text
+    tail = text[len(text) - room:] if room else ""
+    while cell_len(tail) > room:
+        tail = tail[1:]
+    return "…" + tail
+
+
 class Presenter:
-    """FlowPresenter for the transcript items. Cheap by construction: each
-    item caches its rendered strips and a flush re-renders only what changed
-    (the live tail), so ``entry.update()`` at streaming rate stays bounded."""
+    """FlowPresenter for the transcript items. Each item caches its rendered
+    rows, so a flush re-renders only what changed — the open tail of a
+    streaming block, or just the pill over it — bounded by new text, not by
+    the item's size."""
 
     def __init__(self) -> None:
         self.epoch = 0  # bumped on /theme; part of every cache key
-        # Per-entry strip caches live here, not on the (pure-data) items:
-        # entry.id -> (key, strips), and a per-entry chunk cache for the
-        # settled assistant blocks.
-        self._cache: dict[int, tuple] = {}
+        # Per-entry caches live here, not on the (pure-data) items: rendered
+        # pieces, settled assistant chunks, append-only bodies, the args
+        # parse (re-parsed only when the text grows) and the click hit boxes.
+        self._parts: dict[int, dict] = {}
         self._chunks: dict[int, dict] = {}
-        # (len(args), live label parts) — streaming args are re-parsed only
-        # when the text grows, not on every shimmer frame.
+        self._bodies: dict[int, _Settled] = {}
         self._args_cache: dict[int, tuple] = {}
-        # entry.id -> (leading blanks, (undo row, its ink width) | None) of
-        # the last presented user message; clicks are hit-tested against it.
+        # entry.id -> (leading blanks, (undo row, first column, end column) | None)
+        # of the last presented user message; clicks are hit-tested against it.
         self._hits: dict[int, tuple] = {}
+        # Every cache above, so the bookkeeping below clears, forgets and
+        # prunes them as one set.
+        self._caches = (
+            self._parts, self._chunks, self._bodies, self._args_cache,
+            self._hits,
+        )
 
     def invalidate(self) -> None:
         self.epoch += 1
-        self._cache.clear()
-        self._chunks.clear()
-        self._args_cache.clear()
-        self._hits.clear()
+        self.reset()
         push_rich_theme()
 
     def reset(self) -> None:
         """Forget all cached strips (the transcript was rebuilt)."""
-        self._cache.clear()
-        self._chunks.clear()
-        self._args_cache.clear()
-        self._hits.clear()
+        for cache in self._caches:
+            cache.clear()
         self._index_cache = None
 
     def forget(self, entry) -> None:
         """Drop every cached render for one removed entry."""
-        self._cache.pop(entry.id, None)
-        self._chunks.pop(entry.id, None)
-        self._args_cache.pop(entry.id, None)
-        self._hits.pop(entry.id, None)
+        for cache in self._caches:
+            cache.pop(entry.id, None)
         self._index_cache = None
 
     def _prune(self, entries) -> None:
@@ -1055,10 +1113,10 @@ class Presenter:
         otherwise keep its strips (and could be confused with a later entry
         reusing nothing but memory). Called only when the caches outgrow the
         live model, so presenting stays O(1) per item."""
-        if len(self._cache) <= max(64, 4 * len(entries)):
+        if max(len(cache) for cache in self._caches) <= max(64, 4 * len(entries)):
             return
         live = {entry.id for entry in entries}
-        for cache in (self._cache, self._chunks, self._args_cache, self._hits):
+        for cache in self._caches:
             for key in [key for key in cache if key not in live]:
                 del cache[key]
         self._index_cache = None
@@ -1068,42 +1126,26 @@ class Presenter:
         if entries is not None:
             self._prune(entries)
         item = entry.item
-        # Reserve room for the left inset *before* rendering: non-user rows
-        # get one cell prepended below, so they must wrap to `width - 1`.
-        # Rendering them at `width` and then cropping the joined row back to
-        # `width` slices the last glyph off any line that reaches the edge
-        # (visible as words losing their final letter).
-        item_width = width if item.full_width else max(1, width - 1)
         try:
-            strips, copy = render_item(item, self, entry, item_width)
+            strips, copy = render_item(item, self, entry, width)
         except Exception as exc:
             # FlowView only surfaces `{type}: {exc}` — without the traceback
             # a render bug is undebuggable. Log the full trace (re-raise so
             # the entry still shows the error panel; this is NOT a fallback).
             _log_render_traceback(item, exc)
             raise
-        # Every non-user row carries the old `padding: 0 1` left inset.
-        # User rows are the full-width surface box and skip it (a transparent
-        # gutter column would punch a hole in the box's background).
-        # Cells MUST carry an explicit bg: FlowView's strip path does not
-        # route transparent cells through the widget CSS, so bg-less cells
-        # fall through to the TERMINAL's default colors (dark bg / light fg
-        # on most terminals) — indistinguishable from the dark palettes by
-        # luck, glaringly wrong on light ones.
-        base_style = Style(color=theme.PALETTE["text"], bgcolor=theme.PALETTE["bg"])
-        if not item.full_width:
-            inset = Strip.blank(1, base_style)
-            strips = [
-                Strip.join([inset, s]).adjust_cell_length(width) for s in strips
-            ]
-            copy = [c.shift(1) for c in copy]
+        # The item's own rows come back laid out (see _lay_out): the left
+        # inset and the palette base belong to the renderer, because a
+        # streaming renderer caches rows that are already final and appends
+        # only the new ones. What is left here is the spacing *between* items.
+        base_style = _base_style()
         # Vertical rhythm (the old widget CSS is ignored here — the presenter
         # paints raw strips, so it owns the spacing):
         if item.full_width:
             # Old UserMessage CSS: `padding: 1 0` (surface-coloured blank row
             # inside the box, above and below the text).
-            pad = Strip.blank(width, Style(bgcolor=theme.PALETTE["surface"]))
-            pad_copy = RowCopy(skip=isinstance(item, UserItem))
+            pad = self._pad_row(item, width)
+            pad_copy = RowCopy(skip=isinstance(item, (UserItem, DividerItem)))
             strips = [pad, *strips, pad]
             copy = [pad_copy, *copy, pad_copy]
         leading = item.leading_blanks(self._previous_item(entry))
@@ -1114,20 +1156,50 @@ class Presenter:
                 Strip.blank(width, base_style) for _ in range(leading)
             ] + strips
             copy = [RowCopy()] * leading + copy
-        # Give every cell an explicit palette base (fg AND bg). Cell styles
-        # win, so user pads, diff tints and syntax colors are kept. The
-        # drag-selection highlight is unaffected: ChatFlowView.render_line
-        # re-applies the selection span with cell styles overridden.
-        strips = [s.apply_style(base_style) for s in strips]
         if isinstance(item, UserItem):
             # The whole box is one click target (the message, its padding,
             # the rows above/below it) except the undo line, which only
             # reacts on its own text. ``leading`` blanks sit between
-            # messages, outside the box.
-            self._hits[entry.id] = (leading, _undo_span(strips))
+            # messages, outside the box; ``_user`` recorded the undo row
+            # inside it.
+            undo = self._hits[entry.id][1]
+            if undo is not None:
+                # The box's own top pad sits above its rows, the leading
+                # blanks above the box.
+                top = leading + (1 if item.full_width else 0)
+                undo = (undo[0] + top, undo[1], undo[2])
+            self._hits[entry.id] = (leading, undo)
         return TaggedPresentation(
             height=len(strips), strips=strips, copy=tuple(copy),
         )
+
+    def _pad_row(self, item, width: int) -> Strip:
+        """The full-width surface row padding a full-width item above and
+        below: plain for the user box, with the compaction panel's accent bar
+        continuing through it for the handoff."""
+        p = theme.PALETTE
+        style = Style(color=p["text"], bgcolor=p["surface"])
+        if isinstance(item, DividerItem):
+            bar = Style(color=p["accent"], bgcolor=p["surface"])
+            return Strip(
+                [Segment("▌", bar), Segment(" " * max(0, width - 1), style)],
+                width,
+            )
+        return Strip.blank(width, style)
+
+    def _part(self, entry, name: str, key: tuple, build):
+        """Render one independently changing piece of an item, cached under
+        ``key`` — the cheap path for an item composed of parts that change at
+        different rates (a shimmering pill over a body that only grows, a
+        tool's header over its output): a tick that changes one part does not
+        re-render the rest."""
+        parts = self._parts.setdefault(entry.id, {})
+        cached = parts.get(name)
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        value = build()
+        parts[name] = (key, value)
+        return value
 
     def _previous_item(self, entry) -> object | None:
         """The item immediately above ``entry`` (O(1) per entry via index cache)."""
@@ -1159,7 +1231,9 @@ class Presenter:
                 if token_text(image) in item.text:
                     continue  # the token itself already shows the attachment
                 rows.append(Text(token_text(image), style=p["muted"]))
+            undo_row = None
             if item.undo_armed and item.message_id:
+                undo_row = len(rows)
                 rows.append(Text(UNDO_LABEL, style=f"italic {p['accent']}"))
             # First row carries the "›" marker; wrapped lines hang-indent under
             # it. Every row gets the surface background (the old UserMessage
@@ -1167,6 +1241,7 @@ class Presenter:
             bg = Style(bgcolor=p["surface"])
             strips: list[Strip] = []
             copy: list[RowCopy] = []
+            undo = None
             for i, r in enumerate(rows):
                 block, flags = _prefix_strips(*render_tagged(r, width - 2), width)
                 if i == 0:
@@ -1174,11 +1249,18 @@ class Presenter:
                         Strip([_seg("› ", p["muted"])], 2),
                         block[0].crop(2, width),
                     ])
+                if i == undo_row:
+                    # The undo line's own text (the row starts with the same
+                    # two-cell indent every row gets): its click target.
+                    undo = (len(strips), 2, 2 + cell_len(UNDO_LABEL))
                 strips.extend(s.apply_style(bg) for s in block)
                 copy.extend(c.shift(2) for c in flags)
-            return strips, copy
+            return strips, copy, undo
 
-        return _cached(self, entry, key, build)
+        strips, copy, undo = self._part(entry, "item", key, build)
+        # The hit box is recorded with no leading gap; present() shifts it.
+        self._hits[entry.id] = (0, undo)
+        return _lay_out(item, strips, copy, width)
 
     def user_click_target(self, entry, x: int, y: int) -> str | None:
         """What a click at ``(x, y)`` hit in a presented user message:
@@ -1199,6 +1281,7 @@ class Presenter:
     def _assistant(self, entry, width: int) -> tuple[list[Strip], list[RowCopy]]:
         item: AssistantItem = entry.item
         p = theme.PALETTE
+        inner = _item_width(item, width)
         body: list[Strip] = []
         copy: list[RowCopy] = []
         chunks = self._chunks.setdefault(entry.id, {})
@@ -1208,17 +1291,22 @@ class Presenter:
             # A heading on the very first line of the answer gets no blank
             # line above it; a heading that opens a later chunk does.
             pad_leading = bool(body)
-            key = (i, self.epoch, width, pad_leading)
+            key = (i, self.epoch, inner, pad_leading)
             cached = chunks.get(key)
             if cached is None:
-                cached = _settled_tagged(chunk, width, pad_leading=pad_leading)
+                # Laid out, not raw: a settled chunk's rows are final, so a
+                # delta only pays for the open tail below.
+                cached = _lay_out(
+                    item, *_settled_tagged(chunk, inner, pad_leading=pad_leading),
+                    width,
+                )
                 chunks[key] = cached
             body.extend(cached[0])
             copy.extend(cached[1])
         tail = item.live.rstrip()
         if tail:
-            tail_strips, tail_copy = render_tagged(
-                Text(tail, style=p["text"]), width,
+            tail_strips, tail_copy = _lay_out(
+                item, *render_tagged(Text(tail, style=p["text"]), inner), width,
             )
             body.extend(tail_strips)
             copy.extend(tail_copy)
@@ -1232,82 +1320,125 @@ class Presenter:
         item: ThinkingItem = entry.item
         p = theme.PALETTE
         now = time.monotonic()
-        # The live running time is drawn dimmed, like a settled block's
-        # detail: only the label sweeps.
+        # The live running time and the last-line preview are drawn dimmed,
+        # like a settled block's detail: only the label sweeps.
         label = item.summary_text()
         elapsed = item.running_time(now)
+        # Collapsed while streaming, the pill streams the CoT line being
+        # written; expanded, that line is already the body's last row.
+        preview = "" if item.expanded else item.last_line()
         # Shimmer phase derives at render time; settled items keep a stable
         # cache key (phase None).
         phase = None if item.done else shimmer_now(
             len(label) + 2 * theme.SHIMMER_BAND_WIDTH
         )
-        key = (self.epoch, width, item.expanded, len(item.reasoning),
-               item.done, item.duration, item.tokens, phase)
+        # The pill is the only row a shimmer tick changes. Keying it apart
+        # from the reasoning body is what keeps a long CoT from re-rendering
+        # twelve times a second (see _reasoning for the body's own cache).
+        key = (self.epoch, width, item.done, label, elapsed, preview, phase)
 
         def build():
+            inner = _item_width(item, width)
             if item.done:
-                pill = Text(
-                    item.summary_text(),
-                    style=f"italic {p['muted']}",
-                )
+                pill = Text(item.summary_text(), style=f"italic {p['muted']}")
             else:
-                pill = shimmer_text(
-                    label, *theme.SHIMMER_THINKING, phase=phase,
-                )
+                pill = shimmer_text(label, *theme.SHIMMER_THINKING, phase=phase)
                 if elapsed:
                     pill.append(f" {elapsed}", style=p["muted"])
-            strips, starts = render_tagged(pill, width)
-            if item.expanded:
-                body, body_starts = _prefix_strips(
-                    *render_tagged(
-                        Text(item.reasoning, style=f"italic {p['reasoning']}"),
-                        width - 2,
-                    ),
-                    width,
-                )
-                strips.extend(body)
-                starts.extend(body_starts)
-            return strips, starts
+                if preview:
+                    # Same max as a tool header; past it the window shifts
+                    # left so the text being written stays visible.
+                    room = min(inner, HEADER_MAX) - cell_len(pill.plain) - 3
+                    if tail := _tail_fit(preview, room):
+                        pill.append(f" · {tail}", style=p["muted"])
+            return _lay_out(item, *render_tagged(pill, inner), width)
 
-        return _cached(self, entry, key, build)
+        strips, starts = self._part(entry, "pill", key, build)
+        if item.expanded:
+            body, body_starts = self._reasoning(entry, item, width)
+            strips = strips + body
+            starts = starts + body_starts
+        return strips, starts
+
+    def _reasoning(
+        self, entry, item: ThinkingItem, width: int,
+    ) -> tuple[list[Strip], list[RowCopy]]:
+        """The expanded CoT body: the closed lines' rows are kept and only
+        the newly completed lines and the open last line are rendered.
+
+        Rich wraps each line of a ``Text`` on its own, so a row above the
+        last newline is final at a fixed width whatever arrives after it.
+        The body is append-only, so its rows extend instead of re-wrapping
+        end to end on every delta (a width/theme change, or any edit to the
+        settled text, rebuilds)."""
+        key = (self.epoch, width)
+        settled, tail = _split_lines(item.reasoning)
+        state = self._bodies.get(entry.id)
+        rows, copy, fresh = [], [], settled
+        if state is not None and state.key == key and settled.startswith(state.text):
+            rows, copy, fresh = state.rows, state.copy, settled[len(state.text):]
+        if fresh:
+            new_rows, new_copy = self._reasoning_rows(item, fresh, width)
+            rows, copy = rows + new_rows, copy + new_copy
+        self._bodies[entry.id] = _Settled(key, settled, rows, copy)
+        if not tail:
+            return rows, copy
+        tail_rows, tail_copy = self._reasoning_rows(item, tail, width)
+        return rows + tail_rows, copy + tail_copy
+
+    def _reasoning_rows(
+        self, item: ThinkingItem, text: str, width: int,
+    ) -> tuple[list[Strip], list[RowCopy]]:
+        """Rows for one slice of the CoT: wrapped at the body width, hung two
+        cells under the pill, and laid out like every other row."""
+        inner = _item_width(item, width)
+        return _lay_out(item, *_prefix_strips(*render_tagged(
+            Text(text, style=f"italic {theme.PALETTE['reasoning']}"), inner - 2,
+        ), inner), width)
 
     # -- tool call ----------------------------------------------------------
 
     def _tool(self, entry, width: int) -> tuple[list[Strip], list[RowCopy]]:
         item: ToolItem = entry.item
         p = theme.PALETTE
+        inner = _item_width(item, width)
         label = item.name
         phase = (
             shimmer_now(len(label) + 2 * theme.SHIMMER_BAND_WIDTH)
-            if item.status is ToolStatus.MAKING_CALL else None
+            if item.status is ToolPhase.MAKING_CALL else None
         )
-        key = (self.epoch, width, item.expanded, item.status, len(item.args),
-               len(item.output), phase,
-               None if item.usage is None else (
-                   item.usage.input_tokens, item.usage.output_tokens,
-                   item.usage.approximate, item.usage.additions,
-                   item.usage.deletions,
-               ))
         view = ToolCallView(
             name=item.name, args=item.args, output=item.output,
             status=item.status, expanded=item.expanded,
         )
-        if item.status is ToolStatus.MAKING_CALL:
+        if item.status is ToolPhase.MAKING_CALL:
             cached = self._args_cache.get(entry.id)
             if cached is None or cached[0] != len(item.args):
                 cached = (len(item.args), _stream_parts(item.name, item.args))
                 self._args_cache[entry.id] = cached
             live_name, live_detail = cached[1]
 
-        def build():
-            if item.status is ToolStatus.MAKING_CALL:
+        # The header and the body are cached apart: a shimmer tick or a
+        # usage update changes one row of header, and must not re-render an
+        # expanded body (a live ``run_bash`` output can be long).
+        head_key = (
+            self.epoch, width, item.expanded, item.status, len(item.args),
+            phase,
+            None if item.usage is None else (
+                item.usage.input_tokens, item.usage.output_tokens,
+                item.usage.approximate, item.usage.additions,
+                item.usage.deletions,
+            ),
+        )
+
+        def build_head():
+            if item.status is ToolPhase.MAKING_CALL:
                 name, detail = live_name, live_detail
                 dot = Text("•", style=p["warning"])
-                # The name sits at the body's text color, brightening
-                # through the sweep; the args stay dimmed.
-                head = shimmer_text(
-                    name, p["text"], theme.SHIMMER_THINKING[1], phase=phase,
-                )
+                # The name rests on the theme's title base (text on a dark
+                # palette, muted on a light one) and brightens through the
+                # sweep; the args stay dimmed.
+                head = shimmer_text(name, *theme.SHIMMER_TITLE, phase=phase)
                 if detail:
                     head.append(" " + detail, style=p["muted"])
             else:
@@ -1317,23 +1448,28 @@ class Presenter:
                 head.append(" " + format_usage(item.usage), style=p["muted"])
             # The header never wraps: it is cropped to the same max size for
             # every tool (and to the available width on narrow terminals).
-            head.truncate(max(0, min(width, HEADER_MAX) - 2), overflow="ellipsis")
-            strips, starts = render_tagged(Text.assemble(dot, " ", head), width)
-            if item.expanded:
-                body, body_starts = _prefix_strips(
-                    *render_tagged(body_renderable(view), width - 2),
-                    width,
-                    _seg("│ ", p["border"]),
-                )
-                strips.extend(body)
-                starts.extend(body_starts)
-            return strips, starts
+            head.truncate(max(0, min(inner, HEADER_MAX) - 2), overflow="ellipsis")
+            return _lay_out(
+                item, *render_tagged(Text.assemble(dot, " ", head), inner), width,
+            )
 
-        return _cached(self, entry, key, build)
+        strips, starts = self._part(entry, "head", head_key, build_head)
+        if not item.expanded:
+            return strips, starts
+        body, body_starts = self._part(
+            entry, "body",
+            (self.epoch, width, item.status, len(item.args), len(item.output)),
+            lambda: _lay_out(item, *_prefix_strips(
+                *render_tagged(body_renderable(view), inner - 2), inner,
+                _seg("│ ", p["border"]),
+            ), width),
+        )
+        return strips + body, starts + body_starts
 
     # -- the pending strip ---------------------------------------------------
 
-    def _shimmering(self, item: PendingItem, width: int) -> tuple[list[Strip], list[RowCopy]]:
+    def _shimmering(self, entry, width: int) -> tuple[list[Strip], list[RowCopy]]:
+        item: PendingItem = entry.item
         p = theme.PALETTE
         # The running time is drawn dimmed, like a settled block's detail:
         # only the label sweeps.
@@ -1347,29 +1483,74 @@ class Presenter:
         )
         if item.hint:
             head.append(f"  ({item.hint})", style=p["muted"])
-        return render_tagged(head, width)
+        return _lay_out(
+            item, *render_tagged(head, _item_width(item, width)), width,
+        )
 
     # -- one-liners -----------------------------------------------------------
 
-    def _line(self, item: LineItem, width: int) -> tuple[list[Strip], list[RowCopy]]:
+    def _line(self, entry, width: int) -> tuple[list[Strip], list[RowCopy]]:
+        item: LineItem = entry.item
         p = theme.PALETTE
         color_key = {
             "error": "error", "warn": "warning", "success": "success",
             "info": "muted", "hint": "muted",
         }.get(item.kind, "muted")
-        glyph = _GLYPHS.get(item.kind, "")
+        glyph = NOTICE_GLYPHS.get(item.kind, "")
         text = Text(f"{glyph}{item.text}", style=p[color_key])
-        return render_tagged(text, width)
+        return _lay_out(
+            item, *render_tagged(text, _item_width(item, width)), width,
+        )
 
-    def _footer(self, item: TurnSummaryItem, width: int) -> tuple[list[Strip], list[RowCopy]]:
+    def _footer(self, entry, width: int) -> tuple[list[Strip], list[RowCopy]]:
         """The per-turn footer: wall time and ``↑in ↓out`` token spend."""
+        item: TurnSummaryItem = entry.item
         text = f"Worked for {format_duration(item.total)}"
         if item.busy is not None and item.idle is not None:
             text += (f" ({format_duration(item.busy)} | "
                      f"{format_duration(item.idle)})")
         if item.usage is not None:
             text += f" · {format_usage(item.usage)}"
-        return render_tagged(Text(text, style=theme.PALETTE["muted"]), width)
+        return _lay_out(item, *render_tagged(
+            Text(text, style=theme.PALETTE["muted"]), _item_width(item, width),
+        ), width)
+
+    def _divider(self, entry, width: int) -> tuple[list[Strip], list[RowCopy]]:
+        """The compaction handoff: a full-width surface panel with an accent
+        bar down its left edge, the header above the summary prose (shown
+        only when clicked open) — the web UI's handoff card."""
+        item: DividerItem = entry.item
+        p = theme.PALETTE
+        key = (self.epoch, width, item.expanded, item.text)
+
+        def build():
+            bg = Style(bgcolor=p["surface"])
+            prefix = Strip([
+                Segment("▌", Style(color=p["accent"], bgcolor=p["surface"])),
+                Segment("  ", bg),
+            ], 3)
+            content_w = max(1, width - 3)
+            head, flags = render_tagged(
+                Text(DividerItem.HEADER, style=Style(
+                    color=p["accent"], bgcolor=p["surface"],
+                )),
+                content_w,
+            )
+            rows = [s.apply_style(bg) for s in head]
+            if item.expanded:
+                body, body_copy = _settled_tagged(item.text, content_w)
+                rows.extend(s.apply_style(bg) for s in body)
+                flags = list(flags) + body_copy
+            return _lay_out(item, [
+                Strip.join([prefix, row.adjust_cell_length(content_w)]
+                           ).adjust_cell_length(width)
+                for row in rows
+            ], [
+                # Drop the bar and its padding when the row is copied.
+                RowCopy(f.starts, f.chrome + 3, f.skip, f.source) for f in flags
+            ], width)
+
+        return self._part(entry, "item", key, build)
 
 
 class _BorderedTableElement(RichTableElement):
@@ -1377,13 +1558,13 @@ class _BorderedTableElement(RichTableElement):
 
     rich.markdown defaults to ``box.SIMPLE`` (no outer or column borders),
     which reads as loose text in the transcript. Render through rich's
-    ``Table`` with a rounded border instead, keeping the palette's
+    ``Table`` with a square-cornered border instead, keeping the palette's
     ``markdown.table.border``/``markdown.table.header`` styles and the
     cell wrapping a narrow transcript needs."""
 
     def __rich_console__(self, console, options):
         table = Table(
-            box=box.ROUNDED,
+            box=box.SQUARE,
             style="markdown.table.border",
             show_edge=True,
             show_lines=True,
@@ -1408,12 +1589,13 @@ class _BorderedTableElement(RichTableElement):
 
 
 class _Heading(RichHeading):
-    """Left-aligned headings.
+    """Left-aligned headings that keep their `#` markers.
 
     rich's Heading implementation differs between versions (14.1 renders h1
     as a centered Panel; later versions center it via LEVEL_ALIGN), so
     implement the small TextElement contract directly instead of relying on
-    either.
+    either. The `#` run is rendered in the heading's own style (colored and
+    bold), so a heading reads as markdown on screen, not just as bold text.
     """
 
     @classmethod
@@ -1425,8 +1607,11 @@ class _Heading(RichHeading):
         self.style_name = f"markdown.{tag}"
 
     def on_enter(self, context) -> None:
-        self.text = Text()
         context.enter_style(self.style_name)
+        self.text = Text()
+        self.text.append(
+            f"{'#' * int(self.tag[1:])} ", context.current_style,
+        )
 
     def on_leave(self, context) -> None:
         context.leave_style()
@@ -1447,8 +1632,17 @@ class _ListItem(RichListItem):
         lines = console.render_lines(self.elements, options, style=self.style)
         style = console.get_style(style_name, default="none")
         padding = Segment(" " * len(marker), style)
-        for i, line in enumerate(lines):
-            yield Segment(marker, style) if i == 0 else padding
+        first = True
+        for line in lines:
+            # A fence's leading gap row (private-use cells only) must not eat
+            # the marker: it would land on a blank row that is dropped later.
+            if first and all(
+                ch in " \t" or 0xE000 <= ord(ch) <= 0xF8FF
+                for ch in "".join(segment.text for segment in line)
+            ):
+                continue
+            yield Segment(marker, style) if first else padding
+            first = False
             yield from line
             yield Segment("\n")
 
@@ -1461,15 +1655,69 @@ class _ListItem(RichListItem):
         )
 
 
+# The cell a nested fence pads itself with: one private-use character the
+# markdown being rendered cannot contain (see :func:`_gap_marker`), so the
+# blank-row filter in :func:`_settled_tagged` can tell the fence's gap rows
+# from a real blank line inside its code.
+_GAP_CELL = "\ue000"
+
+
+def _gap_marker(source: str) -> str:
+    """A private-use character ``source`` cannot contain (the marker is read
+    back off the rendered rows). It stays one cell, so a wrapped row still
+    carries it."""
+    for code in range(0xE000, 0xF8FF):
+        if chr(code) not in source:
+            return chr(code)
+    return _GAP_CELL * 2  # every PUA char in one message: match the run
+
+
+def _code_block(code: str, language: str) -> Text:
+    """A code body, palette-highlighted (a bare block stays uncolored)."""
+    return highlight_code(code, language=language) if language else Text(code)
+
+
+class _CodeBlock(RichCodeBlock):
+    """rich.markdown's code block, drawn with the transcript's own palette.
+
+    A fence nested in a list item or quote reaches us only through
+    rich.markdown; the two marker rows survive the blank-row filter for one
+    blank line above and below the block."""
+
+    gap: str = _GAP_CELL
+
+    @classmethod
+    def create(cls, markdown, token):
+        """rich builds the element from the token; the gap rides on the
+        markdown instance that asked for this render."""
+        element = super().create(markdown, token)
+        element.gap = getattr(markdown, "code_gap", _GAP_CELL)
+        return element
+
+    def __rich_console__(self, console, options):
+        language = "" if self.lexer_name == "text" else self.lexer_name
+        yield Text(self.gap)
+        yield _code_block(str(self.text).rstrip(), language)
+        yield Text(self.gap)
+
+
 class _Markdown(RichMarkdown):
-    """rich.markdown with boxed tables, left-aligned headings, and markdown
-    list markers."""
+    """rich.markdown with boxed tables, left-aligned headings, palette code
+    blocks, and markdown list markers."""
+
+    def __init__(self, markdown: str, *, code_gap: str = _GAP_CELL) -> None:
+        super().__init__(markdown)
+        # Read by _CodeBlock.create: the row a nested fence pads with, so the
+        # blank-row filter can tell a code gap from a real blank.
+        self.code_gap = code_gap
 
     elements: ClassVar[dict[str, type]] = dict(
         RichMarkdown.elements,
         heading_open=_Heading,
         table_open=_BorderedTableElement,
         list_item_open=_ListItem,
+        fence=_CodeBlock,
+        code_block=_CodeBlock,
     )
 
 
@@ -1477,6 +1725,19 @@ class _Markdown(RichMarkdown):
 # tables, '▌' quotes) carry their verbatim markdown source for copy.
 _RAW_COPY_TOKENS = frozenset({"blockquote_open", "table_open"})
 _block_seq = 0
+
+
+def _code_rows(token, width: int) -> list[tuple[Strip, RowCopy]]:
+    """A top-level fence as (row, copy) pairs: its inner layout, minus the
+    outer blank rows."""
+    rendered, flags = render_tagged(
+        _code_block(token.content, token.info.strip()), width,
+    )
+    keep = [i for i, strip in enumerate(rendered) if strip.text.strip()]
+    if not keep:
+        return []
+    rows = rendered[keep[0]:keep[-1] + 1]
+    return list(zip(rows, flags[keep[0]:keep[-1] + 1]))
 
 
 def _settled_tagged(
@@ -1487,13 +1748,16 @@ def _settled_tagged(
     Parsed into top-level markdown-it blocks so headings get a blank line
     above, code fences get one above and below (with bare fences left
     uncolored), and blockquotes/tables carry their verbatim markdown source
-    on their :class:`RowCopy` metadata for copy. ``pad_leading`` controls
-    whether a block on the chunk's first line gets top padding (False for an
-    answer's first line).
+    on their :class:`RowCopy` metadata for copy. A fence nested in a list or
+    quote renders the same way, at the nesting's indent (see
+    :class:`_CodeBlock`). ``pad_leading`` controls whether a block on the
+    chunk's first line gets top padding (False for an answer's first line).
     """
     global _block_seq
     lines = text.splitlines()
     tokens = _MD_PARSER.parse(text)
+    # One marker for the whole chunk, absent from its source (see _gap_marker).
+    gap = _gap_marker(text)
     strips: list[Strip] = []
     copy: list[RowCopy] = []
     seen_content = pad_leading
@@ -1504,11 +1768,7 @@ def _settled_tagged(
         raw = "\n".join(lines[token.map[0]:token.map[1]]).strip("\n")
         is_fence = token.type == "fence"
         if is_fence:
-            language = token.info.strip()
-            part = (
-                highlight_code(token.content, language=language)
-                if language else Text(token.content)
-            )
+            pairs = _code_rows(token, width)
             source = None
             pad_top = seen_content
         else:
@@ -1516,7 +1776,9 @@ def _settled_tagged(
                 continue
             # rich.markdown collapses single newlines into spaces; make them
             # hard breaks so "line1\nline2" renders as two lines.
-            part = _Markdown(re.sub(r"(?<!\n)\n(?!\n)", "  \n", raw))
+            part = _Markdown(
+                re.sub(r"(?<!\n)\n(?!\n)", "  \n", raw), code_gap=gap,
+            )
             has_raw_child = token.type in _RAW_COPY_TOKENS
             if not has_raw_child and token.nesting == 1:
                 for child in tokens[idx + 1:]:
@@ -1531,15 +1793,27 @@ def _settled_tagged(
             else:
                 source = None
             pad_top = token.type == "heading_open" and seen_content
-
-        rendered, flags = render_tagged(part, width)
-        if is_fence:  # code keeps its inner layout, minus the outer blank rows
-            keep = [i for i, s in enumerate(rendered) if s.text.strip()]
-            pairs = list(zip(rendered, flags))[keep[0]:keep[-1] + 1] if keep else []
-        else:
+            rendered, flags = render_tagged(part, width)
             # Drop rich.markdown's inter-block blank strips so prose stays
-            # contiguous.
-            pairs = [(s, f) for s, f in zip(rendered, flags) if s.text.strip()]
+            # contiguous, keeping the fence gap rows and everything between
+            # them (a nested fence's own blank lines included).
+            pairs = []
+            in_code = marker_row = False
+            for strip, flag in zip(rendered, flags):
+                # A substring test is safe: the marker char is absent from the
+                # source, so only a fence's gap row can carry it (with the
+                # nesting's own chrome). A run of marker rows is one wrapped
+                # gap row.
+                if gap in strip.text:
+                    if not marker_row:
+                        marker_row = True
+                        in_code = not in_code
+                        if pairs or strips or seen_content:
+                            pairs.append((Strip.blank(width), RowCopy()))
+                    continue
+                marker_row = False
+                if in_code or strip.text.strip():
+                    pairs.append((strip, flag))
         if not pairs:
             continue
         seen_content = True
@@ -1564,7 +1838,7 @@ def _tool_head(item: ToolItem, view: ToolCallView) -> Text:
     verb = item.STATUS_VERB[item.status]
     name = display_name(item.name)
     head = Text(f"{verb} {name}" if verb else name)
-    if item.status is ToolStatus.CALL_SUCCEEDED and not (
+    if item.status is ToolPhase.CALL_SUCCEEDED and not (
         item.expanded and item.name == "run_bash"
     ):
         # The summary is ``displayed name + detail``; append just the detail
@@ -1573,70 +1847,59 @@ def _tool_head(item: ToolItem, view: ToolCallView) -> Text:
     return head
 
 
-@singledispatch
+# item type -> the presenter method that renders it. A table, not a
+# singledispatch registry: every item class is concrete and local, so the
+# renderer is one lookup.
+_RENDERERS: dict[type, Callable[[Presenter, object, int], tuple[list[Strip], list[RowCopy]]]] = {
+    UserItem: Presenter._user,
+    AssistantItem: Presenter._assistant,
+    ThinkingItem: Presenter._thinking,
+    ToolItem: Presenter._tool,
+    PendingItem: Presenter._shimmering,
+    LineItem: Presenter._line,
+    TurnSummaryItem: Presenter._footer,
+    DividerItem: Presenter._divider,
+}
+
+
 def render_item(item, presenter, entry, width: int) -> tuple[list[Strip], list[RowCopy]]:
-    return render_tagged(Text(repr(item)), width)
+    """Render one transcript item at the full ``width``: its type's presenter
+    method (which lays its rows out, see :func:`_lay_out`), or a plain repr
+    row for a type nobody registered."""
+    render = _RENDERERS.get(type(item))
+    if render is None:
+        strips, copy = render_tagged(Text(repr(item)), _item_width(item, width))
+        return _lay_out(item, strips, copy, width)
+    return render(presenter, entry, width)
 
 
-@render_item.register
-def _(item: UserItem, presenter, entry, width: int) -> tuple[list[Strip], list[RowCopy]]:
-    return presenter._user(entry, width)
+def _base_style() -> Style:
+    """The palette base every cell carries, fg AND bg (see :func:`_lay_out`)."""
+    return Style(color=theme.PALETTE["text"], bgcolor=theme.PALETTE["bg"])
 
 
-@render_item.register
-def _(item: AssistantItem, presenter, entry, width: int) -> tuple[list[Strip], list[RowCopy]]:
-    return presenter._assistant(entry, width)
+def _item_width(item, width: int) -> int:
+    """The wrap width for an item's own rows: non-user rows get one cell
+    prepended by :func:`_lay_out`, so wrapping them at ``width`` would slice
+    the last glyph off an edge-reaching line."""
+    return width if item.full_width else max(1, width - 1)
 
 
-@render_item.register
-def _(item: ThinkingItem, presenter, entry, width: int) -> tuple[list[Strip], list[RowCopy]]:
-    return presenter._thinking(entry, width)
-
-
-@render_item.register
-def _(item: ToolItem, presenter, entry, width: int) -> tuple[list[Strip], list[RowCopy]]:
-    return presenter._tool(entry, width)
-
-
-@render_item.register
-def _(item: PendingItem, presenter, entry, width: int) -> tuple[list[Strip], list[RowCopy]]:
-    return presenter._shimmering(item, width)
-
-
-@render_item.register
-def _(item: LineItem, presenter, entry, width: int) -> tuple[list[Strip], list[RowCopy]]:
-    return presenter._line(item, width)
-
-
-@render_item.register
-def _(item: TurnSummaryItem, presenter, entry, width: int) -> tuple[list[Strip], list[RowCopy]]:
-    return presenter._footer(item, width)
-
-
-@render_item.register
-def _(item: DividerItem, presenter, entry, width: int) -> tuple[list[Strip], list[RowCopy]]:
-    return render_tagged(Text(item.text, style=theme.PALETTE["accent"]), width)
-
-
-def _undo_span(strips: list[Strip]) -> tuple[int, int, int] | None:
-    """``(row, first column, end column)`` of the ``↩ undo to here`` line."""
-    for i, strip in enumerate(strips):
-        if UNDO_LABEL in strip.text:
-            text = strip.text
-            start = cell_len(text) - cell_len(text.lstrip())
-            return i, start, cell_len(text.rstrip())
-    return None
-
-
-def _cached(presenter, entry, key, build):
-    """Per-entry strip cache: return the strips cached under ``key``, or
-    build (and cache) them. A change of width/epoch/content misses."""
-    cached = presenter._cache.get(entry.id)
-    if cached is not None and cached[0] == key:
-        return cached[1]
-    value = build()
-    presenter._cache[entry.id] = (key, value)
-    return value
+def _lay_out(
+    item, strips: list[Strip], copy: list[RowCopy], width: int,
+) -> tuple[list[Strip], list[RowCopy]]:
+    """Finish an item's own rows: the one-cell left inset for non-user rows
+    and an explicit palette base on every cell — bg included, because
+    FlowView's strip path does not route transparent cells through the
+    widget CSS, so bg-less cells would take the TERMINAL's colors."""
+    base = _base_style()
+    if not item.full_width:
+        inset = Strip.blank(1, base)
+        strips = [
+            Strip.join([inset, s]).adjust_cell_length(width) for s in strips
+        ]
+        copy = [c.shift(1) for c in copy]
+    return [s.apply_style(base) for s in strips], copy
 
 
 def _prefix_strips(

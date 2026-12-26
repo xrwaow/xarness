@@ -575,7 +575,8 @@ class GitworkTest(unittest.IsolatedAsyncioTestCase):
         assert not (repo / "café.txt").exists()
 
     async def test_rename_is_reported_at_its_new_path(self):
-        """Brace-style renames ('a/{old => new}/f') used to lose the prefix."""
+        """A rename is a deletion plus an addition at the new path (nested
+        paths included), so each row's numbers are the patch it opens."""
         repo = self.make_repo()
         (repo / "a" / "old").mkdir(parents=True)
         (repo / "a" / "old" / "f.txt").write_text("x\n")
@@ -587,7 +588,14 @@ class GitworkTest(unittest.IsolatedAsyncioTestCase):
         (repo / "a" / "old").rmdir()
 
         stat = await diff(state)
-        assert {f.path for f in stat} == {"a/new/f.txt"}
+        assert {f.path for f in stat} == {"a/old/f.txt", "a/new/f.txt"}
+        by_path = {f.path: f for f in stat}
+        assert (by_path["a/old/f.txt"].additions,
+                by_path["a/old/f.txt"].deletions) == (0, 1)
+        assert (by_path["a/new/f.txt"].additions,
+                by_path["a/new/f.txt"].deletions) == (1, 0)
+        assert by_path["a/new/f.txt"].is_new is True
+        assert by_path["a/old/f.txt"].is_new is False
 
     async def test_grown_files_drop_out_of_the_snapshot(self):
         """The 1 MB rule holds mid-session, not just at setup."""
@@ -753,12 +761,14 @@ class GitworkTest(unittest.IsolatedAsyncioTestCase):
         assert other.strip() == ""
 
     async def test_diff_detects_renames(self):
+        # No rename collapsing: both sides are rows of their own, so a turn's
+        # event names the old path too and /undo restores it.
         repo = self.make_repo()
         state = await open_state(repo)
         (repo / "app.py").rename(repo / "renamed.py")
 
         stat = await diff(state)
-        assert {f.path for f in stat} == {"renamed.py"}
+        assert {f.path for f in stat} == {"app.py", "renamed.py"}
 
     # ------------------------------------------------------------------
     # accept (re-baselining)

@@ -1,13 +1,14 @@
 """Widgets for the xarness chat TUI.
 
 Widgets are dumb views: they render what the app feeds them from stream
-events and hold no conversation state of their own (the reasoning text inside
-``ThinkingBlock`` is display state only; the authoritative copy lives in
+events and hold no conversation state of their own (the transcript items are
+rebuilt from the session's snapshot; the authoritative copy lives in
 ``Session.conversation``).
 """
 
 from __future__ import annotations
 
+import asyncio
 import re
 from typing import ClassVar, cast
 
@@ -140,11 +141,13 @@ class SuggestionPopup(OptionList):
 
 NOTIFICATION_SECONDS = 5.0
 
+# One glyph per notice kind, shared by the notification bar and the
+# transcript's one-line entries so both mark the same kind the same way.
+NOTICE_GLYPHS = {"error": "✗ ", "warn": "! ", "success": "✓ "}
+
 
 class NotificationBar(Static):
     """Transient notice above the input; colors follow the old line kinds."""
-
-    _GLYPHS = {"error": "✗ ", "warn": "! ", "success": "✓ "}
 
     def __init__(self, **kwargs) -> None:
         super().__init__(markup=False, **kwargs)
@@ -153,7 +156,7 @@ class NotificationBar(Static):
     def show(self, text: str, kind: str = "info") -> None:
         if not self.is_mounted:
             return
-        self.update(f"{self._GLYPHS.get(kind, '')}{text}")
+        self.update(f"{NOTICE_GLYPHS.get(kind, '')}{text}")
         self.classes = {"visible", f"kind-{kind}"}
         if self._timer is not None:
             self._timer.stop()
@@ -195,22 +198,22 @@ class SteerQueueBar(Vertical):
     actually sent (at a round boundary or turn end), so the transcript
     reads in send order. Colors come from CSS, so /theme switches apply."""
 
+    def compose(self):
+        # The list scrolls; the shortcut hint stays pinned below it.
+        yield Vertical(id="steer-items")
+        yield Static(
+            "↵ enter to send now   ctrl+shift+backspace to discard",
+            classes="steer-hint",
+            markup=False,
+        )
+
     def update_items(self, texts: list[str]) -> None:
-        for old in self.query(".steer-item, .steer-hint"):
+        items = self.query_one("#steer-items", Vertical)
+        for old in items.query(".steer-item"):
             old.remove()
         for text in texts:
-            self.mount(Static(f"› {text}", classes="steer-item", markup=False))
-        if texts:
-            self.add_class("visible")
-            # Only the oldest message is "first in line" — enter sends it;
-            # ctrl+shift+backspace discards it.
-            self.mount(Static(
-                "↵ enter to send now   ctrl+shift+backspace to discard",
-                classes="steer-hint",
-                markup=False,
-            ))
-        else:
-            self.remove_class("visible")
+            items.mount(Static(f"› {text}", classes="steer-item", markup=False))
+        self.set_class(bool(texts), "visible")
 
 
 
@@ -445,6 +448,10 @@ class AskBar(Static):
         self._selected = 0
         self.remove_class("visible")
 
+    def recolor(self) -> None:
+        """Repaint the palette colors baked into the current question."""
+        self._paint()
+
 
 def crop_path(path: str, max_len: int = 16) -> str:
     """Shorten a path from the left on ``/`` boundaries to fit ``max_len``.
@@ -526,15 +533,15 @@ class StatusBar(Static):
         palette = theme.PALETTE
         line = Text()
 
-        def segment(text: str, color: str, target: str, bold: bool = False) -> None:
+        def segment(text: str, color: str, target: str) -> None:
             """Append ``text``; ``target`` marks the clickable area."""
             line.append(text, style=Style(
-                color=color, bold=bold or None, meta={"xclick": target},
+                color=color, meta={"xclick": target},
             ))
 
         # model_label is "<id>:<effort>" (no effort → no colon part).
         short, _, effort = model_label.partition(":")
-        segment(short or "—", palette["highlight"], "model" if short else "", bold=True)
+        segment(short or "—", palette["highlight"], "model" if short else "")
         self.effort_col = line.cell_len
         if effort:
             segment(f":{effort}", palette["muted"], "effort")
@@ -548,7 +555,7 @@ class StatusBar(Static):
         line.append(" · ", style=palette["border"])
         self.sandbox_col = line.cell_len
         if not use_sandbox:
-            segment("sandbox none", palette["warning"], "sandbox", bold=True)
+            segment("sandbox none", palette["warning"], "sandbox")
         else:
             segment("sandbox ", palette["muted"], "sandbox")
             segment(sandbox_name or "default", palette["text"], "sandbox")
@@ -790,7 +797,8 @@ class ChatInput(TextArea):
             syntax_styles={
                 **base.syntax_styles,
                 # Image attachment tokens ([🖼 name W×H]) get a dimmed chip
-                # look, matching .user-image-chip in the transcript.
+                # look, matching the image-token style the transcript paints
+                # (see Presenter._user in transcript.py).
                 "image-token": Style(bgcolor=theme.PALETTE["border"], color=theme.PALETTE["muted"]),
                 # Same chip over a selection: Textual paints highlights after
                 # the selection style, so the chip would hide that its text is
@@ -948,9 +956,9 @@ class ChatInput(TextArea):
 
     # -- atomic image tokens -------------------------------------------
 
-    def _token_edge(self, direction: int) -> Location | None:
-        """Where the cursor should land for a one-step move in ``direction``
-        when that step crosses an image token, else None.
+    def _token_span(self, direction: int) -> tuple[int, int] | None:
+        """The image token a one-step move in ``direction`` crosses, as its
+        character span, else None.
 
         A token behaves as one character: stepping left from anywhere at or
         inside its right side lands on its start; stepping right from
@@ -958,12 +966,16 @@ class ChatInput(TextArea):
         offset = self.document.get_index_from_location(self.cursor_location)
         for match in images.IMAGE_TOKEN_RE.finditer(self.text):
             start, end = match.span()
-            hit = start < offset <= end if direction < 0 else start <= offset < end
-            if not hit:
-                continue
-            edge = start if direction < 0 else end
-            return self.document.get_location_from_index(edge)
+            if (start < offset <= end if direction < 0 else start <= offset < end):
+                return start, end
         return None
+
+    def _token_edge(self, direction: int) -> Location | None:
+        """Where the cursor should land when a step crosses an image token."""
+        span = self._token_span(direction)
+        if span is None:
+            return None
+        return self.document.get_location_from_index(span[0 if direction < 0 else 1])
 
     def action_cursor_left(self, select: bool = False) -> None:
         if not self._has_cursor:
@@ -995,19 +1007,15 @@ class ChatInput(TextArea):
         (and its attachment) as if it were one character."""
         if self.selected_text:
             return False
-        offset = self.document.get_index_from_location(self.cursor_location)
-        for match in images.IMAGE_TOKEN_RE.finditer(self.text):
-            start, end = match.span()
-            hit = start < offset <= end if direction < 0 else start <= offset < end
-            if not hit:
-                continue
-            start_loc = self.document.get_location_from_index(start)
-            end_loc = self.document.get_location_from_index(end)
-            self.delete(start_loc, end_loc, maintain_selection_offset=False)
-            self.selection = Selection(start_loc, start_loc)
-            self._sync_attachments()
-            return True
-        return False
+        span = self._token_span(direction)
+        if span is None:
+            return False
+        start_loc = self.document.get_location_from_index(span[0])
+        end_loc = self.document.get_location_from_index(span[1])
+        self.delete(start_loc, end_loc, maintain_selection_offset=False)
+        self.selection = Selection(start_loc, start_loc)
+        self._sync_attachments()
+        return True
 
     def action_delete_left(self) -> None:
         if self._delete_token_at_cursor(-1):
@@ -1034,10 +1042,11 @@ class ChatInput(TextArea):
         self.attachments = []
         self.post_message(self.ChatSubmitted(text, images_out))
 
-    def insert_mention(self, value: str) -> None:
+    def insert_mention(self, value: str, *, root: Path | None = None) -> None:
         """Complete an @-mention. Image files are attached instead: their
-        token replaces the typed ``@query``."""
-        attachment = self._try_load_mention_image(value)
+        token replaces the typed ``@query``; a relative path resolves
+        against ``root`` (the session's workspace)."""
+        attachment = self._try_load_mention_image(value, root or Path.cwd())
         if attachment is not None:
             self.popup_active = None
             self.insert_image(attachment)
@@ -1051,9 +1060,15 @@ class ChatInput(TextArea):
         self.replace(f"@{value} ", (row, at_col), (row, col))
         self.popup_active = None
 
-    def _try_load_mention_image(self, value: str) -> ImageAttachment | None:
+    def _try_load_mention_image(
+        self, value: str, root: Path,
+    ) -> ImageAttachment | None:
         path = images.parse_image_path(value)
-        if path is None or not images.is_image_path(path) or not path.is_file():
+        if path is None:
+            return None
+        if not path.is_absolute():
+            path = root / path
+        if not images.is_image_path(path) or not path.is_file():
             return None
         try:
             attachment = images.load_image(path)
@@ -1101,6 +1116,39 @@ def _chip_text(all_sessions: bool) -> Text:
     else:
         text.append("agent", style=accent)
     return text
+
+
+# The file list shows this many rows at a time before scrolling (mirrors the
+# max-height on #diff-files in styles.tcss). DiffSummary only mounts the rows
+# in that window plus a small overscan, so a 300-file pending set mounts
+# ~16 rows instead of 300.
+DIFF_LIST_ROWS = 16
+DIFF_WINDOW_OVERSCAN = 2
+
+
+class DiffFileList(Vertical):
+    """The scrolling file list.
+
+    DiffSummary mounts only the rows near the visible window (see
+    ``_refresh_window``), so this widget reports every scroll or size change
+    that could move that window."""
+
+    def _summary(self) -> DiffSummary | None:
+        node = self.parent
+        while node is not None and not isinstance(node, DiffSummary):
+            node = node.parent
+        return node  # type: ignore[return-value]
+
+    def watch_scroll_y(self, old_value: float, new_value: float) -> None:
+        super().watch_scroll_y(old_value, new_value)
+        summary = self._summary()
+        if summary is not None:
+            summary._on_list_moved()
+
+    def on_resize(self, event: events.Resize) -> None:
+        summary = self._summary()
+        if summary is not None:
+            summary._on_list_moved()
 
 
 class DiffText(VerticalScroll):
@@ -1172,6 +1220,24 @@ class DiffSummary(Vertical):
         # The diff row currently under the pointer (all of its text is
         # underlined while hovered; see on_mouse_move).
         self._hover_row: Widget | None = None
+        # The row carrying the keyboard highlight (arrows move it before
+        # anything is opened; see _mark_active_row).
+        self._highlight_key: Key | None = None
+        # Every row in display order, built from the stat rather than the
+        # DOM: rows outside the mounted window are still navigable (arrows,
+        # left/right stepping) without a widget of their own.
+        self._entries: list[tuple[Key, str, list[Cell]]] = []
+        # The slice of ``_entries`` the mounted row pool shows, the row
+        # widgets themselves (rebound in place as the list scrolls), and the
+        # top/bottom spacers standing in for the rows outside it (so the
+        # list keeps the full scroll height of every row).
+        self._window = (0, 0)
+        self._rows: list[Horizontal] = []
+        self._spacers: list[Static | None] = [None, None]
+        # Coalesce the window refreshes requested by scroll/resize events.
+        self._window_lock = asyncio.Lock()
+        self._window_dirty = False
+        self._window_pending = False
 
     @property
     def scope(self) -> DiffScope:
@@ -1264,7 +1330,7 @@ class DiffSummary(Vertical):
                 yield Static("", id="diff-summary-add", markup=False)
                 yield Static("", id="diff-summary-del", markup=False)
             with Vertical(id="diff-body"):
-                yield Vertical(id="diff-files")
+                yield DiffFileList(id="diff-files")
                 # Focusable scroll container: click it (or tab to it) and the
                 # diff scrolls with the keyboard; the wheel scrolls on hover.
                 with DiffText(id="diff-content"):
@@ -1359,27 +1425,28 @@ class DiffSummary(Vertical):
                 self._move_highlight(-1 if event.key == "up" else 1)
 
     def _active_row_index(self) -> int | None:
-        for index, row in enumerate(self.query(".diff-row")):
-            if row.has_class("active"):
-                return index
-        return None
+        """Where the highlighted row sits among the ones that open a diff."""
+        if self._highlight_key is None:
+            return None
+        try:
+            return self._visible_keys().index(self._highlight_key)
+        except ValueError:
+            return None
 
     def _move_highlight(self, delta: int) -> None:
-        rows = list(self.query(".diff-row"))
-        if not rows:
+        keys = self._visible_keys()
+        if not keys:
             return
         current = self._active_row_index()
-        index = 0 if current is None else max(0, min(len(rows) - 1, current + delta))
-        self._mark_active_row(_row_key(rows[index]))
+        index = 0 if current is None else max(0, min(len(keys) - 1, current + delta))
+        self._mark_active_row(keys[index])
 
     def _open_highlighted(self) -> None:
-        rows = list(self.query(".diff-row"))
+        keys = self._visible_keys()
         index = self._active_row_index()
-        if index is None or index >= len(rows):
+        if index is None or index >= len(keys):
             return
-        key = _row_key(rows[index])
-        if key is not None:
-            self.post_message(self.DiffRequested(*key))
+        self.post_message(self.DiffRequested(*keys[index]))
 
     async def set_summary(self, stat: DiffInfo) -> None:
         """Update the summary + rows in place; becomes visible.
@@ -1458,21 +1525,25 @@ class DiffSummary(Vertical):
 
     def _visible_keys(self) -> list[Key]:
         """Row keys in display order (folded sections are absent)."""
-        return [
-            key for key in (
-                _row_key(row) for row in self.query(".diff-row")
-            ) if key is not None
-        ]
+        return [row_key for key, _, _ in self._entries
+                if (row_key := _row_key_for(key)) is not None]
+
+    def _row_index_of(self, key: Key | None) -> int | None:
+        """Where the row for ``key`` sits in ``_entries``, if listed."""
+        if key is None:
+            return None
+        for index, (entry_key, _, _) in enumerate(self._entries):
+            if _row_key_for(entry_key) == key:
+                return index
+        return None
 
     async def _refresh_rows(self) -> None:
         """Reconcile the list against the current stat: own files, then the
         rule and one section per kind (header always present, rows only while
-        unfolded). Rows are keyed so a refresh reuses the widget and its
-        highlight when only the numbers changed."""
+        unfolded), and re-window the mounted rows around the scroll offset."""
         stat = self._stat
         if stat is None:
             return
-        files = self.query_one("#diff-files", Vertical)
         add_w, del_w = self._widths()
         # (key, row classes, cells) in display order. The key's kind keeps a
         # shared file's rows distinct from a group's.
@@ -1506,60 +1577,144 @@ class DiffSummary(Vertical):
             if expanded:
                 wanted += entries(*held)
 
-        wanted_keys = {key for key, *_ in wanted}
-        existing = {
-            getattr(row, "diff_row_key", None): row
-            for row in list(files.children)
-            if getattr(row, "diff_row_key", None) is not None
-        }
-        for key, row in list(existing.items()):
-            if key not in wanted_keys:
-                await row.remove()
-                existing.pop(key)
+        self._entries = wanted
+        if not self.is_mounted:
+            return
+        async with self._window_lock:
+            await self._sync_window(force=True)
 
-        ordered = []
-        for key, classes, cells in wanted:
-            row = existing.get(key)
-            if row is None:
-                row = Horizontal(classes=classes) if cells else Static(
-                    "", classes=classes, markup=False,
-                )
-                row.diff_row_key = key  # type: ignore[attr-defined]
-                # The semantic handle the click handler navigates by (the
-                # keyed one above only identifies the row across refreshes).
-                if key[0] == "section":
-                    row.diff_section = key[1]  # type: ignore[attr-defined]
+            if self.diff_shown:
+                active = self._active_key
+                if self._row_index_of(active) is None:
+                    # The row folded away (its section closed or its scope
+                    # dropped): close the pane instead of floating it orphaned,
+                    # and keep the keyboard on the list for arrow navigation —
+                    # unless the user had moved it elsewhere (e.g. the input).
+                    self._reset_diff()
+                    self._mark_active_row(None)
+                    focused = self.screen.focused
+                    if focused is not None and self in focused.ancestors_with_self:
+                        self.focus()
                 else:
-                    # A path plus the author whose delta it counts (an
-                    # ignored group's prefix, which has none): a click asks
-                    # the app for exactly that patch.
-                    row.diff_key = (key[1], key[2])  # type: ignore[attr-defined]
-                await files.mount(row)
-            else:
-                row.set_classes(classes)
-            await _sync_cells(row, cells)
-            ordered.append(row)
-
-        # Keep DOM order matching the wanted order without touching rows
-        # already in place.
-        for index, row in enumerate(ordered):
-            if files.children.index(row) != index:
-                files.move_child(row, before=index)
-
-        if self.diff_shown:
-            active = self._active_key
-            if active not in {_row_key(row) for row in ordered}:
-                # The row folded away (its section closed or its scope
-                # dropped): close the pane instead of floating it orphaned,
-                # and keep the keyboard on the list for arrow navigation —
-                # unless the user had moved it elsewhere (e.g. the input).
-                self._reset_diff()
+                    self._mark_active_row(active)
+            elif self._row_index_of(self._highlight_key) is None:
+                # A highlight on a row that is gone (folded or removed) goes
+                # with it instead of reappearing on whatever takes its place.
                 self._mark_active_row(None)
-                focused = self.screen.focused
-                if focused is not None and self in focused.ancestors_with_self:
-                    self.focus()
-            else:
-                self._mark_active_row(active)
+
+    # ------------------------------------------------------------------
+    # Windowed row mounting: only ~16 rows (+ overscan) are live widgets.
+
+    @staticmethod
+    def _viewport_rows(files: DiffFileList) -> int:
+        """How many rows the list shows at once (its CSS cap until laid
+        out)."""
+        return files.region.height or DIFF_LIST_ROWS
+
+    def _on_list_moved(self) -> None:
+        """The list scrolled or resized: schedule the row pool to catch up
+        (one coalescing worker while the events keep coming)."""
+        if not self.is_mounted:
+            return
+        self._window_dirty = True
+        if not self._window_pending:
+            self._window_pending = True
+            self.run_worker(self._drain_window(), group="diff-window")
+
+    async def _drain_window(self) -> None:
+        try:
+            while self._window_dirty and self.is_mounted:
+                self._window_dirty = False
+                async with self._window_lock:
+                    await self._sync_window()
+        finally:
+            self._window_pending = False
+
+    async def _set_spacer(
+        self, files: DiffFileList, side: int, rows: int,
+    ) -> None:
+        """Keep the spacer on ``side`` (0 top, 1 bottom) at ``rows`` rows,
+        mounting or dropping it as needed so the list's scroll height
+        always counts every row."""
+        spacer = self._spacers[side]
+        if not rows:
+            if spacer is not None:
+                self._spacers[side] = None
+                await spacer.remove()
+            return
+        if spacer is None:
+            spacer = Static("", classes="diff-spacer", markup=False)
+            spacer.styles.height = rows
+            self._spacers[side] = spacer
+            await files.mount(spacer, before=0 if side == 0 else None)
+        else:
+            spacer.styles.height = rows
+
+    async def _sync_window(self, *, force: bool = False) -> None:
+        """Rebind the row widgets to the slice of ``_entries`` around the
+        list's scroll position (the visible window plus a small overscan);
+        two spacers stand in for the rows above and below it. Caller holds
+        ``_window_lock``.
+
+        The rows are a fixed pool bound by position, so scrolling mounts and
+        removes nothing; a data refresh reuses the same widgets too, keeping
+        scroll offset and highlight."""
+        files = self.query_one("#diff-files", DiffFileList)
+        total = len(self._entries)
+        height = self._viewport_rows(files)
+        top = min(int(files.scroll_offset.y), max(0, total - height))
+        start = max(0, top - DIFF_WINDOW_OVERSCAN)
+        end = min(total, top + height + DIFF_WINDOW_OVERSCAN)
+        if (start, end) == self._window and not force:
+            return
+        self._window = (start, end)
+        window = self._entries[start:end]
+
+        for row in self._rows[len(window):]:
+            await row.remove()
+        del self._rows[len(window):]
+        fresh = [Horizontal() for _ in range(len(window) - len(self._rows))]
+        self._rows += fresh
+        if fresh:
+            await files.mount_all(fresh)
+        for row, (key, classes, cells) in zip(self._rows, window):
+            row.set_classes(classes)
+            if row is self._hover_row:  # set_classes drops it
+                row.add_class("hovered")
+            row.diff_row_key = key  # type: ignore[attr-defined]
+            row.diff_key = _row_key_for(key)  # type: ignore[attr-defined]
+            row.diff_section = (  # type: ignore[attr-defined]
+                key[1] if key[0] == "section" else None)
+            await _sync_cells(row, cells)
+
+        await self._set_spacer(files, 0, start)
+        await self._set_spacer(files, 1, total - end)
+        order = [w for w in (self._spacers[0], *self._rows, self._spacers[1]) if w]
+        for position, child in enumerate(order):
+            if files.children[position] is not child:
+                files.move_child(child, before=position)
+
+        self._paint_highlight()
+        if self._hover_row is not None and not self._hover_row.is_mounted:
+            self._hover_row = None
+
+    def _paint_highlight(self) -> None:
+        """Give the mounted row carrying the highlight its active class."""
+        for row in self._rows:
+            row.set_class(_row_key(row) == self._highlight_key, "active")
+
+    def _scroll_row_into_view(self, key: Key) -> None:
+        """Scroll the capped list so the row for ``key`` is really on
+        screen (the row pool follows the scroll offset)."""
+        index = self._row_index_of(key)
+        if index is None or not self.is_mounted:
+            return
+        files = self.query_one("#diff-files", DiffFileList)
+        height = self._viewport_rows(files)
+        top = int(files.scroll_offset.y)
+        if not top <= index < top + height:
+            target = index if index < top else index - height + 1
+            files.scroll_to(y=max(0, target), animate=False)
 
     def _file_cells(self, f, add_w: int, del_w: int) -> list[Cell]:
         """One per-file row: name, badges, kind, then the counts in their own
@@ -1618,10 +1773,17 @@ class DiffSummary(Vertical):
         self._expanded.clear()  # a fresh pending set starts folded
         self.remove_class("expanded")
         self.remove_class("visible")
+        self._entries = []
+        self._window = (0, 0)
+        self._highlight_key = None
         if self.is_mounted:
-            files = self.query_one("#diff-files", Vertical)
-            await files.remove_children()
-            files.scroll_home(animate=False)  # a new set starts at the top
+            files = self.query_one("#diff-files", DiffFileList)
+            async with self._window_lock:
+                for widget in (*self._rows, *filter(None, self._spacers)):
+                    await widget.remove()
+                self._rows, self._spacers = [], [None, None]
+                self._hover_row = None
+                files.scroll_home(animate=False)  # a new set starts at the top
 
     def show_diff(self, key: Key, text: str) -> None:
         """Display one row's unified diff inline.
@@ -1669,6 +1831,13 @@ class DiffSummary(Vertical):
                 return section if section in sections else None
         return None
 
+    def refresh_diff_text(self, text: str) -> None:
+        """Swap the open patch's text in place (the file was rewritten under
+        the pane); focus and scroll stay where the reader put them."""
+        self._active_text = text
+        if self.is_mounted:
+            self.query_one("#diff-text", Static).update(_render_diff(text))
+
     def hide_diff(self) -> None:
         self._reset_diff()
         if self.is_mounted:
@@ -1679,15 +1848,13 @@ class DiffSummary(Vertical):
     def _mark_active_row(self, key: Key | None) -> None:
         """Highlight the row whose diff is currently displayed, scrolling the
         capped list so that row is really on screen."""
-        for row in self.query(".diff-row"):
-            if _row_key(row) == key:
-                row.add_class("active")
-                # Past its cap the list scrolls; the defer catches a row that
-                # was only just mounted and has no laid-out region yet.
-                row.scroll_visible(animate=False)
-                self.call_after_refresh(row.scroll_visible, animate=False)
-            else:
-                row.remove_class("active")
+        self._highlight_key = key
+        self._paint_highlight()
+        if key is not None:
+            # Past its cap the list scrolls; the defer catches a row that
+            # was only just mounted and has no laid-out region yet.
+            self._scroll_row_into_view(key)
+            self.call_after_refresh(self._scroll_row_into_view, key)
 
     def recolor(self) -> None:
         """Re-render with the current palette (/theme): CSS variables recolor
@@ -1711,21 +1878,25 @@ def _row_key(row) -> Key | None:
     return getattr(row, "diff_key", None)
 
 
+def _row_key_for(entry_key: Key) -> Key | None:
+    """The diff-opening key of an entry (files and ignored groups only)."""
+    return (entry_key[1], entry_key[2]) if entry_key[0] in ("file", "group") else None
+
+
 async def _sync_cells(row, cells: list[Cell]) -> None:
-    """Bring one row's cells in line with ``cells``: update the survivors,
-    mount the new ones in place, drop the gone ones."""
-    existing = {
-        getattr(cell, "diff_cell", None): cell for cell in row.children
-    }
-    for index, (classes, text) in enumerate(cells):
-        name = classes.split()[0]
-        cell = existing.pop(name, None)
-        if cell is None:
+    """Bring one row's cells in line with ``cells``: same shape updates the
+    cells in place, a different shape remounts them in one batch."""
+    names = [classes.split()[0] for classes, _ in cells]
+    if [getattr(cell, "diff_cell", None) for cell in row.children] != names:
+        await row.remove_children()
+        fresh = []
+        for name, (classes, text) in zip(names, cells):
             cell = Static(Text(text), classes=classes, markup=False)
             cell.diff_cell = name  # type: ignore[attr-defined]
-            await row.mount(cell, before=index)
-        else:
-            cell.set_classes(classes)
-            cell.update(Text(text))
-    for cell in existing.values():
-        await cell.remove()
+            fresh.append(cell)
+        if fresh:
+            await row.mount_all(fresh)
+        return
+    for cell, (classes, text) in zip(row.children, cells):
+        cell.set_classes(classes)
+        cell.update(Text(text))

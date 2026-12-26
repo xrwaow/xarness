@@ -19,6 +19,7 @@ needed).
 
 from __future__ import annotations
 
+import fcntl
 import functools
 import json
 import logging
@@ -26,7 +27,7 @@ import os
 import posixpath
 from enum import Enum
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 
 from pydantic import (
     BaseModel,
@@ -116,11 +117,12 @@ def validate_ref_mount(value: str | None) -> str | None:
     value = value.strip("/")
     if not value:
         return None
-    if ".." in Path(value).parts or value in (".", ".git") or value.startswith(".git/"):
+    norm = posixpath.normpath(value)
+    if ".." in Path(norm).parts or norm in (".", ".git") or norm.startswith(".git/"):
         raise ValueError(
             f"mount must be a relative workspace path without '..' or '.git': {value!r}"
         )
-    return value
+    return norm
 
 
 class ConfigError(Exception):
@@ -266,6 +268,13 @@ class SandboxSettings(BaseModel):
     # False: no checkpoints, diff bar, accept/reject or file revert; undo is
     # conversation-only; no auto-init of a repo.
     enable_tracking: bool = True
+    # Use the host's own absolute paths and toolchains inside the container:
+    # the workspace at its real path, the worktree's .venv, host ~/.cargo /
+    # ~/.rustup / ~/.cache/uv, and the host's ./target. Builds and installs
+    # the agent runs then land on the host and share its caches instead of
+    # rebuilding in a sandbox-local view. Trades away the container's
+    # path-neutrality (host paths/username become visible).
+    host_toolchain: bool = False
 
     @field_validator("filter_list")
     @classmethod
@@ -287,23 +296,20 @@ class SandboxSettings(BaseModel):
 
     @model_validator(mode="before")
     @classmethod
-    def _reject_renamed_keys(cls, data: Any) -> Any:
-        """Fail with the new name instead of pydantic's bare
-        "extra_forbidden" when a config still uses a renamed key."""
-        if isinstance(data, dict) and "use_container" in data:
+    def _migrate_keys(cls, data: Any) -> Any:
+        """Keys that moved or were renamed, fixed up on the way in.
+
+        ``use_container`` fails with the new name instead of pydantic's bare
+        "extra_forbidden"; ``tool_output_limit`` moved to the config root and
+        is ignored here instead of failing every pre-existing config."""
+        if not isinstance(data, dict):
+            return data
+        if "use_container" in data:
             raise ValueError(
                 "use_container was renamed to use_sandbox; update the key in "
                 "this sandbox profile"
             )
-        return data
-
-    @model_validator(mode="before")
-    @classmethod
-    def _deprecate_tool_output_limit(cls, data: Any) -> Any:
-        """``tool_output_limit`` used to live on sandbox profiles; it moved
-        to the config root. Ignore it here instead of failing every
-        pre-existing config with extra="forbid"."""
-        if isinstance(data, dict) and "tool_output_limit" in data:
+        if "tool_output_limit" in data:
             # A DeprecationWarning is hidden by Python's default filters —
             # log instead, so the user actually sees it.
             LOG.warning(
@@ -623,22 +629,25 @@ def save_preferences(
     ``default_profile`` lands where the loader reads it back: as
     ``defaults.preset`` (when a preset already carries that model) or as the
     default preset's model."""
-    data = _read(path)
-    if default_theme is not None:
-        data.setdefault("ui", {})["theme"] = default_theme
-    if default_profile is not None:
-        presets = data.setdefault("presets", {})
-        defaults = data.setdefault("defaults", {})
-        current = defaults.get("preset") or "default"
-        matching = [
-            name for name, fields in presets.items()
-            if isinstance(fields, dict) and fields.get("model") == default_profile
-        ]
-        if matching:
-            defaults["preset"] = matching[0]
-        else:
-            presets.setdefault(current, {})["model"] = default_profile
-    _atomic_write(path, data)
+
+    def mutate(data: dict[str, Any]) -> None:
+        if default_theme is not None:
+            data.setdefault("ui", {})["theme"] = default_theme
+        if default_profile is not None:
+            presets = data.setdefault("presets", {})
+            defaults = data.setdefault("defaults", {})
+            current = defaults.get("preset") or "default"
+            matching = [
+                name for name, fields in presets.items()
+                if isinstance(fields, dict)
+                and fields.get("model") == default_profile
+            ]
+            if matching:
+                defaults["preset"] = matching[0]
+            else:
+                presets.setdefault(current, {})["model"] = default_profile
+
+    _update(path, mutate)
 
 
 def save_mcp_settings(path: Path, settings: McpSettings) -> None:
@@ -648,23 +657,49 @@ def save_mcp_settings(path: Path, settings: McpSettings) -> None:
     this is the one place a server toggle or an added server is written
     back. A failed write is reported to the session's client; it is not
     fatal to the running session."""
-    data = _read(path)
-    data["mcp"] = {
-        "servers": {
-            name: server.model_dump(mode="json", exclude_none=True)
-            for name, server in settings.servers.items()
-        },
-    }
-    _atomic_write(path, data)
+    def mutate(data: dict[str, Any]) -> None:
+        data["mcp"] = {
+            "servers": {
+                name: server.model_dump(mode="json", exclude_none=True)
+                for name, server in settings.servers.items()
+            },
+        }
+
+    _update(path, mutate)
+
+
+def _update(path: Path, mutate: Callable[[dict[str, Any]], None]) -> None:
+    """Read-modify-write the config under an advisory lock.
+
+    Two processes write this file (the TUI its theme, the host its MCP
+    servers and default model): without the lock one read-modify-write pair
+    would silently drop the other's change."""
+    lock_path = path.with_name(f"{path.name}.lock")
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(lock_path, "a+", encoding="utf-8") as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            try:
+                data = _read(path)
+                mutate(data)
+                _atomic_write(path, data)
+            finally:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+    except OSError as exc:
+        raise ConfigError(f"could not write {path}: {exc}") from exc
 
 
 def _atomic_write(path: Path, data: dict[str, Any]) -> None:
     """Write JSON through a same-directory temp file and rename."""
     tmp = path.with_suffix(f".json.tmp-{os.getpid()}")
     try:
-        tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        with open(tmp, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(data, indent=2) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
         os.replace(tmp, path)
     except OSError as exc:
+        tmp.unlink(missing_ok=True)
         raise ConfigError(f"could not write {path}: {exc}") from exc
 
 

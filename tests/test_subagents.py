@@ -14,6 +14,7 @@ from xarness import host as host_mod, protocol, session as session_mod, session_
 from xarness.config import ConfigError, load_sectioned
 from xarness.errors import SessionError
 from xarness.host import Host
+from xarness.workspace import load_workspace_defaults
 from xarness.protocol import (
     ContentDelta,
     ProcessingStarted,
@@ -176,6 +177,38 @@ def test_write_parent_gets_the_childs_last_non_empty_reply(
         assert [(event.tool, event.paths) for event in events] \
             == [("write_file", ("a.txt",))]
         assert events[0].session != parent.name
+
+    asyncio.run(go())
+
+
+def test_the_parents_undo_reverses_the_subagents_edits(tmp_path, monkeypatch) -> None:
+    """The child's edits happen inside the parent turn and its snapshots cover
+    them, so undoing the parent turn reverses them too — not just drops the
+    messages and reports "no file edits"."""
+    _patch_clients(
+        monkeypatch,
+        # parent: spawn, then answer
+        [_subagent_round(), _round("parent done")],
+        # child: one edit round + the answer
+        [_call_round("write_file", {"path": "a.txt", "content": "hi"}),
+         _round("child answer")],
+    )
+
+    async def go():
+        host = _host(tmp_path)
+        parent = await _parent(host, tmp_path)
+        await parent.execute(protocol.SendMessage(text="go"))
+        await parent.wait_idle()
+        assert (tmp_path / "ws" / "a.txt").read_text() == "hi"
+        stat = await parent.diff_info(None)
+        assert {f.path: f.kind for f in stat.files} == {"a.txt": "agent"}
+
+        await parent.execute(protocol.Rollback())
+
+        assert not (tmp_path / "ws" / "a.txt").exists()
+        assert parent.workspace_state.events == []
+        assert (await parent.diff_info(None)).files == []
+        assert parent.conversation.messages == []
 
     asyncio.run(go())
 
@@ -527,6 +560,37 @@ def test_invalid_subagent_model_fails_at_config_load(tmp_path) -> None:
     path = _write_config(tmp_path, subagent_model="not-a-model")
     with pytest.raises(ConfigError, match="subagent_model"):
         load_sectioned(path)
+
+
+def test_a_child_mode_is_never_the_parents_or_a_new_sessions(tmp_path, monkeypatch) -> None:
+    """A child's plan mode belongs to its parent's turn: it must not leak into
+    the parent's own mode or into the folder's defaults — which the child
+    (on its subagent model) never writes, so the parent's model stays the
+    remembered one."""
+    _patch_clients(
+        monkeypatch,
+        # parent: spawn a plan-mode child, then answer
+        [_subagent_round(mode="plan"), _round("parent done")],
+        [_round("child answer")],
+    )
+    _write_config(tmp_path, subagent_model="small")
+
+    async def go():
+        host = _host(tmp_path)
+        parent = await _parent(host, tmp_path)
+        ws = tmp_path / "ws"
+        await parent.execute(protocol.SetMode(mode="write"))
+        await parent.execute(protocol.SendMessage(text="go"))
+        await parent.wait_idle()
+        assert parent.mode == "write"
+        defaults = load_workspace_defaults(ws)
+        assert defaults is not None and defaults.model == "test"
+        fresh = await host.create_session(protocol.CreateSessionRequest(
+            workspace=str(ws), draft=True))
+        assert fresh.mode == "write"
+        assert fresh.profile_name == "test"
+
+    asyncio.run(go())
 
 
 def test_subagent_uses_the_configured_model(tmp_path, monkeypatch) -> None:

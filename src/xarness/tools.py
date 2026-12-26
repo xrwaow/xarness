@@ -24,6 +24,8 @@ defaults applied) instead of re-checking types.
 
 from __future__ import annotations
 
+import asyncio
+import codecs
 import copy
 import difflib
 import json
@@ -51,6 +53,7 @@ from .sandbox import (
     SandboxSession,
     run_in_sandbox,
 )
+from .tool_text import ElidingBuffer
 
 
 @dataclass(slots=True)
@@ -101,15 +104,37 @@ def _truncate_output(text: str, limit: int) -> str:
     is the interesting part, for a big listing the head is."""
     if len(text) <= limit:
         return text
-    marker = (
-        f"\n[... {len(text) - limit} chars elided (limit {limit}); narrow the "
+    note = (
+        f"\n[... {{chars}} chars elided (limit {limit}); narrow the "
         "command or read a range ...]\n"
     )
-    if len(marker) >= limit:
-        return marker[:limit]
-    keep = limit - len(marker)
+    # The marker's own width comes out of the budget, so the count it prints
+    # is the text actually dropped; its digit count depends on that budget,
+    # so settle the two together.
+    keep = limit - len(note.format(chars=len(text)))
+    for _ in range(3):
+        keep = limit - len(note.format(chars=len(text) - keep))
+    if keep <= 0:
+        # Not even the marker fits: none of the text is kept, so the count is
+        # the whole of it (the marker itself is cut to the limit).
+        return note.format(chars=len(text))[:limit]
     head = keep * 2 // 3
-    return text[:head] + marker + text[-keep + head:]
+    buffer = ElidingBuffer(head, keep - head, note)
+    buffer.add(text)
+    return buffer.text()
+
+
+def _split_lines(text: str) -> list[str]:
+    """Split on newlines only, keeping the line ends.
+
+    ``str.splitlines`` also breaks on ``\x0c``, a lone ``\r``, U+2028 and
+    friends, which disagree with the line numbers awk/sed (and every editor)
+    count — a file with a form feed would lose its tail."""
+    parts = text.split("\n")
+    lines = [part + "\n" for part in parts[:-1]]
+    if parts[-1]:
+        lines.append(parts[-1])
+    return lines
 
 
 def _ok(content: str) -> ToolResult:
@@ -136,35 +161,64 @@ _RUN_BASH_INSTEAD = (
 )
 
 
-def _prepare_text_path(
+async def _prepare_text_path(
     sandbox: SandboxConfig, raw_path: str, *, write: bool, consequence: str,
 ) -> tuple[str, str] | ToolResult:
     """Validate a text-file tool's path and refuse unrepresentable targets.
 
     Returns ``(normalized_path, target_path)`` on success, or a refusal
     :class:`ToolResult`."""
-    path, error = sandbox.normalize_tool_path(raw_path, write=write)
+    if write:
+        # A write is also checked against the file it really lands on (a
+        # symlink followed, the git directory): see SandboxConfig.
+        path, error = sandbox.resolve_write_path(raw_path)
+    else:
+        path, error = sandbox.normalize_tool_path(raw_path, write=False)
     if error is not None:
         return _denied(error)
     assert path is not None
     target = sandbox.tool_path(path)
-    if refusal := _refuse_unrepresentable(sandbox, path, target, consequence):
+    refusal = await _refuse_unrepresentable(sandbox, path, target, consequence)
+    if refusal is not None:
         return refusal
     return path, target
 
 
-def _refuse_unrepresentable(
+def _probe_text(host: Path) -> str | None:
+    """Why ``host`` cannot be carried as text, or None when it can.
+
+    Runs in a worker thread: it reads up to ``READ_CAP`` bytes. Binary as
+    :func:`gitwork.looks_binary` decides it (the same test that keeps the
+    file out of /diff), or a UTF-16 BOM, which that probe exempts so git
+    tracks such files as text but a text tool still cannot edit, or bytes
+    that do not decode within the window ``read_file`` can show."""
+    try:
+        with open(host, "rb") as fh:
+            head = fh.read(TEXT_PROBE_BYTES)
+            if head.startswith(UTF16_BOMS):
+                return "is UTF-16 — binary as far as these tools are concerned"
+            if looks_binary(head):
+                return "is a binary file"
+            rest = fh.read(READ_CAP - len(head))
+            complete = len(head) + len(rest) < READ_CAP or fh.read(1) == b""
+    except OSError:
+        return None
+    # A file shorter than the window is complete, so an incomplete trailing
+    # sequence is real damage; a longer one may just be cut mid-character.
+    decoder = codecs.getincrementaldecoder("utf-8")()
+    try:
+        decoder.decode(head + rest, complete)
+    except UnicodeDecodeError:
+        return "is not valid UTF-8 — some bytes cannot be shown as text"
+    return None
+
+
+async def _refuse_unrepresentable(
     sandbox: SandboxConfig, path: str, target: str, consequence: str,
 ) -> ToolResult | None:
     """Refuse a text-only tool a target it cannot carry: a directory or a
     file whose bytes are not UTF-8 text. ``consequence`` finishes the
     sentence for the tool that asked.
-
-    The file is classified from the host, one open and one read: binary as
-    :func:`gitwork.looks_binary` decides it (the same test that keeps the
-    file out of /diff), or a UTF-16 BOM, which that probe exempts so git
-    tracks such files as text but a text tool still cannot edit, or bytes
-    that do not decode within the window ``read_file`` can show.
 
     None when the target is fine, missing (write_file creates it), or
     invisible from the host (the container mounts something this process
@@ -181,21 +235,7 @@ def _refuse_unrepresentable(
         return _denied(f"{shown} is a directory, not a file")
     if not stat.S_ISREG(info.st_mode):
         return None  # fifo, device: the shell reports what it is
-    try:
-        with open(host, "rb") as fh:
-            head = fh.read(TEXT_PROBE_BYTES)
-            reason = None
-            if head.startswith(UTF16_BOMS):
-                reason = "is UTF-16 — binary as far as these tools are concerned"
-            elif looks_binary(head):
-                reason = "is a binary file"
-            else:
-                try:
-                    (head + fh.read(READ_CAP - len(head))).decode()
-                except UnicodeDecodeError:
-                    reason = "is not valid UTF-8 — some bytes cannot be shown as text"
-    except OSError:
-        return None
+    reason = await asyncio.to_thread(_probe_text, host)
     if reason is None:
         return None
     size = info.st_size
@@ -547,7 +587,7 @@ def _make_read_tool(sandbox: SandboxConfig, default_timeout: float) -> Tool:
     # What the workspace root is, and what an absolute path can reach, differ
     # per environment; the rest of the description holds either way.
     root, reach = (
-        (" (/workspace)", "e.g. /cache/...") if sandbox.use_sandbox
+        (f" ({sandbox.tool_root})", "e.g. /cache/...") if sandbox.use_sandbox
         else (", which is your project directory", "e.g. the user's home directory")
     )
 
@@ -563,7 +603,7 @@ def _make_read_tool(sandbox: SandboxConfig, default_timeout: float) -> Tool:
         ReadFileArgs,
     )
     async def read_file(args: ReadFileArgs) -> ToolResult:
-        prepared = _prepare_text_path(
+        prepared = await _prepare_text_path(
             sandbox, args.path, write=False,
             consequence="read_file returns text, so it cannot show these bytes.",
         )
@@ -574,7 +614,7 @@ def _make_read_tool(sandbox: SandboxConfig, default_timeout: float) -> Tool:
         start = args.start_line
         end = args.end_line
         ranged = start is not None or end is not None
-        start = start or 1
+        start = 1 if start is None else start
         if start < 1:
             return _bad("start_line is 1-based")
 
@@ -609,7 +649,7 @@ def _make_read_tool(sandbox: SandboxConfig, default_timeout: float) -> Tool:
                 end = start + MAX_READ_LINES - 1
             # keepends: preserve the exact trailing-newline behavior of sed.
             return _ok(_line_window(
-                contents.splitlines(keepends=True)[: end - start + 1],
+                _split_lines(contents)[: end - start + 1],
                 start, end, total_lines, _output_limit.get(),
             ))
 
@@ -620,7 +660,7 @@ def _make_read_tool(sandbox: SandboxConfig, default_timeout: float) -> Tool:
             # A full read is just the 1..total_lines range: under the output
             # cap it must still come back contiguous, not spliced.
             return _ok(_line_window(
-                contents.splitlines(keepends=True),
+                _split_lines(contents),
                 1, total_lines, total_lines, _output_limit.get(),
             ))
         return _outline_result(path, total_lines, contents, truncated)
@@ -677,7 +717,7 @@ def _preview(contents: str) -> str:
 def _write_paths(sandbox: SandboxConfig) -> str:
     """Where a write may land, in this environment's own terms."""
     if sandbox.use_sandbox:
-        return ("Paths are relative to the workspace root (/workspace); an "
+        return (f"Paths are relative to the workspace root ({sandbox.tool_root}); an "
                 "absolute path inside it or under /tmp is accepted too. Use "
                 "run_bash for files anywhere else.")
     return ("Paths are relative to the workspace root, which is your project "
@@ -695,7 +735,7 @@ def _make_write_tool(sandbox: SandboxConfig, default_timeout: float) -> Tool:
     )
     async def write_file(args: WriteFileArgs) -> ToolResult:
         content = args.content
-        prepared = _prepare_text_path(
+        prepared = await _prepare_text_path(
             sandbox, args.path, write=True,
             consequence="write_file writes text and would replace these bytes.",
         )
@@ -769,8 +809,8 @@ def _format_edit_diff(path: str, before: str, after: str) -> str:
     # keepends distinguishes "x" from "x\n" (newline-only edits).
     lines = list(
         difflib.unified_diff(
-            before.splitlines(keepends=True),
-            after.splitlines(keepends=True),
+            _split_lines(before),
+            _split_lines(after),
             fromfile=f"a/{path}",
             tofile=f"b/{path}",
             n=3,
@@ -815,7 +855,7 @@ def _make_edit_tool(sandbox: SandboxConfig, default_timeout: float) -> Tool:
         for index, edit in enumerate(edits, 1):
             if not edit.old_string:
                 return _bad(f"edit {index} needs a non-empty 'old_string'")
-        prepared = _prepare_text_path(
+        prepared = await _prepare_text_path(
             sandbox, args.path, write=True,
             consequence="edit_file replaces text and cannot edit these bytes.",
         )
@@ -912,6 +952,10 @@ def _make_run_bash_tool(session: SandboxSession) -> Tool:
         output = result.stdout
         if output and not output.endswith("\n"):
             output += "\n"
+        if result.stderr.strip():
+            # The shell reports a killed command's reason here (a line too
+            # long to capture); keep it above the status line.
+            output += f"{result.stderr.strip()}\n"
         return ToolResult(
             status="ok" if result.exit_code == 0 else "error",
             content=f"{output}[exit {result.exit_code}]",
@@ -933,22 +977,10 @@ def _make_search_tools(sandbox: SandboxConfig) -> list[Tool]:
 
     def locate(path: str) -> tuple[str | None, str | None]:
         """(workspace-relative base, error)."""
-        norm, error = sandbox.normalize_tool_path(path)
+        host, error = sandbox.resolve_workspace_path(path, must_exist=True)
         if error is not None:
             return None, error
-        host = sandbox.host_path(norm)
-        if host is None:
-            return None, f"'{path or '.'}' is not reachable from the workspace"
-        try:
-            rel = host.resolve().relative_to(sandbox.workspace)
-        except ValueError:
-            return None, (
-                f"'{path}' is outside the workspace ({sandbox.tool_root}); "
-                "search stays inside it"
-            )
-        if not (sandbox.workspace / rel).exists():
-            return None, f"no such file or directory: {path}"
-        return rel.as_posix() or ".", None
+        return host.relative_to(sandbox.workspace).as_posix() or ".", None
 
     @tool(
         "glob",

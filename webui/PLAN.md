@@ -21,15 +21,19 @@ Transcript rows, in the TUI's visual language:
 | answer | `•` marker + markdown prose and fenced code; live tail is plain text | `ContentDelta` |
 | tool call | activity-block row, shape + name + argument detail + status, click for args/output (see *Activity blocks*) | `ToolCallStarted`, `ToolCallArgumentsDelta/Done`, `ToolOutputDelta`, `ToolFinished`, `ToolUsageChanged` |
 | pending strip | `Processing 4s (esc to interrupt)`, shimmer | `ProcessingStarted`, status `compacting` |
-| notice / warn / error | one line, `✗`/`!`/`✓` glyphs, muted/warning/error color | `Notice`, `StreamError`, client-side errors |
 | turn footer | `Worked for 5.0s (4.0s | 1.0s) · ↑12.3k ↓456` | `TurnEnded.stats`, persisted `Timing.stats` |
 | compaction divider | the handoff text, accent color | snapshot `is_summary` message |
+
+Transient feedback — `Notice`, `StreamError`, client-side errors and hints —
+is a **popup notification** stacked under the header (level glyph and border,
+3s), never a transcript row: a live-only row would end the open activity block
+and disappear on a reload anyway.
 
 The footer's two numbers are the turn's `busy | idle` split: time the model
 spent generating vs time spent waiting on tools, compaction and teardown.
 
-Palette (`src/xarness/theme.py`): `ayu-darker` by default and `one-light`
-alternate; semantic keys (`bg`, `surface`, `border`, `text`, `muted`, `user`,
+Palette (`src/xarness/theme.py`): `ayu-darker` by default, with `one-light`
+and `carbonfox-white` alternates; semantic keys (`bg`, `surface`, `border`, `text`, `muted`, `user`,
 `reasoning`, `accent`, `accent2`, `status`, `error`, `success`, `warning`,
 `diff_*`) become the CSS variables at `:root`.
 
@@ -488,8 +492,9 @@ activity, answer — the prose is the separator.
   (the row would have carried that name and argument, and a solo call has no
   row). A longer run counts only what has settled,
   and the activity still in flight joins the line in the present tense (`, …
-  Running`) until it is done — `Thought 2 times, Ran 1 tool, Running`, then
-  `Thought 2 times, Ran 2 tools`. The per-tool breakdown lives in the expanded
+  Writing read_file` while the model is still writing the call, `, … Running
+  read_file` once the tool has it) until it is done — `Thought 2 times, Ran 1
+  tool, Running read_file`, then `Thought 2 times, Ran 2 tools`. The per-tool breakdown lives in the expanded
   rows. Below the
   summary is **one SVG per activity, in the order it ran**, wrapping onto as
   many lines as it needs — not a `×N` over a grouped shape. A run of one (a
@@ -500,10 +505,10 @@ activity, answer — the prose is the separator.
   header tooltip carries the current one. On the right sits the block's **time**
   — no Done/Running word and no caret: the whole header is the toggle, so the
   only affordance it needs is `aria-expanded`. The stopwatch runs while the
-  block is live and freezes when the answer closes it. It turns red only once
-  the block has been closed *and* its last activity failed: while the block is
-  still open nothing is conclusive, so a call that a later round works around
-  never flashes the counter, and an earlier failure is shown on its own row.
+  block is live and freezes when the answer closes it, and it is always muted:
+  the run's state is a `data-state` on the block, never a colour on the time.
+  A failure is shown on the failed activity's own row (its name and state word
+  go red, its shape dims), not on the block's total.
   The diff counts, token spend and time form one right-aligned cluster on the
   summary line: nothing reserves a slot, so the cluster sits tight and slides
   with its content, while the shapes keep the full width of the line below.
@@ -1109,3 +1114,456 @@ The service-worker cache name moved to `xarness-ui-v67`.
   following the output — the one place that inversion is spelled out.
 
 The service-worker cache name moved to `xarness-ui-v71`.
+
+## Round: prose settles as it lands, and a slow scroll is a scroll
+
+- **Markdown settles on block boundaries, not at the end of the turn.** The
+  live tail used to stay plain text until `TurnEnded`, so an answer was
+  unformatted for as long as it streamed (bold markers visible, no headings, no
+  lists). `splitSettled` now splits at the same boundaries the TUI's transcript
+  does: a paragraph settles once the blank line after it arrives, a heading or
+  a rule as soon as its own line ends, a fence when it closes, and an *open*
+  fence holds everything after it in the tail so a half-written code block is
+  never painted as one. `appendMarkdown` and the splitter share one `blockAt`
+  scanner, so what settles is always a block the renderer can draw whole, and
+  `appendDelta` skips the scan for a delta with no newline in it (nothing can
+  end mid-line).
+- **A tool's live window never shows the call's own JSON.** While a solo
+  `read_file` (or an MCP call) was being written, the eight-line window under
+  the header — the cot's place — filled with `{"path": …}`, which read as an
+  empty block sitting above the tool. The window now carries the tool's own
+  content only: its output, the command for a bash call, the file for a
+  `write_file`, the provisional patch for an `edit_file`. Until one of those
+  exists the header stands alone. Whitespace-only text no longer opens the
+  window either.
+- **Scrolling up slowly no longer snaps back.** Follow re-attached whenever the
+  log was within `ATTACH_PX` of the bottom, so a wheel-up of a few pixels (a
+  trackpad, a slow drag) re-attached on the same scroll event that moved it and
+  the queued follow jump pulled the log back to the tail — the reader could not
+  get away while output streamed. A scroll event now knows which way the reader
+  moved (`scrollTop` against its previous value; content growing at the tail
+  never moves it), and re-attaching takes reaching the bottom *and* not going
+  up. Programmatic scrolls (the follow jump, `loadEarlier`, an expanding block
+  keeping its header still) record the position they set, so they are never
+  mistaken for the reader leaving.
+
+The service-worker cache name moved to `xarness-ui-v72`.
+
+## Round: inline markdown obeys its own syntax, and a copy button rides the answer
+
+- **Underscores inside a word no longer italicise the rest of the paragraph.**
+  The inline regex `_[^_\n]+_` matched from the first `_` in `inkcomb_mt.cu` to
+  the next one in `Q6_K`, turning half a bullet into `<em>` and eating the `**`
+  and backticks inside it. `appendInline` now tokenises (escapes, code spans of
+  any backtick run, links, soft breaks) and pairs `*`/`_` with CommonMark's
+  flanking rules: `_` cannot open or close inside a word, nesting works
+  (`**bold *and italic***`, `***both***`), and an unmatched marker stays text
+  instead of swallowing the next pair. Link labels take inline markdown, URLs
+  may hold balanced parens, and a non-http(s) target shows its label as text.
+- **Inline markdown spans source lines.** Paragraphs, list items and quotes
+  are tokenised as one run with newlines becoming `<br>`, so a hard-wrapped
+  `**bold` / `span**` renders; quotes get inline markdown; list continuation
+  lines stay under their item and nested lists nest (`listAt` feeds both
+  `blockAt` and the renderer, so the streaming splitter settles whole lists).
+- **A hover copy button puts the raw markdown on the clipboard.** Every
+  answer carries a `copy markdown` chip in a zero-height sticky row at its
+  top-right: out of the layout and hidden until the message is hovered, pinned
+  to the top of the log while a long answer is hovered and scrolled, copying
+  `chunks + live` with a textarea fallback and a brief `✓ copied` state.
+
+The service-worker cache name moved to `xarness-ui-v73`.
+
+## Round: a finished thought reads as prose
+
+- **A completed CoT renders markdown when expanded.** While a thought streams,
+  its open body stays the plain tail the deltas write (no half-parsed
+  markers), and a collapsed row keeps its snippet. Once the thought settles,
+  opening it — a solo block's header, or its row inside an activity run —
+  renders its markdown in the prose face (`.md-thought`, capped and scrollable
+  like the tail it replaces). The row signature now carries `done`, so a
+  thought that finishes while open swaps to prose. A slim history page keeps
+  only the head of a thought, so opening a solo thought now fetches the rest
+  of its round, the way expanding a block already did for its rows.
+
+The service-worker cache name moved to `xarness-ui-v74`.
+
+## Round: composer text sits centred
+
+- **The composer textarea's block padding is now symmetric and sized so a
+  one-line box matches the 38px send button** (`calc((38px - 1.45em) / 2)`,
+  was `7px` over `5px`). The bar bottom-aligns its row, so the old 35px box sat
+  3px short of the button and the extra 2px on top pushed the line box ~2.5px
+  below the bar's centre; with equal padding and matching heights the ink
+  centre lands within a quarter pixel of the centre at any width. Multi-line
+  growth is unchanged (the box still grows upward with the button at its
+  bottom).
+
+The service-worker cache name moved to `xarness-ui-v75`.
+
+## Round: the chip moves out of the message, the live tail holds its lines
+
+- **The copy chip sits beside the message instead of over it.** The answer is
+  now a flex row: the prose keeps the column and the chip rides a zero-width
+  sticky box at its end, so it still pins to the top of the log while a long
+  message is hovered and scrolled but never covers a word. Where the log has
+  room beside the 820px column (a `@container` query on the log, which knows
+  the margin the sessions panel leaves) it moves out into the margin, sized to
+  its own label (a fixed width clipped `copy markdown`). Without the room it
+  stays on the message's top-right corner as before.
+- **Reaching the chip no longer drops the hover that shows it.** It used to be
+  `pointer-events: none` until the message was hovered, so the first step off
+  the prose into the gap hid it mid-reach. It is now hit-testable while
+  invisible (hidden by `opacity` alone) and reveals on its own `:hover` too, so
+  the pointer can cross the gap — or come in from the margin — without it
+  blinking away, and the hide is delayed 90ms so a fast crossing does not fade
+  at all.
+- **A live tail is eight lines tall from its first delta to the end of the
+  stream.** The `.activity-lines` window used to grow a line at a time up to
+  its eight-line `max-height`, and to hide whenever the current activity had no
+  text yet — so the transcript stepped down and back up as the stream filled
+  and again as a thought handed over to a tool. A live block now keeps the
+  window open and full, swapping in whatever the next activity writes; a
+  settled one still sizes to its content.
+- **The diff panel on a pc stops at the column.** It is fixed to the window's
+  right edge and was `clamp(320px, 40vw, 680px)`, which reached over the chat
+  and the input whenever the window was narrower than about 2.7k. It now takes
+  the margin beside the centred column instead (`min(40vw…, 50vw - 418px)`,
+  keeping 240px when there is less), so the conversation and the composer stay
+  clear. The phone layout is untouched — it was already full width.
+- **The queued-message bar reads as the reader's own words.** The message text
+  is in the highlight colour rather than muted grey, one row per queued
+  message, and the foot puts the count on the left and the two compact actions
+  on the right, both in the same muted ghost style. No accent rule or `›` mark:
+  the bar is just the bordered card.
+
+The service-worker cache name moved to `xarness-ui-v82`.
+
+## Round: the conversation starts at the very top
+
+- **The desktop log keeps the window's top edge.** `--log-top` was `10px` on
+  a desktop, so the first line of the conversation sat a band below the top and
+  scrolled content was clipped that far down, leaving an empty strip above the
+  chat at all times. It is `0` now: the first line is flush with the top of the
+  window and content clips there. The narrow-desktop (and phone) rule that
+  gives the pinned menu and title their room is unchanged — only the wide
+  window, where the centered column starts past the controls, loses the band.
+
+The service-worker cache name moved to `xarness-ui-v83`.
+
+## Round: the shimmer is the TUI's glow, not a scan line
+
+- **The band is six characters wide, like `theme.SHIMMER_BAND_WIDTH`.** The
+  sweep used stops at 46%/50%/54% of a 300%-wide image, so the highlight was
+  only about a quarter of the label's width — a thin bright line racing across
+  the word. It is now a `6ch` triangle (3ch either side of the peak) with the
+  same linear falloff the TUI interpolates per character, so the label lights
+  up gradually instead of being crossed by a line.
+- **The sweep covers the label and its exits.** The image is
+  `200% + 2 × band` — the label plus the band's own width off either end — so
+  the peak starts fully outside one edge, crosses, and leaves past the other,
+  the same `len + 2 × band` span the TUI's phase runs over, instead of
+  overshooting by half the element at each end.
+- **It runs at the TUI's pace.** `SHIMMER_SPEED` is 8 characters a second, so
+  a ten-character `Processing`/`Compacting` label crosses in 2.75s rather than
+  the old fixed 3.4s.
+
+The service-worker cache name moved to `xarness-ui-v84`.
+
+## Round: the window holds through "Processing", and the time is never red
+
+- **A block is open for the whole run, not just while a line is landing.** The
+  eight-line window used to vanish the moment the current activity settled, so
+  every round closed it on the way into `Processing` and reopened it on the next
+  thought's first delta. It now stays up from the first activity to the item
+  that closes the run (the answer's markdown, a notice, the footer, `turn_ended`
+  — an interrupted turn has no footer, so `app.js` closes the block there, as do
+  a non-live snapshot and every `prepend` page). The class is `waiting`, not
+  `live`, so nothing pulses and the state stays `ok`. A solo block's `null`
+  toggle follows the run the same way; its body still swaps in only once the run
+  is over, or at once when the reader opened it themselves.
+- **The window holds what the run already wrote.** The tail is read across the
+  block's activities, not from the last one alone: the previous activity's last
+  lines stay above the new one's behind a blank line and scroll off as the new
+  text fills the eight lines, so a round with no text yet (a fresh delta-less
+  round, a tool still streaming its arguments, a `read_file`) no longer blanks
+  the box. Each piece is cut to a 4096-character tail first, so a long reasoning
+  block is not re-split whole on every delta.
+- **The block's time is muted in every state.** `.activity-time[data-state="failed"]`
+  coloured the total red once a run closed on a failure — the diff counts' red,
+  beside `+N` when the header had no `-N`, and a verdict on the summary rather
+  than on the call that failed. The rule is gone and `render.js` no longer
+  stamps `data-state` on the time; a failure still shows on the failed row's
+  name and state word and dims its shape.
+
+The service-worker cache name moved to `xarness-ui-v86`.
+
+## Round: the copy chip is only for multi-line markdown
+
+- **A one-line answer no longer carries the copy chip.** Every answer used to
+  own a `copy markdown` button, so a short ack like "Done." showed a hover chip
+  that only duplicated a one-line selection. The button is now `hidden` unless
+  the answer's raw markdown (`chunks + live`, trimmed so a trailing newline does
+  not count as a second line) spans more than one line, and the update path
+  re-checks it as chunks and the live tail arrive, so a reply that grows past
+  one line picks the chip up mid-stream. Hidden means `display: none`: it is out
+  of the hover/focus reveal and out of the tab order, not just invisible.
+
+The service-worker cache name moved to `xarness-ui-v87`.
+
+## Round: "Processing" rides the activity header
+
+- **The live `Processing` line sits in the activity title.** Between rounds the
+  strip was a separate row at the tail of the log, below the eight-line window
+  — far from the block header whose state it describes. While an activity block
+  is open, the pending item no longer gets a node of its own: `LogView` hands
+  it to the block and its label, elapsed time and `(esc to interrupt)` hint
+  render inside `activity-title` in the slot the current activity's verb would
+  take — `Thought 2 times, Ran 1 tool, Processing 4s (esc to interrupt)` — and
+  drop out once the next delta lands (`Running read_file`). It is part of the
+  same line, not a replacement for it: the tallies stay, and the fragment
+  takes the title's own weight and colour — the shimmer sweep stays on the
+  `Processing` label alone (the same muted-to-peak sweep the standalone strip
+  had), while the elapsed time and `(esc to interrupt)` hint read as plain
+  title text (the diff counts, tokens and time stay put on the right). The title is updated in place
+  so the shimmer does not restart on every tick. Only `Processing` rides the
+  title: `Compacting` is its own session state, not a round waiting, and keeps
+  its standalone row at the bottom — as does `Processing` when there is no
+  activity block yet (a turn straight from the user message).
+
+The service-worker cache name moved to `xarness-ui-v89`.
+
+## Round: a write reports loc
+
+- **A `write_file` ack counts lines, not bytes.** The host answers
+  `created webui/notes.md (80 bytes)`; the eight-line window (and the tool's
+  opened body) now reads `created webui/notes.md (12 loc)`, using the line
+  count the host already derives for the row (`write_loc` → `additions`). A
+  row whose arguments or stored body have not been fetched yet keeps the
+  host's note verbatim, since it has no line count to show.
+
+The service-worker cache name moved to `xarness-ui-v90`.
+
+## Round: an accept/reject answer pops up instead of splitting the block
+
+- **`/accept` and `/reject` answer with a toast, not a chat line.** The host
+  reports their outcome as `notice` events (`accepted: N file(s) +A -D locked
+  in…`, `rejected: …`) and, mid-turn, a "the current turn is still generating"
+  caveat just before it. The webui wrote those into the transcript, and a
+  live-only line is a block boundary: accepting while an activity streamed put
+  the line between two activities and split one block into two (before and
+  after the message). `handleEvent` routes those notices to `toast()` instead,
+  so the log stays whole and the outcome is still seen. Every other notice
+  keeps its line.
+- **A toast waits its turn.** The two notices of a mid-turn accept arrived
+  back to back and the second replaced the first before it could be read.
+  `toast()` now queues a message while one is up (identical pending messages
+  collapse, the queue is capped at four).
+
+The service-worker cache name moved to `xarness-ui-v91`.
+
+## Round: one popup for an accept, and popups at the top
+
+- **A mid-turn accept is one message, not two.** The host sends the "still
+  generating" caveat and then the outcome as separate notices; `handleEvent`
+  held the caveat until the outcome landed (a 400ms grace in case it never
+  does) and popped the pair as one toast, outcome first and the caveat under
+  it. An accept while idle is the outcome alone.
+- **The toast sits at the top of the page.** It was pinned to
+  `bottom: 16px`, over the composer and the diff bar — the two controls the
+  reader is looking at when they accept or reject. It now hangs from
+  `top: calc(var(--top-h) + 6px)`: just under the pinned header, over the top
+  of the log. `white-space: pre-line` lets the two-part accept message keep
+  its line break.
+
+The service-worker cache name moved to `xarness-ui-v92`.
+
+## Round: a popup lasts three seconds
+
+- **Every toast stays up 3s.** The length-scaled duration (2.6s–9s) is gone:
+  a popup is read at a glance, and one that lingers over the log is in the way
+  more than it helps.
+
+The service-worker cache name moved to `xarness-ui-v93`.
+
+## Round: `/new` keeps the folder, and a folder keeps its defaults
+
+- **`/new` starts the next draft in the folder the session was working in.**
+  The draft used the folder last picked on the home screen (or the newest
+  session's), so leaving a chat opened from another folder sent the first
+  message back to the previously selected folder. The client now remembers
+  the attached session's workspace before detaching, so the draft's folder
+  label and the `POST /v1/sessions` that starts it agree with the chat just
+  left. The TUI's `/new` does the same with the attached session's workspace.
+- **A folder remembers its last active session's settings.** The workspace
+  row's `settings` JSON gained a `defaults` block (`model`, `cot_strength`,
+  `mode`, `sandbox`, `use_sandbox`), written whenever a session starts or
+  finishes a turn or has one of those settings changed — never on load,
+  attach or create, and never by a draft, a subagent or a `--no-session`
+  run. New sessions resolve the request over that record over the config
+  preset (`Host._resolve_profile`), and `GET /v1/workspaces/defaults`
+  answers the resolved defaults for the home screen's folder. A resumed
+  session keeps its own saved settings (`inherit_defaults=False`), and
+  `CreateSessionRequest.mode` is now omitted by clients that never picked
+  one, so the host can tell an explicit `"write"` from an inherited mode.
+- **Both clients' drafts show and send the workspace defaults.** Web
+  (`viewStatus` + `refreshWorkspaceDefaults`) and TUI (`_draft_status_now` +
+  `_load_draft_defaults`) resolve model/effort/mode/sandbox from an explicit
+  draft pick, else the folder's defaults, else the config's draft status;
+  unpicked fields are left out of the create request so the host resolves
+  them. `/new` clears the previous folder's local draft picks instead of
+  copying the attached session's live status, so a merely loaded session
+  cannot seed the next chat.
+
+The service-worker cache name moved to `xarness-ui-v95`.
+
+## Round: a live tool names itself, and says which half it is in
+
+- **The activity title's live tool reads `Running read_file`, not a bare
+  `Running`.** A run of one already named the call (`Running read_file ·
+  src/app.py`); the longer run left the in-flight tool unnamed, so the summary
+  said `Thought 2 times, Ran 1 tool, Running` with nothing to say what was on
+  the wire. It now joins the line as `Running {tool}`, the name the expanded
+  rows use (MCP calls keep their `server · tool` form) and without the
+  argument, which still belongs to the rows.
+- **While the model is still writing the call it says `Writing`, and `Running`
+  only once the tool has it.** A call in flight is two different waits —
+  `tool_call_started` … `arguments_delta` has no tool executing yet, the
+  arguments are being typed — but the protocol calls both `making_call`, so the
+  title said `Running` over a call that had not started. The reducer now marks
+  a call `argsDone` when `tool_call_arguments_done` lands, and the summary
+  verbs a live tool off it: `Writing write_file · src/app.py` while the
+  arguments stream, `Running write_file · src/app.py` while it executes (the
+  solo line and the run's `, … {verb} {tool}` alike). A snapshot carries no
+  phase, so an attached or reloaded turn reads it from the arguments: they only
+  parse as JSON once the closing brace has landed, and any output at all means
+  the call is already running. Settled calls keep `Ran` / `Failed`; the rows
+  of an opened block and the TUI are unchanged.
+
+The service-worker cache name moved to `xarness-ui-v96`, then `xarness-ui-v97`.
+
+## Round: "Processing" joins the title line instead of replacing it
+
+- **The pending line no longer hides the run's summary, and no longer shimmers
+  in a colour of its own.** It used to swap the whole title out for a
+  gradient-filled `Processing 4s (esc to interrupt)`; the summary's tallies
+  vanished on every wait. It now sits where the present-tense activity would
+  (`Thought 2 times, Ran 1 tool, Processing 4s (esc to interrupt)`), separated
+  by the same `, ` the summary uses, reading in the title's own text colour and
+  weight. The shimmer sweep still runs across the `Processing` word — the same
+  band, pace and muted base as the standalone strip — and stops there: the
+  elapsed time and hint are plain title text, not swept and no longer muted.
+
+The service-worker cache name moved to `xarness-ui-v98`.
+
+## Round: the shimmer stays on "Processing" alone
+
+- **The pending word keeps its sweep, and only that word.** Inlining
+  `Processing` into the title dropped the shimmer; it is back on
+  `.pending-label` (same band, pace and muted base as the standalone
+  `Compacting` strip), while the elapsed seconds and the `(esc to interrupt)`
+  hint stay plain title text. The title is still updated in place, so the
+  sweep does not restart on every tick.
+
+The service-worker cache name moved to `xarness-ui-v99`.
+
+## Round: the live word shimmers
+
+- **The title's present-tense tail shimmers, like the TUI's pill.** `Thinking`,
+  `Writing edit`, `Running bash` and the pending `Processing` are now one
+  `title-live` span at the end of the summary, carrying the same sweep the
+  standalone `Compacting` row uses (6ch band, 2.75s loop, reduced-motion
+  fallback) — in the title it sweeps from the title's own colour to the peak,
+  so the word rests the colour of the summary around it. The `, ` that joins it
+  to the tallies, a solo tool's argument detail and the pending elapsed/hint
+  stay plain title text. `activitySummary` became `activityTitle`, returning
+  the settled text, the live verb and the detail separately so each can be
+  styled (and hidden) on its own.
+
+The service-worker cache name moved to `xarness-ui-v100`.
+
+## Round: a thought keeps its asterisks
+
+- **A settled thought's prose no longer italicises `*this*`.** Reasoning writes
+  asterisks as markers (footnotes, placeholders, emphasis it does not mean the
+  way an answer does), so the CoT body renders markdown with `stars: false`:
+  every `*` run stays literal, while headings, lists, code, links, tables and
+  `_` emphasis still render. The assistant's own answer is unchanged.
+  `appendMarkdown(root, text, { stars })` threads the flag down to `tokenize`,
+  which skips the delimiter branch for `*` so it falls through to plain text.
+
+The service-worker cache name moved to `xarness-ui-v102`.
+
+## Round: every notice is a notification, and notifications are cards
+
+- **Everything transient pops up instead of joining the transcript.** Only
+  `/accept` and `/reject` used to be routed to `toast()`; every other `notice`
+  event (a sandbox switch, `the persistent shell restarted`, a mid-turn
+  refusal) and every client-side error, hint and history note went through
+  `addLine()` into a transcript row. Those rows are live-only and not a block
+  boundary the reducer knows about, so one arriving mid-turn closed the open
+  activity block and split one streaming run into two — and because notices
+  are not replayed from the log, a reload showed one combined block again.
+  `addLine()` now only pops a notification, `state.js` no longer has a `line`
+  item kind and `render.js` no longer renders one, so a notice cannot touch the
+  transcript at all. The accept/reject caveat still pairs with its outcome as
+  one card, with the caveat as the muted second line.
+- **The arming hint is a notification too.** `press esc again to interrupt`
+  was a temporary transcript row with its own `hintItems` bookkeeping; it is now
+  a 2.5s notification whose dismiss handle `disarmInterrupt()` calls, so
+  disarming (or leaving the session) takes the hint away with it while the
+  running block stays whole.
+- **Notifications stack as flat cards with a level.** `.toasts` is a fixed
+  column under `--top-h` (max `520px`), one card per message instead of one box
+  that swapped its text: a 1px border tinted by level (amber warn, red error,
+  green success), a matching glyph in a fixed 1ch gutter (`·` info, `!`, `✗`,
+  `✓`), the message in `--text` and an optional muted second line for detail.
+  A subtle drop shadow lifts the card over the log (the same idiom as the
+  sidebar/diff panel), the card slides down and fades in 160ms and out 140ms
+  (off under reduced motion), and an identical card already on screen is reused
+  with its timer reset instead of repeated. Up to four cards stay on screen,
+  oldest leaving first; short messages shrink to their text, long ones wrap
+  inside 520px.
+
+The service-worker cache name moved to `xarness-ui-v103`.
+
+## Round: the right-edge message rail
+
+- **Every loaded user message gets a dot on a line at the right edge.** The
+  rail is an absolute overlay inside `.logwrap`, so it floats over the chat
+  without taking a column from the conversation. Dots sit at the scroll
+  position that brings their message to the top of the log; clicking one stops
+  following the output, scrolls that message back into view and triggers the
+  lazy history page if the jump lands near the top. The dot nearest the reader
+  changes to the theme's accent colour (same size, no halo); hovering a
+  non-active dot uses the inline-code colour (`accent2`) and fades in a styled
+  message preview card over 300ms; the card is clamped inside the app frame so
+  the first and last dots never crop it, and its arrow stays pointed at the
+  dot. Short turns that would stack dots on one spot are nudged apart just
+  enough to remain separate targets.
+- **The rail follows rebuilds, lazy history and layout.** `LogView` still owns
+  the transcript DOM, so the rail reads `.item-user` nodes directly and rebuilds
+  only when their ids change; streaming deltas, prepended history pages, resizes,
+  theme/sidebar shifts and the composer growing all reposition it through one
+  coalesced frame callback. The rail occupies the middle half of the available
+  chat height rather than the whole column, and it is hidden on the home view
+  and when a chat has no user messages yet.
+
+The service-worker cache name moved to `xarness-ui-v109`.
+
+## Round: the shimmer is visible on light themes again
+
+- **The light-theme peak is ink, not white.** Every theme had
+  `--shimmer-peak: #ffffff`, which on dark is a glow (muted `5.4:1` to white
+  `18.7:1`) but on light is the page colour itself (`1.04:1`): the band wiped
+  the glyphs out, leaving a white gap racing across the word — a scan line,
+  not a shimmer. On the light blocks (`light`, `carbonfox-white`, and the
+  OS-light media query) the peak is now `var(--text)`, so the band moves away
+  from the background the same way it does on dark (`muted 5.0:1 -> text
+  16.3:1`, and `5.0:1 -> 18.1:1` on carbonfox).
+- **The title's live word rests dimmed on light.** It used to rest at `--text`
+  in every theme, which left no ink headroom above it on a light page. Light
+  themes now rest the live verb at `--muted` via `--shimmer-title-base`, so
+  the sweep inks it up to the summary's own colour; dark keeps resting at
+  `--text` and sweeping to white, unchanged.
+
+The service-worker cache name moved to `xarness-ui-v110`.

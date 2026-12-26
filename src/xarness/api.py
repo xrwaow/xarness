@@ -18,7 +18,7 @@ import json
 import logging
 import mimetypes
 import secrets
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -28,6 +28,7 @@ from fastapi.staticfiles import StaticFiles
 
 from . import __version__, protocol, session_store
 from .config import ConfigError
+from .errors import SessionNotFound
 from .host import DEFAULT_WEB_HOST, DEFAULT_WEB_PORT, STREAM_CLOSE, Host, WebListen
 from .images import sniff_mime
 from .protocol import (
@@ -39,7 +40,7 @@ from .protocol import (
     ToolsInfo,
 )
 from .session import Session, SessionError
-from .util import RangeError
+from .util import RangeError, parse_range
 
 # Cap on one uploaded image blob (base64 inflation happens client-side; this
 # bounds the raw bytes the host buffers).
@@ -95,14 +96,14 @@ def create_app(
             "to a session's event stream (SSE) and drive it with commands."
         ),
     )
-    app.state.host = host
 
     async def _client_error_handler(request: Request, exc: SessionError | RangeError):
         """Every client mistake (a SessionError: bad request, unknown
         session, idle-only violations; a RangeError: a malformed ``range``
-        query value) maps to one 400 with the message — handlers don't
-        need their own try/except."""
-        return JSONResponse(status_code=400, content={"detail": str(exc)})
+        query value) maps to one status with the message — handlers don't
+        need their own try/except. A missing session is the one 404."""
+        status = 404 if isinstance(exc, SessionNotFound) else 400
+        return JSONResponse(status_code=status, content={"detail": str(exc)})
 
     for exc_class in (SessionError, RangeError):
         app.add_exception_handler(exc_class, _client_error_handler)
@@ -194,10 +195,7 @@ async def _session_or_load(host: Host, name: str) -> Session:
     session = host.sessions.get(name)
     if session is not None:
         return session
-    try:
-        return await host.load_session(name)
-    except SessionError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return await host.load_session(name)
 
 
 def sessions_router(host: Host) -> APIRouter:
@@ -268,11 +266,18 @@ def sessions_router(host: Host) -> APIRouter:
         name: str, window: Range = None, slim: bool = False,
     ) -> StreamingResponse:
         session = await _session_or_load(host, name)
-        return StreamingResponse(
-            _event_stream(session, window, slim),
-            media_type="text/event-stream",
-            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-        )
+        # Reject a malformed ``range`` before the response commits to 200;
+        # the subscription itself is registered inside the stream generator,
+        # so a client that drops before the first frame leaves no queue.
+        parse_range(window, 0)
+
+        async def open_stream() -> tuple[Any, asyncio.Queue[Any]]:
+            return session.subscribe(window=window, slim=slim)
+
+        return _sse_response(_sse_stream(
+            open_stream, stop_on=(protocol.SessionDeleted,),
+            on_close=session.unsubscribe,
+        ))
 
     @router.get(
         "/sessions/{name:path}/messages",
@@ -358,7 +363,7 @@ def sessions_router(host: Host) -> APIRouter:
                 status_code=400,
                 detail=f"body hash {digest} does not match the requested id {image_id}",
             )
-        await asyncio.to_thread(session.images.store, data)
+        await asyncio.to_thread(session.images.store, data, image_id)
         return Response(status_code=201)
 
     @router.get(
@@ -508,15 +513,35 @@ def meta_router(host: Host) -> APIRouter:
         },
     )
     async def events() -> StreamingResponse:
-        return StreamingResponse(
-            _sessions_stream(host),
-            media_type="text/event-stream",
-            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-        )
+        async def open_stream() -> tuple[Any, asyncio.Queue[Any]]:
+            # Register the queue before building the snapshot so neither can
+            # miss an update in between; the overlap is an idempotent upsert
+            # on the client.
+            queue = host.watch_sessions()
+            try:
+                snapshot = protocol.SessionsSnapshot(
+                    sessions=await host.list_sessions(),
+                )
+            except BaseException:
+                host.unwatch_sessions(queue)
+                raise
+            return snapshot, queue
+
+        return _sse_response(_sse_stream(
+            open_stream, on_close=host.unwatch_sessions,
+        ))
 
     @router.get("/workspaces", response_model=list[protocol.WorkspaceInfo], summary="Known workspace directories")
     async def workspaces() -> list[protocol.WorkspaceInfo]:
         return host.workspaces()
+
+    @router.get(
+        "/workspaces/defaults",
+        response_model=protocol.SessionDefaults,
+        summary="Defaults for a new session in this workspace (last active session's settings)",
+    )
+    async def workspace_defaults(workspace: str) -> protocol.SessionDefaults:
+        return host.workspace_defaults(workspace)
 
     @router.get(
         "/workspaces/files",
@@ -576,39 +601,36 @@ def host_router(host: Host) -> APIRouter:
     return router
 
 
-async def _sessions_stream(host: Host) -> AsyncIterator[str]:
-    """SSE frames for the session list: one full snapshot, then deltas.
-
-    Registering the queue before building the snapshot means neither can
-    miss an update in between; the overlap is an idempotent upsert on the
-    client. The snapshot is a plain read (cached totals), so the first frame
-    is immediate even on a big repo."""
-    queue = host.watch_sessions()
-    try:
-        yield _sse("snapshot", protocol.SessionsSnapshot(
-            sessions=await host.list_sessions(),
-        ))
-        async for frame in _queue_frames(queue):
-            yield frame
-    finally:
-        host.unwatch_sessions(queue)
+def _sse_response(stream: AsyncIterator[str]) -> StreamingResponse:
+    return StreamingResponse(
+        stream,
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
-async def _event_stream(
-    session: Session, window: str | None = None, slim: bool = False,
+async def _sse_stream(
+    open_stream: Callable[[], Awaitable[tuple[Any, asyncio.Queue[Any]]]], *,
+    stop_on: tuple[type, ...] = (),
+    on_close: Callable[[asyncio.Queue[Any]], None],
 ) -> AsyncIterator[str]:
     """SSE frames: a fresh snapshot first, then live events. Reconnects
     always re-snapshot: on a local unix socket the only real disconnect is
     host death, and replaying deltas across a history rewrite would corrupt
-    the transcript. ``window`` selects that snapshot's history slice and
-    ``slim`` its bodies."""
-    snapshot, queue = session.subscribe(window=window, slim=slim)
-    yield _sse("snapshot", snapshot)
+    the transcript.
+
+    The subscription is opened inside the generator: a response whose
+    consumer never iterates registers nothing, so no queue is leaked. Once
+    opened, the whole body is inside the ``try``: a client that drops before
+    the next frame exits at the first ``yield`` and the registration is
+    still released."""
+    snapshot, queue = await open_stream()
     try:
-        async for frame in _queue_frames(queue, (protocol.SessionDeleted,)):
+        yield _sse("snapshot", snapshot)
+        async for frame in _queue_frames(queue, stop_on):
             yield frame
     finally:
-        session.unsubscribe(queue)
+        on_close(queue)
 
 
 async def _queue_frames(

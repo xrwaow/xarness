@@ -13,6 +13,7 @@ from __future__ import annotations
 import difflib
 import json
 import re
+from collections import deque
 from typing import NamedTuple
 
 
@@ -92,8 +93,8 @@ def write_loc(args_text: str, args: dict | None = None) -> int | None:
 
 def edit_totals(args_text: str, args: dict | None = None) -> tuple[int, int] | None:
     """The ``+adds -dels`` one call's edits make, or None when nothing is
-    countable yet. The same ``difflib`` count git and the TUI use, so a row
-    cannot show two different numbers."""
+    countable yet. An estimate from ``difflib`` on the edit strings — the
+    authoritative count is ``git diff --numstat``, which ``/diff`` reads."""
     args = json_tool_args(args_text) if args is None else args
     edits = args.get("edits")
     if not isinstance(edits, list):
@@ -128,6 +129,49 @@ def edit_totals(args_text: str, args: dict | None = None) -> tuple[int, int] | N
         adds += sum(1 for line in diff if line.startswith("+") and not line.startswith("+++"))
         dels += sum(1 for line in diff if line.startswith("-") and not line.startswith("---"))
     return adds, dels
+
+
+# -- bounded output ---------------------------------------------------------
+
+
+class ElidingBuffer:
+    """A text assembled from pieces with its middle elided: the first
+    ``head`` and the last ``tail`` characters are kept, and the gap is
+    replaced by ``note`` (``{chars}`` is the number of characters dropped).
+
+    Bounded by construction — at most ``head + tail`` characters are ever
+    held — so a runaway command's output cannot grow it."""
+
+    __slots__ = ("_head", "_head_room", "_tail", "_note", "_tail_parts",
+                 "_tail_size", "_dropped")
+
+    def __init__(self, head: int, tail: int, note: str) -> None:
+        self._head, self._head_room = "", head
+        self._tail, self._note = tail, note
+        self._tail_parts: deque[str] = deque()
+        self._tail_size = self._dropped = 0
+
+    def add(self, piece: str) -> None:
+        take = min(self._head_room, len(piece))
+        self._head += piece[:take]
+        self._head_room -= take
+        if not (piece := piece[take:]):
+            return
+        self._tail_parts.append(piece)
+        self._tail_size += len(piece)
+        while self._tail_size > self._tail:
+            first = self._tail_parts[0]
+            drop = min(self._tail_size - self._tail, len(first))
+            self._dropped += drop
+            self._tail_size -= drop
+            if drop == len(first):
+                self._tail_parts.popleft()
+            else:
+                self._tail_parts[0] = first[drop:]
+
+    def text(self) -> str:
+        note = self._note.format(chars=self._dropped) if self._dropped else ""
+        return self._head + note + "".join(self._tail_parts)
 
 
 # -- MCP tools -------------------------------------------------------------
@@ -178,11 +222,6 @@ def arg_detail(args_text: str, args: dict | None = None) -> str:
         return json.dumps(args, ensure_ascii=False) if args else ""
     except (TypeError, ValueError):
         return ""
-
-
-def bash_line(args_text: str) -> str:
-    """The command as one line, shared by the live and settled labels."""
-    return " ".join(command_arg(args_text).split())
 
 
 # -- the derived reads a client renders ------------------------------------

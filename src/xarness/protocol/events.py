@@ -19,7 +19,7 @@ from .views import DiffInfo, SessionSummary, Snapshot, Status
 # Bumped whenever a wire model changes shape incompatibly. The client's
 # connect-time check shuts down a stale host rather than sending it a
 # command its older command union would reject with a 422.
-PROTOCOL_VERSION = 27
+PROTOCOL_VERSION = 28
 
 # Error convention: every route fails with HTTP 4xx (400 bad request, 404
 # missing session/path), commands included — a rejected command raises
@@ -27,10 +27,6 @@ PROTOCOL_VERSION = 27
 
 
 Level = Literal["info", "warn", "error"]
-
-# Why a HistoryReplaced fired: the rewrites that actually change history.
-HistoryReason = Literal["compaction", "rollback"]
-
 
 class EventBase(BaseModel):
     """Base for wire events.
@@ -183,9 +179,41 @@ class Notice(EventBase):
     level: Level = "info"
 
 
+class CompactionOutcome(EventBase):
+    """A compaction's outcome: token counts around the rewrite and whether
+    it fired automatically. ``before_tokens == 0`` marks "nothing to
+    compact yet"."""
+
+    kind: Literal["compaction"] = "compaction"
+    automatic: bool = False
+    before_tokens: int = 0
+    after_tokens: int = 0
+
+
+class RollbackOutcome(EventBase):
+    """A rollback's outcome: the scope that was dropped, how many turns had
+    file edits reversed, whether the user text is being resent, and what
+    happened to the files."""
+
+    kind: Literal["rollback"] = "rollback"
+    scope: str = "last turn"
+    reverted: int = 0
+    resend: bool = False
+    # ``compaction_undo`` restores the pre-compaction history (no files
+    # were reverted, no turn was dropped).
+    note: Literal[
+        "reverted", "no_edits", "no_tracking", "compaction_undo",
+    ] = "reverted"
+
+
+HistoryOutcome = Annotated[
+    CompactionOutcome | RollbackOutcome, Field(discriminator="kind"),
+]
+
+
 class HistoryReplaced(EventBase):
-    """The conversation was rewritten (a compaction, a rollback, or a
-    tracking rebaseline); clients re-render from the attached snapshot.
+    """The conversation was rewritten (a compaction or a rollback); clients
+    re-render from the attached snapshot.
 
     The snapshot carries the newest history *page*, not the whole
     transcript: a client that renders in one shot (the TUI) fetches the
@@ -197,18 +225,7 @@ class HistoryReplaced(EventBase):
 
     type: Literal["history_replaced"] = "history_replaced"
     snapshot: Snapshot
-    reason: HistoryReason
-    # Compaction: token counts around the rewrite; whether it fired
-    # automatically; False marks "nothing to compact yet".
-    automatic: bool = False
-    before_tokens: int = 0
-    after_tokens: int = 0
-    # Rollback: scope description, how many turns had file edits reversed,
-    # whether the user text is being resent, and what happened to the files.
-    scope: str = "last turn"
-    reverted: int = 0
-    resend: bool = False
-    note: Literal["reverted", "no_edits", "no_tracking"] = "reverted"
+    outcome: HistoryOutcome
 
 
 class AskResolved(EventBase):

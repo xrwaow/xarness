@@ -68,17 +68,23 @@ class RefsScreen(ModalScreen[None]):
         if not self._refs:
             container.mount(Static("no references yet", id="refs-empty"))
             return
-        container.mount_all(
-            Vertical(
+        def row(index: int, ref: RefInfo) -> Vertical:
+            button = Button("x", id=f"refs-remove-{index}", classes="refs-remove")
+            # The path travels on the button itself: a re-render renumbers
+            # the ids, so an id is only a DOM handle, never the target.
+            button.ref_path = ref.path  # type: ignore[attr-defined]
+            return Vertical(
                 Horizontal(
                     Static(ref.path, classes="refs-path", markup=False),
-                    Button("x", id=f"refs-remove-{i}", classes="refs-remove"),
+                    button,
                     classes="refs-row-top",
                 ),
                 Static(ref.mount, classes="refs-mount", markup=False),
                 classes="refs-row",
             )
-            for i, ref in enumerate(self._refs)
+
+        container.mount_all(
+            row(index, ref) for index, ref in enumerate(self._refs)
         )
 
     def on_refs_screen_refs_changed(self, event: RefsChanged) -> None:
@@ -92,17 +98,12 @@ class RefsScreen(ModalScreen[None]):
             self.post_message(self.AddRef(path))
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
-        button_id = event.button.id or ""
-        if not button_id.startswith("refs-remove-"):
+        path = getattr(event.button, "ref_path", None)
+        if path is None:
             return
         event.stop()
-        try:
-            index = int(button_id.rsplit("-", 1)[1])
-        except ValueError:
-            return
-        if 0 <= index < len(self._refs):
-            self.post_message(self.RemoveRef(self._refs[index].path))
-            self.query_one("#refs-input", Input).focus()
+        self.post_message(self.RemoveRef(path))
+        self.query_one("#refs-input", Input).focus()
 
     def action_dismiss_none(self) -> None:
         self.dismiss(None)

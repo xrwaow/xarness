@@ -5,8 +5,6 @@ work in one workspace — they share one container and one filesystem — so the
 tracked state is per workspace, not per session:
 
   - ``baseline_tree``: the tree /diff measures against, moved by accept
-  - ``head_tree``: the last state a turn ended on, and the incremental base
-    the next snapshot is built on
   - ``auto``: the collapsed ignored-path listing as of the baseline
   - ``oversized``: paths over the size limit, which never enter a tree
   - ``binary``: content-detected binaries (path -> size, mtime_ns), which
@@ -55,12 +53,28 @@ from .protocol.views import (
     DiffGroup,
     DiffInfo,
     DiffScope,
+    SessionDefaults,
     WorkspaceRebaselineResult,
 )
 from .util import utcnow_iso
 
 # Tools whose successful call is recorded as a workspace event.
 _EXPLICIT_WRITES = frozenset({"edit_file", "write_file"})
+
+
+@dataclass(slots=True)
+class UndoResult:
+    """What :meth:`WorkspaceState.undo` did: the ``conflicts`` (any one makes
+    the undo a no-op), the ids of the ``turns`` whose edits were actually
+    reversed, oldest first, and the ``skipped`` paths those turns touched that
+    no snapshot carries (an ignored, binary or oversized file) — left as they
+    are, since their content is not kept anywhere to restore. A turn with no
+    recorded paths is not among ``turns`` — counting it is how an undo claimed
+    file edits it never made."""
+
+    conflicts: list[str] = field(default_factory=list)
+    turns: list[str] = field(default_factory=list)
+    skipped: list[str] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -105,7 +119,6 @@ class WorkspaceState:
     # database.
     persist: bool = True
     baseline_tree: str = ""
-    head_tree: str = ""
     auto: tuple[str, ...] = ()
     oversized: tuple[str, ...] = ()
     # Content-detected binaries: path -> (size, mtime_ns), a stat cache so an
@@ -114,6 +127,10 @@ class WorkspaceState:
     binary: dict[str, tuple[int, int]] = field(default_factory=dict)
     # Append-only per-workspace event log (pending until accept/reject).
     events: list[Event] = field(default_factory=list)
+    # Why this open could not reuse the saved baseline (only set between
+    # open_workspace and the first session to read it): the UI is told once
+    # instead of seeing a pending diff silently restart.
+    reset_reason: str | None = None
     # One lock per workspace: snapshots, accept, reject and undo must never
     # run ``git add -A`` on the same index file at once.
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -130,15 +147,15 @@ class WorkspaceState:
     # -- snapshots ------------------------------------------------------
 
     async def refresh(self) -> str:
-        """Observe the worktree now and make that the head tree."""
+        """Observe the worktree now and persist the updated exclusions."""
         async with self.lock:
-            self.head_tree = await self.observe(locked=True)
+            tree = await self.observe(locked=True)
             self.save()
-            return self.head_tree
+            return tree
 
     async def observe(self, *, locked: bool = False) -> str:
-        """Snapshot the worktree now without moving the head tree. /diff is
-        always computed against the live worktree, not the head.
+        """Snapshot the worktree now and return its tree sha. /diff is
+        always computed against the live worktree, never a stored head.
 
         A changed file that has grown past the size limit is dropped from the
         snapshot AND added to the exclusion set, or the next ``git add -A``
@@ -151,11 +168,16 @@ class WorkspaceState:
             async with self.lock:
                 return await self.observe(locked=True)
         grown: list[str] = []
+        # The scan runs in a worker thread and fills the cache in place; a
+        # copy keeps a concurrent ``ignored()`` reader off a dict that is
+        # being mutated, and the assignment swaps it in one step.
+        binary = dict(self.binary)
         tree = await gitwork.snapshot_tree(
             self.root, exclude=self.oversized, env_base=self.git_env(),
             index=self.index_path, oversized_out=grown,
-            binary_cache=self.binary,
+            binary_cache=binary,
         )
+        self.binary = binary
         if grown:
             known = set(self.oversized)
             self.oversized = (*self.oversized,
@@ -301,16 +323,22 @@ class WorkspaceState:
     ) -> tuple[
         dict[str, dict[str, tuple[str | None, str | None]]],
         dict[str, str],
+        dict[str, tuple[str | None, str | None]],
     ]:
-        """``path -> {session: (before sha, after sha)}``, in event order, and
-        ``path -> the session that wrote it last``.
+        """``path -> {session: (before sha, after sha)}``, in event order,
+        ``path -> the session that wrote it last``, and ``path -> (first
+        before, last after)`` across every write in event order.
 
         Each session's entry spans its own writes to the path — the blob it
         found before its first write and the blob it left after its last — so
         its diff is that session's delta. A session that writes twice with
-        another agent in between absorbs the interleaved change."""
+        another agent in between absorbs the interleaved change. ``whole`` is
+        the path's whole logged change: the first event's before and the last
+        event's after (not the insertion order of the sessions: the session
+        that wrote first may also have written last)."""
         chains: dict[str, dict[str, tuple[str | None, str | None]]] = {}
         last_writer: dict[str, str] = {}
+        whole: dict[str, tuple[str | None, str | None]] = {}
         for event in self.events:
             for path, before, after in event.writes:
                 by_session = chains.setdefault(path, {})
@@ -319,7 +347,9 @@ class WorkspaceState:
                     first[0] if first is not None else before, after,
                 )
                 last_writer[path] = event.session
-        return chains, last_writer
+                start = whole[path][0] if path in whole else before
+                whole[path] = (start, after)
+        return chains, last_writer, whole
 
     def _event_index(
         self,
@@ -392,7 +422,7 @@ class WorkspaceState:
         self._sync_events()
         stat = await gitwork.tree_diff_stat(self, self.baseline_tree, current)
         explicit, bash, event_auto = self._event_index()
-        chains, last_writer = self.provenance()
+        chains, last_writer, whole = self.provenance()
         viewer_names = (
             () if viewer is None else
             (viewer,) if isinstance(viewer, str) else tuple(viewer)
@@ -414,7 +444,7 @@ class WorkspaceState:
                 names = tuple(by_session)
                 if scope == "all":
                     adds, dels = pending or await gitwork.blob_diff_stat(
-                        self, p, *_whole_span(by_session),
+                        self, p, *whole[p],
                     )
                     return [DiffFileInfo(
                         path=p, additions=adds, deletions=dels, is_new=is_new,
@@ -496,8 +526,10 @@ class WorkspaceState:
         earlier agent's lines as this one's. None means the path's whole
         pending change; an ignored path has no baseline copy, so it reads as
         added."""
+        _check_relative(path)
         self._sync_events()
-        by_session = self.provenance()[0].get(path) or {}
+        chains, _, whole = self.provenance()
+        by_session = chains.get(path) or {}
         span = by_session.get(author) if author is not None else None
         if span is not None:
             return await gitwork.blob_diff_text(self, path, *span)
@@ -507,7 +539,7 @@ class WorkspaceState:
                 # change is the log's own span (what its combined row counts)
                 # rather than "everything, added from nothing".
                 return await gitwork.blob_diff_text(
-                    self, path, *_whole_span(by_session),
+                    self, path, *whole[path],
                 )
             return await gitwork.ignored_diff(self, path)
         return await gitwork.git_diff(self, path, current=current)
@@ -520,7 +552,7 @@ class WorkspaceState:
         async with self.lock:
             current = await self.observe(locked=True)
             self.auto = await self.ignored()
-            self.reset_to(current, current)
+            self.reset_to(current)
             self.clear_events()
             self.save()
             return current
@@ -545,76 +577,121 @@ class WorkspaceState:
             ):
                 target = self.root / group
                 _remove_path(target)
-                _prune_empty_parents(self.root, target)
-            self.reset_to(self.baseline_tree, self.baseline_tree)
+                gitwork.prune_empty_parents(self.root, target)
+            self.reset_to(self.baseline_tree)
             self.clear_events()
             self.save()
             return tuple(unrestorable)
 
     async def undo(
         self, session: str, turns: list[tuple[str, TurnCheckpoint]],
-    ) -> list[str]:
-        """Path-scoped undo of one session's turns (newest first).
+        *, children: dict[str, list[tuple[str, str, TurnCheckpoint]]] | None = None,
+    ) -> UndoResult:
+        """Path-scoped undo of one session's turns, plus any subagent turns
+        they spawned (``children``: parent turn id -> (session, turn id,
+        checkpoint) triples).
 
         A turn is reversed by merging its *own* change out of the live file:
         three-way merge with the turn's after state as the base, the worktree
         as ours and the turn's before state as theirs. A file another agent
         later edited elsewhere merges cleanly and keeps their hunks; only
         overlapping hunks (or a path the turn created/deleted, which has no
-        content to merge into) conflict. Returns the conflicting paths, and
-        touches nothing when any path conflicts."""
+        content to merge into) conflict. See :class:`UndoResult`.
+
+        Only paths a snapshot carries are reversed. An ignored path, a binary,
+        an oversized file or a build-output group never enters a snapshot tree
+        — keeping their content just to undo them would mean holding a copy of
+        every such write — so they are left as they are and named in
+        :attr:`UndoResult.skipped`."""
         async with self.lock:
             self._sync_events()
+            # Newest writes first, across the session's own turns and the child
+            # turns they spawned (they can touch one file: order is the base).
+            position = {(e.session, e.turn): i for i, e in enumerate(self.events)}
+            work = [(session, tid, turn, tid) for tid, turn in turns]
+            for parent_id, spawned in (children or {}).items():
+                work += [(s, tid, ck, parent_id) for s, tid, ck in spawned]
+            work.sort(key=lambda w: position.get((w[0], w[1]), -1), reverse=True)
+            events_of: dict[tuple[str, str | None], list[Event]] = {}
+            for event in self.events:
+                events_of.setdefault((event.session, event.turn), []).append(event)
+            # One target per path across *every* turn being undone: a child
+            # turn's checkpoint sits inside its parent's, so reversing each
+            # on its own would conflict. The list is newest-first, so its
+            # first entry is what the union left and its last what it found.
+            path_turns: dict[str, list[tuple]] = {}
+            for entry in work:
+                for path in {p for e in events_of.get((entry[0], entry[1]), ())
+                             for p in e.paths}:
+                    path_turns.setdefault(path, []).append(entry)
             # path -> ("bytes", content) | ("absent", None) | ("tree", sha).
-            # A tree is the untouched-file fast path: restoring it through
-            # git keeps the mode (the exec bit) without reading it back.
+            # A tree restore keeps the mode (the exec bit) without a read-back.
             desired: dict[str, tuple[str, Any]] = {}
             conflicts: list[str] = []
-            for turn_id, turn in reversed(turns):
-                paths = {
-                    path for event in self.events
-                    if event.session == session and event.turn == turn_id
-                    for path in event.paths
-                }
-                for path in sorted(paths):
-                    base = await _tree_content(self, turn.after_tree, path)
-                    if path in desired:
-                        kind, value = desired[path]
-                        if kind == "absent":
-                            current = None
-                        elif kind == "tree":
-                            current = await _tree_content(self, value, path)
-                        else:
-                            current = value
-                    else:
-                        current = _read_path(self.root, path)
-                    before = await _tree_content(self, turn.before_tree, path)
-                    if current == base:
-                        # Untouched since the turn: reverse it whole.
-                        desired[path] = (
-                            ("absent", None) if before is None
-                            else ("tree", turn.before_tree)
-                        )
-                        continue
-                    if base is None or before is None or current is None:
-                        # The turn created, deleted or would delete the whole
-                        # path and it changed since: nothing to merge into.
-                        conflicts.append(path)
-                        continue
-                    if (self.root / path).is_symlink():
-                        # A later change to a link is never merged: writing
-                        # through it would hit whatever it points at.
-                        conflicts.append(path)
-                        continue
+            touched: set[str] = set()
+            skipped: set[str] = set()
+            dropped: dict[str, set[str]] = {}
+            for path in sorted(path_turns):
+                entries = path_turns[path]
+                newest, oldest = entries[0], entries[-1]
+                try:
+                    before_sha = await _tree_blob(
+                        self, oldest[2].before_tree, path)
+                    after_sha = await _tree_blob(
+                        self, newest[2].after_tree, path)
+                except gitwork.GitWorktreeError:
+                    skipped.add(path)  # the store lost a tree: cannot restore
+                    continue
+                if before_sha is None and after_sha is None:
+                    # No snapshot holds it (ignored, binary, oversized): its
+                    # content was never kept, so it cannot be restored. Absent
+                    # from disk too means the turns created and removed it
+                    # again: nothing is being left behind.
+                    if _read_path(self.root, path) is not None:
+                        skipped.add(path)
+                    continue
+                if before_sha is None and any(
+                    before is not None for entry in entries
+                    for e in events_of.get((entry[0], entry[1]), ())
+                    for p, before, _ in e.writes if p == path
+                ):
+                    # The file was there before the turns but outside every
+                    # snapshot (ignored then, tracked now): treating it as
+                    # created would delete content undo never kept.
+                    skipped.add(path)
+                    continue
+                base = await _bytes(self, after_sha)
+                before = await _bytes(self, before_sha)
+                current = _read_path(self.root, path)
+                if current == base:
+                    # Untouched since: reverse the whole union.
+                    desired[path] = (
+                        ("absent", None) if before is None
+                        else ("tree", oldest[2].before_tree)
+                    )
+                elif base is None or before is None or current is None:
+                    # The union created or deleted the whole path and it
+                    # changed since: nothing to merge into.
+                    conflicts.append(path)
+                    continue
+                elif (self.root / path).is_symlink():
+                    # A later change to a link is never merged: writing
+                    # through it would hit whatever it points at.
+                    conflicts.append(path)
+                    continue
+                else:
                     merged = await gitwork.merge_texts(
                         self, base=base, ours=current, theirs=before,
                     )
                     if merged is None:
                         conflicts.append(path)
-                    else:
-                        desired[path] = ("bytes", merged)
+                        continue
+                    desired[path] = ("bytes", merged)
+                for turn_session, turn_id, _turn, owner in entries:
+                    touched.add(owner)
+                    dropped.setdefault(turn_session, set()).add(turn_id)
             if conflicts:
-                return sorted(set(conflicts))
+                return UndoResult(conflicts=sorted(set(conflicts)))
             by_tree: dict[str, list[str]] = {}
             for path, (kind, value) in desired.items():
                 if kind == "tree":
@@ -626,25 +703,29 @@ class WorkspaceState:
                     target_path.write_bytes(value)
                     continue
                 _remove_path(target_path)
-                _prune_empty_parents(self.root, target_path)
+                gitwork.prune_empty_parents(self.root, target_path)
             for tree, paths in by_tree.items():
                 await gitwork.restore_paths(self, tree, paths)
-            self.drop_events(session, {turn_id for turn_id, _ in turns})
-            return []
+            for turn_session, ids in dropped.items():
+                self.drop_events(turn_session, ids)
+            # The caller's own turns, oldest first; a child turn counts as
+            # part of the parent turn that spawned it.
+            return UndoResult(
+                turns=[tid for tid, _ in turns if tid in touched],
+                skipped=sorted(skipped),
+            )
 
-    def reset_to(self, baseline_tree: str, head_tree: str) -> None:
-        """Rebaseline after accept/reject: set both trees. An accept moves
-        the baseline, so checkpoints taken against the old one stop being
-        revertible; a reject restores to the same baseline and keeps them."""
+    def reset_to(self, baseline_tree: str) -> None:
+        """Rebaseline after accept/reject. An accept moves the baseline, so
+        checkpoints taken against the old one stop being revertible; a reject
+        restores to the same baseline and keeps them."""
         self.baseline_tree = baseline_tree
-        self.head_tree = head_tree
 
     # -- persistence ----------------------------------------------------
 
     def _flush(self, *, include_events: bool = False) -> None:
         with session_store.connection() as db:
-            _write(db, self.root, baseline_tree=self.baseline_tree,
-                   head_tree=self.head_tree)
+            _write(db, self.root, baseline_tree=self.baseline_tree)
             _sync_excludes(db, self.root, self.auto, self.oversized,
                            self.binary)
             if include_events:
@@ -663,18 +744,19 @@ class WorkspaceState:
         row without its events)."""
         if self.persist:
             return
+        # Never overwrite a saved baseline or exclusion cache the in-memory
+        # state never read.
+        row = _row(self.root)
+        if row is not None:
+            if row[0]:
+                self.baseline_tree = row[0]
+            saved = _load_excludes(self.root)
+            if any(saved):
+                self.auto, self.oversized, self.binary = saved
         self._flush(include_events=True)
         # Only once the row is there: a failed flush stays in-memory-only (and
         # is retried by the next saved session that joins this workspace).
         self.persist = True
-
-
-def _whole_span(
-    by_session: dict[str, tuple[str | None, str | None]],
-) -> tuple[str | None, str | None]:
-    """The (first before, last after) blob span across all authors of a path."""
-    spans = tuple(by_session.values())
-    return spans[0][0], spans[-1][1]
 
 
 def _write_target(
@@ -691,12 +773,14 @@ def _write_target(
     path = args.get("path") if isinstance(args, dict) else None
     if not isinstance(path, str) or not path:
         return None
+    host = workspace / path
     if sandbox is not None:
-        rel_path, error = sandbox.normalize_tool_path(path, write=True)
-        if error is None and rel_path is not None:
-            path = rel_path
+        resolved, error = sandbox.resolve_workspace_path(path)
+        if error is not None:
+            return None
+        host = resolved
     try:
-        rel = (workspace / path).resolve().relative_to(repo_root).as_posix()
+        rel = host.resolve().relative_to(repo_root).as_posix()
     except ValueError:
         return None
     try:
@@ -719,7 +803,7 @@ async def rebaseline(
     summary = await state.diff(viewer)
     if accept:
         await state.accept()
-        if not summary.files:
+        if not summary.files and not summary.groups:
             return WorkspaceRebaselineResult(
                 notice="accepted: no pending changes — baseline reset; /diff now "
                 "measures from here"
@@ -740,9 +824,12 @@ async def rebaseline(
                     "own delta"
                 )
         adds, dels = summary.totals()
+        locked = [f"{len(summary.files)} file(s) +{adds} -{dels}"] \
+            if summary.files else []
+        if summary.groups:
+            locked.append(f"{len(summary.groups)} ignored path(s)")
         notice = (
-            f"accepted: {len(summary.files)} file(s) +{adds} -{dels} "
-            f"locked in{detail}; /diff is reset"
+            f"accepted: {', '.join(locked)} locked in{detail}; /diff is reset"
         )
         if viewer is not None:
             notice += " and /undo can no longer revert them"
@@ -801,24 +888,23 @@ def _collapse_ignored(paths: Iterable[str]) -> tuple[str, ...]:
 
 def _write(
     db: sqlite3.Connection, root: Path, *,
-    baseline_tree: str | None = None, head_tree: str | None = None,
+    baseline_tree: str | None = None,
     refs: str | None = None, settings: str | None = None,
 ) -> None:
-    """Upsert one row's columns on ``db``. Trees, refs and settings share
+    """Upsert one row's columns on ``db``. The tree, refs and settings share
     a row but are written independently, so none can clobber another."""
     # COALESCE keeps the column this call does not set (the INSERT's own
     # value only matters for the row it creates).
     db.execute(
         "INSERT INTO workspaces "
-        "(root, baseline_tree, head_tree, refs, settings, updated_at) "
-        "VALUES (?, ?, ?, ?, ?, ?) "
+        "(root, baseline_tree, refs, settings, updated_at) "
+        "VALUES (?, ?, ?, ?, ?) "
         "ON CONFLICT(root) DO UPDATE SET "
-        "baseline_tree = COALESCE(?, baseline_tree), "
-        "head_tree = COALESCE(?, head_tree), refs = COALESCE(?, refs), "
+        "baseline_tree = COALESCE(?, baseline_tree), refs = COALESCE(?, refs), "
         "settings = COALESCE(?, settings), updated_at = excluded.updated_at",
-        (str(root), baseline_tree or "", head_tree or "", refs or "",
+        (str(root), baseline_tree or "", refs or "",
          settings or "", utcnow_iso(),
-         baseline_tree, head_tree, refs, settings),
+         baseline_tree, refs, settings),
     )
 
 
@@ -871,14 +957,20 @@ def _load_excludes(
     )
 
 
-async def _tree_content(
-    store: gitwork.RepoStore, tree: str, path: str,
-) -> bytes | None:
-    """One path's bytes in a snapshot tree (None when absent there)."""
-    entry = await gitwork.tree_entry(store, tree, path)
-    if entry is None:
+async def _tree_blob(
+    store: gitwork.RepoStore, tree: str | None, path: str,
+) -> str | None:
+    """The blob sha a snapshot tree holds for one path (None: absent, or no
+    tree at all)."""
+    if not tree:
         return None
-    return await gitwork.read_blob(store, entry[1])
+    entry = await gitwork.tree_entry(store, tree, path)
+    return entry[1] if entry else None
+
+
+async def _bytes(store: gitwork.RepoStore, sha: str | None) -> bytes | None:
+    """One blob's bytes (None when there is no sha)."""
+    return None if sha is None else await gitwork.read_blob(store, sha)
 
 
 def _read_path(root: Path, path: str) -> bytes | None:
@@ -892,6 +984,18 @@ def _read_path(root: Path, path: str) -> bytes | None:
         return target.read_bytes()
     except OSError:
         return None
+
+
+def _check_relative(path: str) -> None:
+    """Refuse a diff path that is not repo-relative.
+
+    ``path`` comes from a query string, and an ignored path is diffed by
+    handing it to ``git diff --no-index`` (whose pathspec does not confine
+    it): ``node_modules/../../etc/passwd`` would otherwise pass the ignored
+    check and print a file outside the repo."""
+    rel = Path(path)
+    if rel.is_absolute() or ".." in rel.parts:
+        raise SessionError(f"invalid diff path: {path!r}")
 
 
 def _is_ignored(path: str, listing: tuple[str, ...]) -> bool:
@@ -912,16 +1016,15 @@ def _is_ignored(path: str, listing: tuple[str, ...]) -> bool:
     return False
 
 
-def _row(root: Path) -> tuple[str, str, str, str] | None:
-    """The (baseline_tree, head_tree, refs, settings) columns for ``root``,
-    or None — also when there is no database yet, since reading must not
-    create one."""
+def _row(root: Path) -> tuple[str, str, str] | None:
+    """The (baseline_tree, refs, settings) columns for ``root``, or None —
+    also when there is no database yet, since reading must not create one."""
     try:
         with session_store.read_connection() as db:
             if db is None:
                 return None
             return db.execute(
-                "SELECT baseline_tree, head_tree, refs, settings "
+                "SELECT baseline_tree, refs, settings "
                 "FROM workspaces WHERE root = ?",
                 (str(root),),
             ).fetchone()
@@ -983,6 +1086,8 @@ def _delete_events(
     params: list[Any] = [str(root)]
     if session is not None:
         keys = sorted(turns or ())
+        if not keys:
+            return
         sql += (
             f" AND session = ? AND turn IN ({', '.join('?' * len(keys))})"
         )
@@ -1001,17 +1106,6 @@ def _remove_path(target: Path) -> None:
         pass
 
 
-def _prune_empty_parents(root: Path, target: Path) -> None:
-    """Drop the directories a deletion left empty, up to the workspace root."""
-    for parent in target.parents:
-        if parent == root or root not in parent.parents:
-            break
-        try:
-            parent.rmdir()
-        except OSError:
-            break
-
-
 async def open_workspace(
     root: Path, *, persist: bool = True, allow_init: bool = True,
 ) -> WorkspaceState | None:
@@ -1021,7 +1115,14 @@ async def open_workspace(
     An existing row is used as-is: the baseline belongs to the workspace, so
     reopening an agent must never re-baseline it (everything saved would look
     like drift and every turn checkpoint would lose its trees). A missing row
-    (first run, or an upgrade) is created from a fresh snapshot."""
+    (first run, or an upgrade) is created from a fresh snapshot.
+
+    The exception is a row whose baseline the store in use no longer holds:
+    ``git init`` mid-work (or a removed ``.git``) switches the workspace
+    between its repo's store and the private one, and an aggressive ``git
+    gc`` prunes unreachable objects. Every sha in the row — and in the event
+    log — belongs to the store that wrote it, so the pointers are dropped and
+    the workspace re-baselines from the files on disk."""
     root = Path(root).resolve()
     repo = await gitwork.detect_repo(root)
     if repo is None:
@@ -1039,13 +1140,22 @@ async def open_workspace(
     if persist:
         state._sync_events()
     if row is not None and row[0]:
-        state.baseline_tree, state.head_tree = row[0], row[1] or row[0]
-        state.auto, state.oversized, state.binary = _load_excludes(state.root)
-        return state
+        if not await gitwork.missing_objects(
+            state.root, state.git_env(), [row[0]],
+        ):
+            state.baseline_tree = row[0]
+            state.auto, state.oversized, state.binary = _load_excludes(state.root)
+            return state
+        # The baseline is gone from this store, so the event log's blob shas
+        # are too (one store wrote them all): drop the provenance and measure
+        # afresh below. The exclude sets are paths, not objects, so they stay.
+        state.reset_reason = "stale_baseline"
+        state.clear_events()
+        _, state.oversized, state.binary = _load_excludes(state.root)
     async with state.lock:
         # The first snapshot also discovers oversized/binary paths (its
         # one-pass scan over changed files); no separate tree walk.
-        state.baseline_tree = state.head_tree = await state.observe(locked=True)
+        state.baseline_tree = await state.observe(locked=True)
     state.auto = await state.ignored()
     state.save()
     return state
@@ -1056,20 +1166,24 @@ async def open_workspace(
 
 
 def has_workspace_state(workspace: Path | str) -> bool:
-    """Whether this directory's repo already has a tracked state row.
+    """Whether this directory's repo already has a tracked state row with a
+    baseline.
 
     A read-only probe: a workspace that was never tracked has no baseline,
     so a saved session of it has no pending diff to report. Asking for one
     (a listing hover, a status fetch) must not create tracking as a side
-    effect — that is why the caller checks first."""
+    effect — that is why the caller checks first. A row with no baseline
+    (one a bare ``/refs`` write created) is not tracking either: opening it
+    would take a first snapshot."""
     try:
-        return _row(Path(workspace).expanduser().resolve()) is not None
+        row = _row(Path(workspace).expanduser().resolve())
+        return row is not None and bool(row[0])
     except OSError:
         return False
 
 
 def _read_json_col(workspace: Path | str, index: int, expected: type) -> Any:
-    """Decode one JSON column (2=refs, 3=settings) from ``workspaces``."""
+    """Decode one JSON column (1=refs, 2=settings) from ``workspaces``."""
     row = _row(Path(workspace).expanduser().resolve())
     if row is None or not row[index]:
         return expected()
@@ -1083,7 +1197,7 @@ def _read_json_col(workspace: Path | str, index: int, expected: type) -> Any:
 def load_workspace_refs(workspace: Path | str) -> list[str]:
     """Reference paths saved for this workspace (shared by its sessions)."""
     return [
-        ref for ref in _read_json_col(workspace, 2, list)
+        ref for ref in _read_json_col(workspace, 1, list)
         if isinstance(ref, str) and ref.strip()
     ]
 
@@ -1097,12 +1211,29 @@ def save_workspace_refs(workspace: Path | str, refs: list[str]) -> None:
 
 
 # ----------------------------------------------------------------------
-# workspace settings: MCP servers kept on only here ("on (workspace)")
+# workspace settings: the settings JSON column, shared by MCP picks and
+# workspace defaults
+
+
+def _read_settings(workspace: Path | str) -> dict[str, Any]:
+    return _read_json_col(workspace, 2, dict)
+
+
+def _set_setting(workspace: Path | str, key: str, value: Any) -> None:
+    """Set (or clear, when ``value`` is falsy) one key in the settings JSON."""
+    root = Path(workspace).expanduser().resolve()
+    settings = _read_settings(root)
+    if value:
+        settings[key] = value
+    else:
+        settings.pop(key, None)
+    with session_store.connection() as db:
+        _write(db, root, settings=json.dumps(settings))
 
 
 def load_workspace_mcp_servers(workspace: Path | str) -> set[str]:
     """Servers whose global setting is off but which are on here."""
-    servers = _read_json_col(workspace, 3, dict).get("mcp")
+    servers = _read_settings(workspace).get("mcp")
     return (
         {name for name in servers if isinstance(name, str) and name}
         if isinstance(servers, list) else set()
@@ -1114,14 +1245,28 @@ def save_workspace_mcp_servers(
 ) -> None:
     """Persist the servers kept on only here; an empty set clears the key."""
     names = sorted({name for name in servers if name})
-    root = Path(workspace).expanduser().resolve()
-    settings = _read_json_col(root, 3, dict)
-    if names:
-        settings["mcp"] = names
-    else:
-        settings.pop("mcp", None)
-    with session_store.connection() as db:
-        _write(db, root, settings=json.dumps(settings))
+    _set_setting(workspace, "mcp", names or None)
+
+
+# ----------------------------------------------------------------------
+# workspace defaults: the last active session's settings in this workspace
+
+
+def load_workspace_defaults(workspace: Path | str) -> SessionDefaults | None:
+    """The folder's remembered settings (its last active session's), or None."""
+    raw = _read_settings(workspace).get("defaults")
+    try:
+        return SessionDefaults.model_validate(raw) if isinstance(raw, dict) else None
+    except ValueError:
+        return None
+
+
+def save_workspace_defaults(
+    workspace: Path | str, defaults: SessionDefaults | None,
+) -> None:
+    """Persist the folder's defaults in the workspace's settings column."""
+    payload = defaults.model_dump(exclude_none=True) if defaults else {}
+    _set_setting(workspace, "defaults", payload or None)
 
 
 def change_workspace_ref(

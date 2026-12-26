@@ -20,7 +20,6 @@ import shutil
 import signal
 import tempfile
 import uuid
-from collections import deque
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -34,6 +33,7 @@ if TYPE_CHECKING:
 # canonical refs path.
 from .config import REFS_ANCHOR, validate_ref_mount
 from .gitwork import git_shim_script
+from .tool_text import ElidingBuffer
 
 # Per-command default when neither the sandbox profile's default_timeout nor
 # a per-command timeout applies (one-shot runs keep the same default).
@@ -347,8 +347,8 @@ class SandboxConfig:
 
     workspace: Path
     # Read-only workspace (plan mode): the whole workspace is bound
-    # read-only. Flipped by build_registry per
-    # mode; a persistent SandboxSession restarts its shell when this changes.
+    # read-only. Flipped by Session._rebuild_tools per mode; a persistent
+    # SandboxSession restarts its shell when this changes.
     read_only: bool = False
     external_refs: dict[str, ContainerRef] = field(default_factory=dict)
     allow_network: bool = False
@@ -391,6 +391,10 @@ class SandboxConfig:
     # subtree of a real repo also has its git_dir outside the workspace,
     # but there it stays unbound — useless to the agent.)
     git_external: bool = False
+    # Host toolchain mode (see SandboxSettings.host_toolchain): the workspace
+    # and the toolchain are mounted at their real host paths so builds,
+    # installs and .venv are shared with the host.
+    host_toolchain: bool = False
 
     def __post_init__(self) -> None:
         if self.use_sandbox and shutil.which("bwrap") is None:
@@ -449,6 +453,7 @@ class SandboxConfig:
             git_dir=repo.git_dir if repo is not None else None,
             git_external=repo.external if repo is not None else False,
             git_shim=(repo is not None and not settings.allow_git_write),
+            host_toolchain=settings.host_toolchain,
         )
 
     @staticmethod
@@ -482,23 +487,23 @@ class SandboxConfig:
     @property
     def tool_root(self) -> str:
         """Path the agent's workspace is anchored at: the container mount,
-        or the real directory in unsandboxed mode. Every use of this for
-        argv building is inside a container-only branch."""
-        return _WORKSPACE if self.use_sandbox else str(self.workspace)
+        or the real directory in unsandboxed / host-toolchain mode."""
+        if self.use_sandbox and not self.host_toolchain:
+            return _WORKSPACE
+        return str(self.workspace)
 
     def tool_path(self, path: str) -> str:
         """Anchor a validated agent-workspace-relative path at its mount point.
-        Absolute container paths (e.g. /tmp/refs/<alias>) are returned as-is.
-        Commands must not rely on the process cwd.
+        Absolute paths (e.g. /tmp/refs/<alias>) are returned as-is. Commands
+        must not rely on the process cwd.
 
-        Unsandboxed mode (use_sandbox=False) has no container mount: paths
+        Unsandboxed and host-toolchain modes have no neutral mount: paths
         resolve to the real workspace on the host."""
         norm = posixpath.normpath(path) if path else "."
         if posixpath.isabs(norm):
             return norm
-        if not self.use_sandbox:
-            return str(self.workspace / norm) if norm != "." else str(self.workspace)
-        return _WORKSPACE if norm == "." else f"{_WORKSPACE}/{norm}"
+        root = self.tool_root
+        return root if norm == "." else f"{root}/{norm}"
 
     def _workspace_cache_dir(self, sub: str) -> Path:
         return sandbox_cache_root() / sub / hashlib.sha1(
@@ -525,24 +530,30 @@ class SandboxConfig:
         if not posixpath.isabs(norm):
             if not self.use_sandbox:
                 return self.workspace / norm
-            norm = _WORKSPACE if norm == "." else f"{_WORKSPACE}/{norm}"
+            norm = self.tool_root if norm == "." else f"{self.tool_root}/{norm}"
         elif not self.use_sandbox:
             return Path(norm)
-        mounts = [(ref.mount, ref.host) for ref in self.external_refs.values()]
-        mounts.append((_WORKSPACE, self.workspace))
+        mounts = [
+            (ref.mount if ref.mount.startswith("/")
+             else f"{self.tool_root}/{ref.mount}", ref.host)
+            for ref in self.external_refs.values()
+        ]
+        mounts.append((self.tool_root, self.workspace))
         # /tmp is the scratch bind; refs mounted under it sort more specific.
         mounts.append((SCRATCH_ANCHOR, self.sandbox_scratch()))
-        if self.uses_project_venv():
+        if self.uses_project_venv() and not self.host_toolchain:
             # .venv is bound over by the sandbox's own project env, so the
             # host file at that path is not the one the tools see.
-            mounts.append((f"{_WORKSPACE}/.venv", self.sandbox_venv()))
+            mounts.append((f"{self.tool_root}/.venv", self.sandbox_venv()))
         if norm == CACHE_ANCHOR or norm.startswith(CACHE_ANCHOR + "/"):
             # The cache anchors _cache_binds_and_env mounts; a bind added
             # there belongs here too (tests check they agree).
-            mounts += [
-                (container, host)
-                for container, host, _read_only in self._cache_mounts()
-            ]
+            mounts.append((CACHE_ANCHOR, sandbox_cache_root()))
+            if not self.host_toolchain:
+                mounts += [
+                    (container, host)
+                    for container, host, _read_only in self._cache_mounts()
+                ]
         # Most specific first: a ref mounted inside the workspace, a cache
         # anchor over the cache root, or .venv over the workspace wins.
         for mount, host in sorted(mounts, key=lambda pair: len(pair[0]), reverse=True):
@@ -602,6 +613,68 @@ class SandboxConfig:
             f"absolute path '{path}' is outside the workspace "
             f"(writes stay inside {scope}); use run_bash {tail}")
 
+    def resolve_write_path(self, path: str) -> tuple[str | None, str | None]:
+        """``(normalized path, error)`` for a write target: the lexical rules
+        of :meth:`normalize_tool_path` plus a resolved check that the file the
+        write actually lands on (a symlink followed) is inside the workspace
+        and not inside the git directory."""
+        norm, error = self.normalize_tool_path(path, write=True)
+        if error is not None:
+            return None, error
+        assert norm is not None
+        if self.use_sandbox and (
+            norm == SCRATCH_ANCHOR or norm.startswith(SCRATCH_ANCHOR + "/")
+        ):
+            return norm, None  # the container's own scratch area
+        host = self.host_path(self.tool_path(norm))
+        if host is None:  # another mount's view: that mount is the bound
+            return norm, None
+        resolved = host.resolve()
+        if not resolved.is_relative_to(self.workspace):
+            if (self.uses_project_venv()
+                    and self.tool_path(norm).startswith(f"{self.tool_root}/.venv")
+                    and resolved.is_relative_to(self.sandbox_venv().resolve())):
+                # The sandbox's project env is a cache copy, not the worktree's
+                # .venv: a write through the file tools would never reach the
+                # host, so say that instead of "outside the workspace".
+                return None, (
+                    f"'{path}' is inside the sandbox's copy of the project venv "
+                    "(a cache, not your worktree's .venv) — package changes "
+                    "made here do not reach the host"
+                )
+            return None, f"'{path}' resolves outside the workspace ({resolved})"
+        if self.git_dir is not None and resolved.is_relative_to(self.git_dir):
+            return None, (
+                f"'{path}' is inside the git directory, which is read-only "
+                "while change tracking is on"
+            )
+        return norm, None
+
+    def resolve_workspace_path(
+        self, path: str, *, must_exist: bool = False,
+    ) -> tuple[Path | None, str | None]:
+        """``(host path, error)`` for a tool path that must stay inside the
+        workspace — the one conversion the search tools and the tracking
+        recorder share with the file tools.
+
+        The path is normalized by :meth:`normalize_tool_path`, mapped back
+        through the mounts, then resolved, so a symlinked parent cannot name
+        a file outside the workspace."""
+        norm, error = self.normalize_tool_path(path)
+        if error is not None:
+            return None, error
+        host = self.host_path(norm)
+        if host is None:
+            return None, f"'{path or '.'}' is not reachable from the workspace"
+        resolved = host.resolve()
+        try:
+            resolved.relative_to(self.workspace)
+        except ValueError:
+            return None, f"'{path}' is outside the workspace ({self.tool_root})"
+        if must_exist and not resolved.exists():
+            return None, f"no such file or directory: {path}"
+        return resolved, None
+
     def _system_ro_binds(self) -> list[str]:
         args: list[str] = []
         # /etc first: a read-only skeleton with synthetic identity files and
@@ -635,7 +708,8 @@ class SandboxConfig:
         """The ``/cache`` binds: ``(container path, host path, read_only)``.
 
         The one table ``_cache_binds_and_env`` and :meth:`host_path` both
-        read, so a mount added in one cannot go missing from the other."""
+        read in isolated mode, so a mount added in one cannot go missing
+        from the other."""
         home = Path.home()
         return (
             (CACHE_ANCHOR, sandbox_cache_root(), False),
@@ -654,7 +728,11 @@ class SandboxConfig:
         Writable: the sandbox cache root (pip/cargo/npm caches, project
         venvs) and the host's own ``~/.cache/uv``. Read-only: uv-managed
         interpreters, rustup and the toolchain bins on PATH. Anything a tool
-        installs therefore lands in the writable caches."""
+        installs therefore lands in the writable caches. With
+        ``host_toolchain`` the toolchain keeps its real host paths instead
+        (see :meth:`_host_toolchain_binds`)."""
+        if self.host_toolchain:
+            return self._host_toolchain_binds()
         root = sandbox_cache_root()
         anchor = CACHE_ANCHOR
         mounts = {
@@ -764,6 +842,65 @@ class SandboxConfig:
         argv += ["--setenv", "PATH", ":".join([*path_prepend, "/usr/local/bin", "/usr/bin", "/bin"])]
         return argv
 
+    def _host_toolchain_binds(self) -> list[str]:
+        """Host mode: the toolchain lives at the host's own absolute paths.
+
+        Cargo fingerprints and venv metadata embed absolute paths, so sharing
+        ``./target`` and the worktree's ``.venv`` with the host needs the
+        container to see the workspace and the toolchain where the host does:
+        the workspace is already bound at its real path (see build_argv), the
+        worktree's ``.venv`` comes with it, uv-managed interpreters and
+        rustup are bound read-only at their real paths, the cargo registry
+        read-write (never ``credentials.toml``), and the host bins read-only
+        on PATH. ``CARGO_HOME``/``RUSTUP_HOME``/``UV_CACHE_DIR`` are set to
+        match; ``CARGO_TARGET_DIR`` stays unset, so ``./target`` is shared."""
+        home = Path.home()
+        root = sandbox_cache_root()
+        argv = ["--bind", str(root), CACHE_ANCHOR]
+        argv += ["--setenv", "HOME", "/tmp"]
+        if self.read_only and (venv := self.workspace / ".venv").is_dir():
+            # The workspace is bound read-only in plan mode; the shared venv
+            # stays writable so `uv run` can sync before running a test.
+            argv += ["--bind", str(venv), f"{self.tool_root}/.venv"]
+        for var, sub in (("PIP_CACHE_DIR", "pip"), ("npm_config_cache", "npm")):
+            argv += ["--setenv", var, f"{CACHE_ANCHOR}/{sub}"]
+        uv_cache = home / ".cache" / "uv"
+        if not uv_cache.is_dir():
+            uv_cache.mkdir(parents=True, exist_ok=True)
+        argv += ["--bind", str(uv_cache), str(uv_cache)]
+        argv += ["--setenv", "UV_CACHE_DIR", str(uv_cache)]
+        uv_python = home / ".local" / "share" / "uv" / "python"
+        if uv_python.is_dir():
+            argv += ["--ro-bind", str(uv_python), str(uv_python)]
+            argv += ["--setenv", "UV_PYTHON_INSTALL_DIR", str(uv_python)]
+        rustup = home / ".rustup"
+        if rustup.is_dir():
+            argv += ["--ro-bind", str(rustup), str(rustup)]
+            argv += ["--setenv", "RUSTUP_HOME", str(rustup)]
+        cargo = home / ".cargo"
+        if cargo.is_dir():
+            argv += ["--setenv", "CARGO_HOME", str(cargo)]
+            registry = cargo / "registry"
+            if _ensure_mount_dir(registry):
+                argv += ["--bind", str(registry), str(registry)]
+            config = cargo / "config.toml"
+            if config.is_file():
+                argv += ["--ro-bind", str(config), str(config)]
+        path_prepend: list[str] = []
+        if self.git_shim:
+            _write_git_shim(root / GIT_SHIM_DIR)
+            path_prepend.append(f"{CACHE_ANCHOR}/{GIT_SHIM_DIR}")
+        for bindir in (cargo / "bin", home / ".local" / "bin"):
+            if bindir.is_dir():
+                argv += ["--ro-bind", str(bindir), str(bindir)]
+                path_prepend.append(str(bindir))
+        argv += ["--setenv", "PATH", ":".join([*path_prepend, "/usr/local/bin", "/usr/bin", "/bin"])]
+        if not self.allow_network:
+            argv += ["--setenv", "UV_OFFLINE", "1"]
+            if cargo.is_dir():
+                argv += ["--setenv", "CARGO_NET_OFFLINE", "true"]
+        return argv
+
     def _gpu_binds(self) -> list[str]:
         """--dev-bind the host's GPU device nodes plus the driver sysfs the
         CUDA/NVML userspace walks. Only called with ``gpu_access`` on."""
@@ -838,7 +975,7 @@ class SandboxConfig:
             if not rel_path.exists():
                 continue
             empty_file, empty_dir = _shadow_placeholders()
-            target = f"{_WORKSPACE}/{rel.strip('/')}"
+            target = f"{self.tool_root}/{rel.strip('/')}"
             if rel_path.is_dir():
                 argv += ["--ro-bind", empty_dir, target]
             else:
@@ -898,16 +1035,17 @@ class SandboxConfig:
             # more than read access). NVIDIA userland lives in /usr/lib(64),
             # already bound read-only by _system_ro_binds.
             argv += self._gpu_binds()
-        chdir = _WORKSPACE
+        chdir = self.tool_root
         argv += ["--ro-bind" if self.read_only else "--bind",
-                 str(self.workspace), _WORKSPACE]
+                 str(self.workspace), self.tool_root]
         argv += self._filter_binds()
         uv_lock = self.workspace / "uv.lock"
-        if uv_lock.is_file():
+        if uv_lock.is_file() and not self.host_toolchain:
             # Read-only: uv run may read the lock to build the project env
             # (UV_PROJECT_ENVIRONMENT, outside the workspace) but must not
-            # rewrite the user's lockfile from inside the sandbox.
-            argv += ["--ro-bind", str(uv_lock), f"{_WORKSPACE}/uv.lock"]
+            # rewrite the user's lockfile from inside the sandbox. With
+            # host_toolchain the lock is the host's, updated by uv directly.
+            argv += ["--ro-bind", str(uv_lock), f"{self.tool_root}/uv.lock"]
         if self.git_dir is not None:
             # Bound read-only over the workspace bind (later binds shadow
             # earlier ones), so git reads work in write mode too while the
@@ -920,7 +1058,7 @@ class SandboxConfig:
                 # agent's read-only git status/diff see the tracked state.
                 argv += ["--ro-bind", str(self.git_dir), EXTERNAL_GIT_ANCHOR]
                 argv += ["--setenv", "GIT_DIR", EXTERNAL_GIT_ANCHOR]
-                argv += ["--setenv", "GIT_WORK_TREE", _WORKSPACE]
+                argv += ["--setenv", "GIT_WORK_TREE", self.tool_root]
             else:
                 try:
                     rel_git = self.git_dir.relative_to(self.workspace)
@@ -1135,29 +1273,15 @@ class SandboxSession:
             # What is kept of the output: a head and a tail with the middle
             # elided, so a runaway command (`yes`, a huge log) cannot grow
             # this until the timeout. on_output still sees every line.
-            head: list[str] = []
-            tail: deque[str] = deque()
-            head_size = tail_size = dropped = 0
+            capture = ElidingBuffer(_CAPTURE_HEAD, _CAPTURE_TAIL, _ELIDED)
 
             def keep(text: str) -> None:
-                nonlocal head_size, tail_size, dropped
                 if on_output is not None:
                     on_output(text)
-                if head_size + len(text) <= _CAPTURE_HEAD:
-                    head.append(text)
-                    head_size += len(text)
-                    return
-                tail.append(text)
-                tail_size += len(text)
-                while tail and tail_size > _CAPTURE_TAIL:
-                    dropped += len(tail.popleft())
+                capture.add(text)
 
             def captured() -> str:
-                parts = ["".join(head)]
-                if dropped:
-                    parts.append(_ELIDED.format(chars=dropped))
-                parts.extend(tail)
-                return "".join(parts)
+                return capture.text()
 
             async def _read_until_marker() -> int:
                 while True:
@@ -1195,6 +1319,15 @@ class SandboxSession:
                 partial = captured()
                 await self.close(force=True)
                 return SandboxResult(exit_code=-1, stdout=partial, stderr="", timed_out=True)
+            except ValueError:
+                # A single line longer than the reader's limit: the stream is
+                # mid-line and the marker is still queued behind it, so the
+                # shell has to be replaced rather than read on.
+                await self.close(force=True)
+                return SandboxResult(
+                    exit_code=-1, stdout=captured(),
+                    stderr="output line too long to capture",
+                )
             return SandboxResult(exit_code=exit_code, stdout=captured(), stderr="")
 
     async def close(self, *, force: bool = False) -> None:

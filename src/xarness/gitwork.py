@@ -67,6 +67,7 @@ boundary: the user's history is theirs; the agent edits files, not refs.
 from __future__ import annotations
 
 import asyncio
+import atexit
 import hashlib
 import os
 import re
@@ -79,7 +80,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Protocol
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 _GIT_TIMEOUT = 30.0
 
@@ -90,9 +91,9 @@ class GitWorktreeError(Exception):
 class RevertConflict(GitWorktreeError):
     """A turn's files changed after the turn ended, so it cannot be undone.
 
-    Raised by the caller (``WorkspaceState.undo``) with the conflicting
-    paths, so the UI can report them instead of silently picking a side;
-    the workspace is left untouched."""
+    Raised by ``Session._revert_changes`` with the conflicting paths, so the
+    UI can report them instead of silently picking a side; the workspace is
+    left untouched."""
 
 
 @dataclass(slots=True)
@@ -140,6 +141,17 @@ def git_env(root: Path, git_dir: Path, external: bool) -> dict[str, str]:
     return {**os.environ, "GIT_DIR": str(git_dir), "GIT_WORK_TREE": str(root)}
 
 
+class ChildTurn(BaseModel):
+    """A subagent turn a parent turn spawned. A subagent is its own session,
+    but its edits happen inside the parent turn: recording its checkpoint here
+    lets the parent's /undo reverse them with the parent's own."""
+
+    session: str
+    turn_id: str
+    before_tree: str | None = None
+    after_tree: str | None = None
+
+
 class TurnCheckpoint(BaseModel):
     """One turn's before/after workspace trees.
 
@@ -160,6 +172,9 @@ class TurnCheckpoint(BaseModel):
     # baseline, making the turn (and any checkpoint taken earlier) no longer
     # revertible.
     baseline_tree: str = ""
+    # Subagent turns this one spawned (see ChildTurn): their edits are this
+    # turn's work too, so /undo of this turn reverses them as well.
+    children: list[ChildTurn] = Field(default_factory=list)
 
 
 # ----------------------------------------------------------------------
@@ -446,6 +461,7 @@ def harness_ignore_file() -> Path:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write("\n".join(HARNESS_IGNORES) + "\n")
         _harness_ignore_file = Path(name)
+        atexit.register(_harness_ignore_file.unlink, missing_ok=True)
     return _harness_ignore_file
 
 
@@ -520,22 +536,30 @@ async def ignored_listing(
     Collapsed per directory by default; ``collapsed=False`` returns every
     file for per-group counts. Applies repo rules, harness defaults, and
     ``.xarness/ignore``."""
-    args = [
-        "-o", "-i", "--exclude-standard",
-        "--exclude-from", str(harness_ignore_file()),
-    ]
-    if (root / "Cargo.toml").is_file():
-        args += [f"--exclude={rule}" for rule in _CARGO_IGNORES]
-    if (root / _XARNESS_IGNORE).is_file():
-        args += ["--exclude-from", _XARNESS_IGNORE]
+    args = ["-o", "-i", *_ignore_args(root)]
     if collapsed:
         args.append("--directory")
     return await _ls_files(root, env, args, rstrip_slash=True)
 
 
+def _ignore_args(root: Path) -> list[str]:
+    """The exclude arguments every listing shares: repo rules, harness
+    defaults, and ``.xarness/ignore``."""
+    args = ["--exclude-standard", "--exclude-from", str(harness_ignore_file())]
+    if (root / "Cargo.toml").is_file():
+        args += [f"--exclude={rule}" for rule in _CARGO_IGNORES]
+    if (root / _XARNESS_IGNORE).is_file():
+        args += ["--exclude-from", _XARNESS_IGNORE]
+    return args
+
+
 async def _changed_paths(root: Path, env: dict[str, str]) -> tuple[str, ...]:
-    """Changed/untracked, non-ignored paths (git's stat cache does it)."""
-    return await _ls_files(root, env, ["-m", "-o", "--exclude-standard"])
+    """Changed/untracked, non-ignored paths (git's stat cache does it).
+
+    The harness ignores apply here too: without them every snapshot would
+    open and probe every file under ``node_modules`` in a repo whose
+    .gitignore does not cover it."""
+    return await _ls_files(root, env, ["-m", "-o", *_ignore_args(root)])
 
 
 def _is_regular(path: Path) -> bool:
@@ -586,16 +610,19 @@ async def _index_state(
     return indexed, frozen
 
 
-async def _missing_blobs(
+async def missing_objects(
     root: Path, env: dict[str, str], shas: Iterable[str],
 ) -> set[str]:
-    """Which of ``shas`` the object store no longer holds, in one git call.
+    """Which of ``shas`` this object store no longer holds, in one git call
+    (blobs and trees alike).
 
-    The snapshot index is a cache that can outlive the objects it names: the
-    user's own store prunes the harness's unreachable blobs (``git gc
-    --prune=now``, ``git repack -ad``), or the workspace's ``.git`` is
-    replaced while the index under the state dir survives. A best-effort
-    check: when ``cat-file`` itself fails, assume the blobs are there."""
+    Every sha the harness persists points into the store that wrote it, and
+    that store can move out from under the pointer: the user's store prunes
+    unreachable objects (``git gc --prune=now``, ``git repack -ad``), or the
+    workspace becomes (or stops being) a repo, leaving the row and the index
+    under the state dir addressing another store. Shas are content-addressed,
+    so "the object is present" is exactly "the pointer is still valid". A
+    best-effort check: when ``cat-file`` itself fails, assume they are there."""
     shas = sorted(set(shas))
     if not shas:
         return set()
@@ -645,7 +672,7 @@ async def _freeze(
     if not live:
         return (), ""
     seeded = [p for p in live if p not in indexed]
-    missing = await _missing_blobs(
+    missing = await missing_objects(
         root, env, (indexed[p] for p in live if p in indexed),
     )
     seeded += [p for p in live if indexed.get(p) in missing]
@@ -864,7 +891,7 @@ async def revert_to_tree(repo: RepoStore, tree: str, current: str | None = None)
 
     out = await _git_run(
         root, repo.git_env(),
-        ["diff-tree", "-r", "-z", "--name-status", current, tree],
+        ["diff-tree", "-r", "-z", "--no-renames", "--name-status", current, tree],
         error="could not compare against the checkpoint",
     )
 
@@ -876,11 +903,26 @@ async def revert_to_tree(repo: RepoStore, tree: str, current: str | None = None)
         (delete if status.startswith("D") else restore).append(path)
 
     for rel in delete:
+        target = root / rel
         try:
-            (root / rel).unlink()
+            target.unlink()
         except OSError:
-            pass
+            continue
+        # A directory the created file left empty goes too, up to the root.
+        prune_empty_parents(root, target)
     await restore_paths(repo, tree, restore)
+
+
+def prune_empty_parents(root: Path, target: Path) -> None:
+    """Drop the directories a deletion left empty, up to ``root``."""
+    for parent in target.parents:
+        if parent == root or root not in parent.parents:
+            break
+        try:
+            parent.rmdir()
+        except OSError:
+            break
+
 
 def _parse_status_z(out: str) -> list[tuple[str, str]]:
     """Parse ``git diff/diff-tree -z --name-status`` into (status, path) pairs.
@@ -996,7 +1038,12 @@ async def tree_diff_stat(
     if cached is None:
         out = await _git_run(
             repo.root, repo.git_env(),
-            ["diff", "-M", base_tree, other_tree, "--numstat", "--raw", "-z"],
+            # No rename collapsing: a rename is a deletion plus an addition,
+            # so a row is one whole-file change and its numbers match the
+            # patch it opens — and the paths a turn's event records name
+            # both sides, which is what /undo restores.
+            ["diff", "--no-renames", base_tree, other_tree,
+             "--numstat", "--raw", "-z"],
             error="git diff failed",
         )
         cached = _tree_memo.put(key, _parse_diff_z(out))
@@ -1016,7 +1063,7 @@ async def git_diff(
     extra = ["--", path] if path else []
     return await _git_run(
         repo.root, repo.git_env(),
-        ["diff", "-M", repo.baseline_tree, current, *extra],
+        ["diff", "--no-renames", repo.baseline_tree, current, *extra],
         error="git diff failed",
     )
 

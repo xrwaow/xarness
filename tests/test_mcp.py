@@ -663,6 +663,41 @@ def test_manager_reports_an_unreachable_http_server(
     asyncio.run(go())
 
 
+def test_a_timed_out_call_keeps_the_http_server_connected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One slow call is a per-call timeout, not a dead server: the wording
+    survives and the next call still works."""
+    base = _http_transport([])
+    calls = {"n": 0}
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if json.loads(request.content).get("method") == "tools/call":
+            calls["n"] += 1
+            if calls["n"] == 1:
+                await asyncio.sleep(0.2)
+        return base.handle_request(request)
+
+    async def go() -> None:
+        _install_http(monkeypatch, httpx.MockTransport(handler))
+        manager = McpManager(McpSettings(servers={
+            "rem": McpServerSettings(url=URL, timeout=0.05),
+        }))
+        await manager.start()
+        assert manager.statuses()[0].status == "connected"
+
+        timed_out = await manager.call("rem", "search", {"q": "x"})
+
+        assert not timed_out.ok
+        assert "timed out after 0.05s" in timed_out.content
+        assert manager.statuses()[0].status == "connected"
+        ok = await manager.call("rem", "search", {"q": "x"})
+        assert ok.ok and "hit x" in ok.content
+        await manager.close()
+
+    asyncio.run(go())
+
+
 def test_session_adds_and_persists_an_http_server(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:

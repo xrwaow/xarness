@@ -232,6 +232,20 @@ class ToolPathNormalizationTest(SandboxArgvTest):
         self.assertEqual(config.host_path("a.txt"), self.workspace / "a.txt")
         self.assertEqual(config.host_path("/etc" + "/passwd"), Path("/etc/passwd"))
 
+    def test_a_write_into_the_sandbox_venv_says_it_is_a_cache_copy(self):
+        """The sandbox's .venv is bound from the cache, not the worktree: a
+        file-tool write there never reaches the host, so say that instead of
+        the misleading "resolves outside the workspace"."""
+        (self.workspace / "pyproject.toml").write_text("[project]\n")
+        config = self.config()
+
+        norm, error = config.resolve_write_path(".venv/pyvenv.cfg")
+
+        self.assertIsNone(norm)
+        self.assertIsNotNone(error)
+        self.assertIn("cache", error)
+        self.assertIn("worktree", error)
+
     def test_host_path_agrees_with_the_real_binds(self):
         """Every bind host_path can map must be the directory build_argv
         actually binds at that destination — a mismatch would probe a
@@ -1008,6 +1022,7 @@ class ConfigFlagsTest(SandboxArgvTest):
             # and allow_git_write is off; mirror that here so the matrix
             # compares argv, not shim policy.
             git_shim=(git_dir is not None),
+            host_toolchain=settings.host_toolchain,
         )
 
     def test_from_settings_matches_explicit_construction_matrix(self):
@@ -1030,6 +1045,7 @@ class ConfigFlagsTest(SandboxArgvTest):
                             auto_include_refs=["docs/spec.md"],
                             default_timeout=7.5),
             SandboxSettings(use_sandbox=False, allow_network=True),
+            SandboxSettings(host_toolchain=True),
         ]
         for settings in matrices:
             with self.subTest(settings=settings.model_dump()):
@@ -1039,6 +1055,76 @@ class ConfigFlagsTest(SandboxArgvTest):
                     self.workspace, settings, git_dir)
                 self.assertEqual(via_settings.build_argv(["/bin/sh"]),
                                  explicit.build_argv(["/bin/sh"]))
+
+    # -- host_toolchain -------------------------------------------------
+
+    def test_host_toolchain_mounts_the_host_paths(self):
+        """host_toolchain keeps the host's absolute paths: the workspace at
+        its real path, the worktree's .venv as-is (no cache venv, no
+        UV_PROJECT_ENVIRONMENT), a writable uv.lock and the host's
+        ./target (CARGO_TARGET_DIR unset)."""
+        (self.workspace / "pyproject.toml").write_text("")
+        (self.workspace / "uv.lock").write_text("")
+        config = self.config(host_toolchain=True)
+        argv = config.build_argv(["/bin/sh"])
+        env = argv_env(argv)
+        binds = argv_binds(argv)
+
+        self.assertEqual(config.tool_root, str(self.workspace))
+        self.assertEqual(config.tool_path("a.txt"),
+                         f"{self.workspace}/a.txt")
+        self.assertEqual(
+            config.normalize_tool_path(
+                f"{self.workspace}/a.txt", write=True),
+            ("a.txt", None),
+        )
+        self.assertIn(("--bind", str(self.workspace), str(self.workspace)), binds)
+        self.assertNotIn("/workspace", argv_destinations(argv))
+        self.assertEqual(argv[argv.index("--chdir") + 1], str(self.workspace))
+        # The worktree's own .venv is used; uv updates it and the lock.
+        self.assertNotIn("UV_PROJECT_ENVIRONMENT", env)
+        self.assertNotIn("CARGO_TARGET_DIR", env)
+        self.assertFalse([b for b in binds if b[2].endswith("/.venv")])
+        self.assertNotIn(
+            ("--ro-bind", str(self.workspace / "uv.lock"),
+             f"{self.workspace}/uv.lock"),
+            binds,
+        )
+        # Plan mode keeps the shared venv writable (uv run may sync).
+        (self.workspace / ".venv").mkdir()
+        (self.workspace / ".venv" / "pyvenv.cfg").write_text("")
+        ro = argv_binds(self.config(host_toolchain=True, read_only=True)
+                        .build_argv(["/bin/sh"]))
+        self.assertIn(("--bind", str(self.workspace / ".venv"),
+                       f"{self.workspace}/.venv"), ro)
+
+    def test_host_toolchain_binds_the_real_caches_and_homes(self):
+        home = Path(self._tmp.name) / "home"
+        for sub in (".cargo/registry", ".cargo/bin", ".rustup", ".local/bin",
+                    ".local/share/uv/python", ".cache/uv"):
+            (home / sub).mkdir(parents=True)
+        with mock.patch.dict(os.environ, {"HOME": str(home)}):
+            argv = self.config(host_toolchain=True, allow_network=False).build_argv(
+                ["/bin/sh"])
+        env = argv_env(argv)
+        binds = argv_binds(argv)
+
+        self.assertEqual(env["CARGO_HOME"], str(home / ".cargo"))
+        self.assertEqual(env["RUSTUP_HOME"], str(home / ".rustup"))
+        self.assertEqual(env["UV_CACHE_DIR"], str(home / ".cache" / "uv"))
+        self.assertEqual(env["UV_PYTHON_INSTALL_DIR"],
+                         str(home / ".local/share/uv/python"))
+        self.assertEqual(env["UV_OFFLINE"], "1")
+        self.assertEqual(env["CARGO_NET_OFFLINE"], "true")
+        self.assertIn(str(home / ".cargo/bin"), env["PATH"])
+        self.assertIn(str(home / ".local/bin"), env["PATH"])
+        # Only the registry is writable under ~/.cargo — never the whole
+        # home (credentials.toml stays invisible).
+        self.assertIn(("--bind", str(home / ".cargo/registry"),
+                       str(home / ".cargo/registry")), binds)
+        self.assertNotIn(str(home / ".cargo"), argv_destinations(argv))
+        for ro in (".cargo/bin", ".rustup", ".local/share/uv/python"):
+            self.assertIn(("--ro-bind", str(home / ro), str(home / ro)), binds)
 
 
 # ----------------------------------------------------------------------

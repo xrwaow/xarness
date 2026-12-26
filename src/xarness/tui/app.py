@@ -45,6 +45,7 @@ from ..protocol import (
     Cancel,
     Command,
     CommandResult,
+    CompactionOutcome,
     CreateSessionRequest,
     DiffChanged,
     DiffScope,
@@ -61,6 +62,7 @@ from ..protocol import (
     Rollback,
     RoundComplete,
     SendMessage,
+    SessionDefaults,
     SessionDeleted,
     SessionSummary,
     SetEffort,
@@ -72,7 +74,6 @@ from ..protocol import (
     StatusChanged,
     StreamError,
     SwitchModel,
-    ToolsInfo,
     TurnEnded,
     ViewState,
 )
@@ -89,7 +90,7 @@ from .list_picker import (
 )
 from .refs_screen import RefsScreen
 from .tools_screen import ToolsScreen
-from .transcript import LineItem, Transcript, UserItem
+from .transcript import DividerItem, LineItem, Transcript, UserItem
 from .widgets import (
     AskBar,
     ChatInput,
@@ -213,6 +214,8 @@ class ChatFlowView(FlowView):
     def __init__(self, **kwargs) -> None:
         super().__init__(**kwargs)
         self._pending_present: set[int] = set()
+        # (entry id, its height before the shrink) — see hold_entry_in_view.
+        self._held: tuple[int, int] | None = None
 
     def _present_entry(self, entry) -> None:  # type: ignore[override]
         if entry.id in self._pending_present:
@@ -223,6 +226,26 @@ class ChatFlowView(FlowView):
     def _do_present_entry(self, entry) -> None:
         self._pending_present.discard(entry.id)
         super()._present_entry(entry)
+
+    def hold_entry_in_view(self, entry) -> None:
+        """Keep ``entry`` on screen across its next shrink: closing the
+        compaction panel shrinks it in place, and the reflow's anchor would
+        otherwise leave the viewport below it."""
+        self._held = (entry.id, self._viewport.height_of(entry))
+
+    def _refresh_layout(self, anchor_state, *, dirty_entry=None) -> None:  # type: ignore[override]
+        super()._refresh_layout(anchor_state, dirty_entry=dirty_entry)
+        viewport, held = self._viewport, self._held
+        if (held is None or dirty_entry is None or dirty_entry.id != held[0]
+                or viewport.height_of(dirty_entry) == held[1]):
+            return  # not the reflow that lands the shrink
+        self._held = None
+        offset = viewport.offset_of(dirty_entry)
+        target = self.max_scroll_y if self.following else viewport.scroll_y
+        if offset is not None and offset < target:
+            # The shrink pushed the entry above the viewport top: scroll back
+            # to it (queued after the anchor's own scroll, so it wins).
+            self.scroll_to(y=offset, animate=False)
 
     def _welcome_visible(self) -> bool:
         """A new session's only rows are notices (/new's hint, startup
@@ -442,6 +465,9 @@ class AgentApp(App[None]):
         # Latest status from the session (drives the bars); a draft has
         # none until its draft session attaches.
         self._status: Status | None = None
+        # The workspace's defaults (last active session's settings), filled
+        # from the host for the draft's status bar and pickers.
+        self._workspace_defaults: SessionDefaults | None = None
         # The pure reducer owns the transcript data; the FlowModel holds one
         # widget entry per item. _entries maps id(item) -> entry so live
         # mutations repaint the right row without a second copy of state.
@@ -470,11 +496,12 @@ class AgentApp(App[None]):
         self._command_queue: asyncio.Queue[Command] = asyncio.Queue()
         self._command_worker: Worker | None = None
         self._config_cache = None
-        # The draft chat's status bar (GET /config's draft), None until the
-        # config lands. Draft-only: a session's own Status wins.
-        self._draft_status: Status | None = None
         # Last rendered diff: anchors the reject confirmation.
         self._last_diff = None
+        # The diff failure already reported (see refresh_diff_summary), so a
+        # persistently broken workspace says it once instead of on every
+        # refresh.
+        self._diff_error: str | None = None
         # Pending draft creation task so concurrent draft commands share one.
         self._ensuring_session: asyncio.Task[bool] | None = None
 
@@ -534,7 +561,10 @@ class AgentApp(App[None]):
             try:
                 self.client = await XarnessClient.connect_unix()
             except ClientError as exc:
+                # Nothing in the app can work without a host, and every
+                # command would fail on a None client: report it and leave.
                 self._error(f"could not connect to the host: {exc}")
+                self.exit()
                 return
         self.query_one("#chat-input", ChatInput).focus()
         self._refresh_bars()
@@ -588,9 +618,11 @@ class AgentApp(App[None]):
             try:
                 async for item in self.client.attach(name):
                     if isinstance(item, Snapshot):
+                        # The stream is alive: a later drop starts over.
+                        backoff = RECONNECT_MIN
                         self._status = item.status
                         self._set_vision(item.status.supports_vision)
-                        self._refresh_title()
+                        self._set_default_title()
                         await self._render_history(item)
                         self._refresh_bars()
                         self._sync_compacting(item.status.state)
@@ -598,12 +630,21 @@ class AgentApp(App[None]):
                         self._sync_ask()
                     else:
                         await self._handle_event(item)
-                return
+                # A clean end of stream is still the end (host restart,
+                # eviction): reconnect like any other drop. A session that
+                # went away cleared session_name and leaves the loop.
+                if self.session_name == name:
+                    self._error("connection closed — reconnecting")
             except asyncio.CancelledError:
                 raise
             except (ClientError, httpx.HTTPError) as exc:
                 if isinstance(exc, ClientError) and exc.permanent:
                     self._error(f"cannot open {name}: {exc}")
+                    if self.session_name == name:
+                        # Nothing was attached: don't leave the previous
+                        # transcript showing under the new name.
+                        self._pump_worker = None
+                        self._detach()
                     return
                 self._error(f"connection lost: {exc} — reconnecting")
             except Exception as exc:  # noqa: BLE001 - unexpected stream errors are reported, then the loop exits
@@ -685,19 +726,19 @@ class AgentApp(App[None]):
     @staticmethod
     def _history_text(event: HistoryReplaced) -> str:
         """Render a history rewrite's outcome (compaction or rollback)."""
-        if event.reason == "compaction":
-            prefix = "auto-compacted" if event.automatic else "compacted"
-            if not event.before_tokens:
+        outcome = event.outcome
+        if isinstance(outcome, CompactionOutcome):
+            prefix = "auto-compacted" if outcome.automatic else "compacted"
+            if not outcome.before_tokens:
                 return f"{prefix}: nothing to compact yet"
             counts = (
-                f"{event.before_tokens:,} → {event.after_tokens:,} tokens "
-                f"(freed {max(0, event.before_tokens - event.after_tokens):,})"
+                f"{outcome.before_tokens:,} → {outcome.after_tokens:,} tokens "
+                f"(freed {max(0, outcome.before_tokens - outcome.after_tokens):,})"
             )
             # The handoff text itself is already rendered as a divider in the
             # rebuilt transcript; don't repeat it in a transient notice line.
             return f"{prefix}: {counts}"
-        # rollback
-        if not event.scope and not event.resend:
+        if outcome.note == "compaction_undo":
             return "compaction undone: pre-compaction history restored"
         note = {
             "reverted": "file edits reverted",
@@ -706,10 +747,10 @@ class AgentApp(App[None]):
                 "no change tracking for this workspace — file edits could not "
                 "be reverted"
             ),
-        }[event.note]
-        if event.resend:
-            return f"retrying: {event.scope} rolled back ({note})"
-        return f"undone: {event.scope} removed ({note})"
+        }[outcome.note]
+        if outcome.resend:
+            return f"retrying: {outcome.scope} rolled back ({note})"
+        return f"undone: {outcome.scope} removed ({note})"
 
     # ------------------------------------------------------------------
     # Commands
@@ -798,12 +839,6 @@ class AgentApp(App[None]):
         the current base so states never stack up."""
         self._set_terminal_title(f"{self._base_title()} - {state}")
 
-    def _refresh_title(self) -> None:
-        """Follow the attached session: its workspace in the tab title, or
-        the default when detached — otherwise switching to a session in a
-        different workspace keeps the stale title."""
-        self._set_default_title()
-
     # ------------------------------------------------------------------
     # Status bar / bars
 
@@ -834,6 +869,8 @@ class AgentApp(App[None]):
 
     def _refresh_status(self) -> None:
         status = self.view_status
+        if self._status is None:
+            self._set_vision(status.supports_vision)
         self.query_one("#status-bar", StatusBar).update_status(
             model_label=status.model_label,
             mode=status.mode,
@@ -849,75 +886,75 @@ class AgentApp(App[None]):
 
     @property
     def view_status(self) -> Status:
-        """The status the UI shows: the attached session's status, or — before
-        any session exists — the host's ready-made draft status plus the
-        workspace/CLI defaults. Never ``None``."""
-        if self._status is not None:
-            return self._status
-        draft = self._draft_status or Status()
-        sandbox_name, use_sandbox = self._draft_sandbox(draft)
-        return draft.model_copy(update={
-            "mode": self.draft_request.mode,
-            "workspace": str(self.workspace) if self.workspace else None,
-            "sandbox_name": sandbox_name,
+        """The attached session's status, or — before any session exists — the
+        draft's resolved status (workspace defaults over the config draft).
+        Never ``None``."""
+        return self._status if self._status is not None else self._draft_status_now()
+
+    def _draft_status_now(self) -> Status:
+        """The draft's status: the config's draft row, the folder's defaults
+        (its last active session's settings) and the local pre-session picks
+        — explicit pick > workspace default > config draft (mode is per
+        session, so only an explicit pick changes it). A remembered
+        model/sandbox the config no longer has is ignored, as the host does."""
+        config, req = self._config_cache, self.draft_request
+        base = config.draft if config else Status()
+        ws = self._workspace_defaults or SessionDefaults()
+        models = {m.name: m for m in config.models} if config else None
+        sands = {s.name: s for s in config.sandboxes} if config else None
+        ws_model = ws.model if models is None or ws.model in models else None
+        ws_sandbox = ws.sandbox if sands is None or ws.sandbox in sands else None
+        name = req.model or ws_model or base.model_name
+        model = models.get(name) if models else None
+        if model is not None:
+            base = base.model_copy(update={
+                **{k: getattr(model, k) for k in (
+                    "max_context", "auto_compact", "auto_compact_threshold",
+                    "supports_vision", "keep_reasoning")},
+                "model_id": model.model_id or model.name,
+            })
+        effort = req.cot_strength or (
+            ws.cot_strength if req.model is None and (
+                ws.model is None or name == ws.model) else None
+        ) or (model.cot_strength if model else None) or base.cot_strength
+        sandbox = req.sandbox or ws_sandbox or base.sandbox_name
+        profile = (sands or {}).get(sandbox)
+        use_sandbox = (
+            req.use_sandbox if req.use_sandbox is not None else
+            ws.use_sandbox if (req.sandbox is None and req.preset is None
+                               and ws.use_sandbox is not None
+                               and (ws.sandbox is None
+                                    or ws.sandbox == ws_sandbox)) else
+            profile.use_sandbox if profile else base.use_sandbox
+        )
+        return base.model_copy(update={
+            "model_name": name,
+            "cot_strength": effort or "auto",
+            "mode": req.mode if "mode" in req.model_fields_set else base.mode,
+            "sandbox_name": sandbox,
             "use_sandbox": use_sandbox,
+            "workspace": str(self.workspace) if self.workspace else None,
         })
-
-    def _draft_sandbox(self, draft: Status) -> tuple[str | None, bool]:
-        """The draft's sandbox choice, falling back to the config default."""
-        request = self.draft_request
-        name = request.sandbox or draft.sandbox_name
-        if request.use_sandbox is not None:
-            return name, request.use_sandbox
-        profile = next(
-            (s for s in (self._config_cache.sandboxes if self._config_cache else [])
-             if s.name == request.sandbox),
-            None,
-        )
-        return name, profile.use_sandbox if profile else draft.use_sandbox
-
-    def _set_draft_model(self, name: str | None) -> Status | None:
-        """Point the draft status at one config model (unknown keeps the
-        host's default). The pre-session model picker needs no other copy."""
-        config = self._config_cache
-        entry = next(
-            (m for m in (config.models if config else []) if m.name == name),
-            None,
-        )
-        if entry is None:
-            return None
-        base = self._draft_status or (
-            config.draft if config is not None else Status()
-        )
-        draft = base.model_copy(update={
-            "model_name": entry.name,
-            "model_id": entry.model_id or entry.name,
-            "cot_strength": entry.cot_strength or "auto",
-            "max_context": entry.max_context,
-            "auto_compact": entry.auto_compact,
-            "auto_compact_threshold": entry.auto_compact_threshold,
-            "supports_vision": entry.supports_vision,
-            "keep_reasoning": entry.keep_reasoning,
-        })
-        self._draft_status = draft
-        self._set_vision(draft.supports_vision)
-        return draft
 
     @work(group="draft-status", exit_on_error=False)
     async def _load_draft_defaults(self) -> None:
-        """Draft chat: fetch /config so the status bar can show the default
-        model instead of a dash (and /model works without a round trip
-        later). Harmless no-op once a session is attached."""
-        if self.session_name is not None or self._config_cache is not None:
+        """Draft chat: fetch /config and the folder's defaults for the status
+        bar and pickers (harmless once a session is attached)."""
+        if self.session_name is not None:
             return
-        try:
-            self._config_cache = await self.client.config()
-        except ClientError:
-            return
+        if self._config_cache is None:
+            try:
+                self._config_cache = await self.client.config()
+            except ClientError:
+                return
+        defaults = None
+        if self.workspace is not None:
+            try:
+                defaults = await self.client.workspace_defaults(str(self.workspace))
+            except (ClientError, AttributeError):
+                pass
         if self.session_name is None:
-            self._draft_status = self._config_cache.draft
-            self._set_draft_model(self.draft_request.model)
-            self._set_vision(self.view_status.supports_vision)
+            self._workspace_defaults = defaults
             self._refresh_status()
 
     def _set_vision(self, supported: bool) -> None:
@@ -974,9 +1011,41 @@ class AgentApp(App[None]):
             return
         try:
             info = await self._load_diff()
-        except ClientError:
-            info = None  # tracking broken (e.g. repo gone): stay quiet
+        except ClientError as exc:
+            # A failed diff is not "no changes": clearing the bar in silence
+            # made a dead snapshot store (git init, a prune) look like a
+            # clean workspace. Report it, once per distinct failure.
+            info = None
+            message = f"diff failed: {exc}"
+            if message != self._diff_error:
+                self._diff_error = message
+                self._error(message)
+        else:
+            self._diff_error = None
         await self._show_diff_summary(info)
+        # The open pane's text belongs to the file, which an undo (or another
+        # agent) rewrote under it: refetch it, or the reader keeps the old
+        # hunks beside the new numbers.
+        widget = self.query_one("#diff-summary", DiffSummary)
+        if (key := widget.active_diff_key) is not None:
+            try:
+                fresh = await self._load_diff(*key)
+            except ClientError as exc:
+                message = f"diff failed: {exc}"
+                if message != self._diff_error:
+                    self._diff_error = message
+                    self._error(message)
+            else:
+                if fresh is not None and (fresh.text or "").strip():
+                    widget.refresh_diff_text(fresh.text)
+                elif info is not None and not (
+                    any(row.path == key[0] for row in info.files)
+                    or any(group.prefix.rstrip("/") == key[0].rstrip("/")
+                           for group in info.groups)
+                ):
+                    # The row left the pending set (an undo, an accept): no
+                    # stale hunks beside new numbers.
+                    widget.hide_diff()
 
     async def _show_diff_summary(self, info) -> None:
         """Render one DiffInfo (or clear when empty/None)."""
@@ -1070,7 +1139,9 @@ class AgentApp(App[None]):
     ) -> None:
         # Draft chat: the session comes into existence on the server with
         # the first message (or promotes an existing draft session on send).
-        if self.session_name is None and not await self._ensure_session():
+        # A draft stays unlisted and unpersisted until the host promotes it
+        # on this first message, so an abandoned chat leaves no row behind.
+        if self.session_name is None and not await self._ensure_session(draft=True):
             self._restore_unsent(text, images)
             return
         self._is_draft = False
@@ -1144,7 +1215,6 @@ class AgentApp(App[None]):
         collected answers go back as one ``answer_ask`` command — any client
         may answer; first answer wins."""
         self._set_title_state("ask")
-        self._ask_id = ask_id
         ask_bar = self.query_one("#ask-bar", AskBar)
         chat_input = self.query_one("#chat-input", ChatInput)
         answers: list[str] = []
@@ -1165,12 +1235,12 @@ class AgentApp(App[None]):
                 answers.append(answer)
             await self._send_command(AnswerAsk(ask_id=ask_id, answers=answers))
         finally:
-            self._ask_future = None
-            self._ask_id = None
-            ask_bar.hide()
-            chat_input.picker_active = False
-            chat_input.placeholder = INPUT_PLACEHOLDER
-            self._set_default_title()
+            # A newer ask (or _close_ask) owns the bar now: only the worker
+            # that still matches _ask_id may tear it down.
+            if self._ask_id == ask_id:
+                self._ask_id = None
+                self._ask_future = None
+                self._hide_ask()
 
     def on_chat_input_picker_nav(self, event: ChatInput.PickerNav) -> None:
         """Up/down while choices are on screen move the highlight, not the
@@ -1185,10 +1255,24 @@ class AgentApp(App[None]):
             self._close_ask()
 
     def _close_ask(self) -> None:
+        if self._ask_id is None:
+            return
         self._ask_id = None
         if self._ask_worker is not None:
             self._ask_worker.cancel()
             self._ask_worker = None
+        self._hide_ask()
+
+    def _hide_ask(self) -> None:
+        """Take the ask bar down and put the chat input back to normal."""
+        try:
+            self.query_one("#ask-bar", AskBar).hide()
+            chat_input = self.query_one("#chat-input", ChatInput)
+        except NoMatches:
+            return  # app shutting down; DOM already pruned
+        chat_input.picker_active = False
+        chat_input.placeholder = INPUT_PLACEHOLDER
+        self._set_default_title()
 
     def _sync_ask(self) -> None:
         """Reconcile the local ask prompt with the session's ``pending_ask``
@@ -1197,11 +1281,13 @@ class AgentApp(App[None]):
         ``AskResolved`` from being the only way a stale prompt closes."""
         pending = self.view_status.pending_ask
         if pending is None:
-            if self._ask_id is not None:
-                self._close_ask()
+            self._close_ask()
             return
         if self._ask_id == pending.ask_id:
             return
+        # Set synchronously: the worker's own cleanup keys on it, and a
+        # second _sync_ask must see the ask it already started.
+        self._ask_id = pending.ask_id
         self._ask_worker = self._ask_flow(pending.ask_id, pending.questions)
 
     # ------------------------------------------------------------------
@@ -1288,6 +1374,11 @@ class AgentApp(App[None]):
         self._put_back_user_text(payload)
 
     async def _run_undo(self) -> None:
+        if self.session_name is None:
+            # A draft chat has no turn to undo: say so instead of matching
+            # nothing at all.
+            self._notice("nothing to undo")
+            return
         self._put_back_user_text(await self._send_command(Rollback()))
 
     def _put_back_user_text(self, result: CommandResult | None) -> None:
@@ -1308,6 +1399,8 @@ class AgentApp(App[None]):
             return
         self.close_undo_affordances()  # any other click closes the affordance
         if item.handle_click(self):
+            if isinstance(item, DividerItem) and not item.expanded:
+                self._flow_view().hold_entry_in_view(entry)
             entry.update()
 
     def close_undo_affordances(self) -> None:
@@ -1331,23 +1424,33 @@ class AgentApp(App[None]):
             self._close_effort_picker()
 
     def _start_new_session(self) -> None:
-        """Slash /new: leave the current session (it keeps running in the
-        host) and return to a draft chat."""
+        """Slash /new: detach to a draft chat in this session's folder, whose
+        settings come from that folder's defaults (the last active session's),
+        not from this (possibly merely loaded) session."""
+        workspace = self.view_status.workspace
+        if workspace:
+            self.workspace = Path(workspace)
+        self.draft_request = CreateSessionRequest(
+            workspace=str(self.workspace) if self.workspace else None)
+        self._workspace_defaults = None
         self._detach()
+        self._load_draft_defaults()
         self._notice(
             "started a fresh chat — the previous session keeps running in "
-            "the background (/sessions to go back)"
-        )
+            "the background (/sessions to go back)")
 
     def _detach(self) -> None:
         """Return to a draft chat: no session attached, empty log."""
         if self._pump_worker is not None:
             self._pump_worker.cancel()
             self._pump_worker = None
+        # A pending ask belongs to the session being left; its worker must
+        # not stay awaiting a future no client will answer.
+        self._close_ask()
         self.session_name = None
         self._is_draft = False
         self._status = None
-        self._refresh_title()
+        self._set_default_title()
         self._flow_model.clear()
         # The reducer outlives the view: reset it too, so a new draft starts
         # from an empty conversation rather than the old session's state.
@@ -1357,6 +1460,7 @@ class AgentApp(App[None]):
         self._refresh_bars()
         # A fresh draft starts with no pending-changes panel: the one a
         # session was showing belonged to that session's /diff.
+        self._diff_error = None
         self.call_later(self._show_diff_summary, None)
 
     async def _delete_async(self) -> None:
@@ -1462,13 +1566,21 @@ class AgentApp(App[None]):
             ListPicker(options(names, current), title=title)
         )
 
+    async def _load_config(self, prefix: str) -> bool:
+        """Re-read /config into the cache; False when the host refused (the
+        old cache, if any, is never used as a fallback)."""
+        with self._reporting(prefix):
+            config = await self.client.config()
+        if config is None:
+            return False
+        self._config_cache = config
+        return True
+
     @work(group="picker", exclusive=True)
     async def _pick_model(self) -> None:
         if self._refuse_while_busy():
             return
-        with self._reporting("/model failed: "):
-            self._config_cache = await self.client.config()
-        if self._config_cache is None:
+        if not await self._load_config("/model failed: "):
             return
         name = await self._pick(
             [m.name for m in self._config_cache.models],
@@ -1479,7 +1591,6 @@ class AgentApp(App[None]):
             return
         if self.session_name is None:
             self.draft_request.model = name
-            self._set_draft_model(name)
             self._refresh_status()
         self._post_command(SwitchModel(name=name), ensure_draft=True)
         # The host owns the config file; one PUT for draft and live sessions
@@ -1493,7 +1604,6 @@ class AgentApp(App[None]):
             # cache we already have stands.
             if updated is not None and updated.models:
                 self._config_cache = updated
-                self._draft_status = updated.draft
         self._refresh_status()
 
     # Natural order for the effort menu; unknown levels sort last.
@@ -1519,24 +1629,19 @@ class AgentApp(App[None]):
             self._effort_menu(), self.view_status.cot_strength, anchor_x=bar.effort_col,
         )
 
-    def _close_effort_picker(self, refocus: bool = True) -> bool:
+    def _close_effort_picker(self) -> bool:
         """Hide the menu if it is open; True when it was."""
         menu = self.query_one(EffortMenu)
         was_open = menu.menu_open
         if was_open:
             menu.display = False
-            if refocus:
-                self.query_one("#chat-input", ChatInput).focus()
+            self.query_one("#chat-input", ChatInput).focus()
         return was_open
 
     def _set_effort(self, effort: str) -> None:
         """Apply a picked effort to the current (or draft) session."""
         if self.session_name is None:
             self.draft_request.cot_strength = effort
-            base = self._draft_status or (
-                self._config_cache.draft if self._config_cache else Status()
-            )
-            self._draft_status = base.model_copy(update={"cot_strength": effort})
             self._refresh_status()
         self._post_command(SetEffort(effort=effort), ensure_draft=True)
 
@@ -1544,9 +1649,7 @@ class AgentApp(App[None]):
     async def _pick_sandbox(self) -> None:
         if self._refuse_while_busy():
             return
-        with self._reporting("/sandbox failed: "):
-            self._config_cache = await self.client.config()
-        if self._config_cache is None:
+        if not await self._load_config("/sandbox failed: "):
             return
         status = self.view_status
         choice = await self._pick(
@@ -1731,6 +1834,7 @@ class AgentApp(App[None]):
         self._presenter.invalidate()
         self._refresh_status()
         self.query_one("#diff-summary", DiffSummary).recolor()
+        self.query_one("#ask-bar", AskBar).recolor()
         # Recolor every live entry in place. Chunked: each update() can kick
         # off present/layout/scroll work, and hundreds of them back-to-back
         # in one handler stack is how the paint/present recursion blew the
@@ -1808,7 +1912,7 @@ class AgentApp(App[None]):
     def _start_anim(self, entry, item) -> None:
         """Repaint the shimmering entry while on screen (FlowView pauses the
         timer offscreen). Phase comes from the shared clock at render time
-        (flow.shimmer_now), so the tick only invalidates."""
+        (``transcript.shimmer_now``), so the tick only invalidates."""
         try:
             view = self._flow_view()
         except NoMatches:
@@ -1891,9 +1995,12 @@ class AgentApp(App[None]):
         # pending_ask); adopt it so local prompts/bars don't keep showing
         # state the host already moved past.
         self._status = event.snapshot.status
+        self._set_vision(event.snapshot.status.supports_vision)
         self._refresh_bars()
         await self._render_history(await self._full_history(event.snapshot))
         self._sync_compacting(event.snapshot.status.state)
+        self._sync_ask()
+        self._sync_refs_screen()
         self._notice(self._history_text(event))
         self._refresh_status()
         self.call_later(self.refresh_diff_summary)
@@ -1969,7 +2076,7 @@ class AgentApp(App[None]):
         chat_input = self.query_one("#chat-input", ChatInput)
         if chat_input.popup_active != "at":
             return  # dismissed (e.g. escape) while the search was pending
-        root = str(self.workspace or Path.cwd())
+        root = self._workspace_path()
         try:
             results = await self.client.search_files(root, query)
         except ClientError:
@@ -2025,7 +2132,7 @@ class AgentApp(App[None]):
             chat_input.load_text("")
             self._handle_slash_command(f"/{value}")
         else:
-            chat_input.insert_mention(value)
+            chat_input.insert_mention(value, root=Path(self._workspace_path()))
 
     def _show_popup(self, items: list[tuple[str, str]]) -> None:
         popup = self.query_one("#suggestion-popup", SuggestionPopup)

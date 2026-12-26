@@ -31,6 +31,7 @@ from urllib.parse import urlparse
 
 import httpx
 
+from . import tool_text
 from .config import McpServerSettings, McpSettings
 from .conversation import ToolResult
 from .protocol.views import McpScope, McpServerInfo, ToolInfo
@@ -77,6 +78,13 @@ class _SessionExpired(McpError):
     at any time) and the client MUST start a new one by re-initializing."""
 
 
+class McpTimeout(McpError, TimeoutError):
+    """One request timed out. Both error kinds on purpose: the message must
+    survive (a bare TimeoutError's str() is empty) and ``McpManager.call``
+    tells a slow call (keep the server connected) from a broken one by
+    catching TimeoutError first."""
+
+
 def exposed_tool_name(server: str, tool: str) -> str:
     """A provider-safe function name for one MCP tool.
 
@@ -84,17 +92,13 @@ def exposed_tool_name(server: str, tool: str) -> str:
     ``[A-Za-z0-9_-]``. The ``mcp__<server>__<tool>`` prefix keeps MCP tools
     from colliding with built-ins, and a digest suffixes an over-long name
     instead of silently truncating it into another tool's name."""
-    clean = f"mcp__{_safe(server)}__{_safe(tool)}"
+    clean = f"mcp__{_slug(server, 'tool', bad='_')}__{_slug(tool, 'tool', bad='_')}"
     if len(clean) <= 64:
         return clean
     digest = hashlib.sha1(
         f"{server}\x00{tool}".encode()
     ).hexdigest()[:8]
     return f"{clean[:55]}_{digest}"
-
-
-def _safe(value: str) -> str:
-    return _slug(value, "tool", bad="_")
 
 
 def _slug(value: str, fallback: str, bad: str = "-") -> str:
@@ -692,10 +696,12 @@ class _StdioClient(_Client):
                 if not isinstance(message, dict):
                     continue
                 message_id = message.get("id")
-                if message_id is None:
-                    # Server-initiated notification; nothing needs it today.
+                if not isinstance(message_id, int):
+                    # None is a server-initiated notification; a string id is
+                    # a response to something this client never sent. Either
+                    # way there is no future to resolve.
                     continue
-                future = self._pending.pop(int(message_id), None)
+                future = self._pending.pop(message_id, None)
                 if future is None or future.done():
                     continue
                 if "error" in message:
@@ -895,7 +901,7 @@ class _HttpClient(_Client):
             )
         except TimeoutError:
             self._last_error = f"timed out after {timeout:g}s"
-            raise
+            raise McpTimeout(self._last_error) from None
         except httpx.HTTPError as exc:
             self._last_error = f"{type(exc).__name__}: {exc}"
             raise McpError(self._last_error) from None
@@ -999,7 +1005,7 @@ def _era_problem(exc: McpError) -> str | None:
         supported = [str(item) for item in data.get("supported") or ()]
         offered = ", ".join(supported) or "newer revisions"
         return (
-            f"the server speaks {offered}; xarness speaks the 2025-11-25 "
+            f"the server speaks {offered}; xarness speaks {HTTP_PROTOCOL_VERSION} "
             "(handshake) era, and the stateless 2026-07-28 revision is not "
             "supported yet"
         )
@@ -1085,4 +1091,4 @@ def _tool_result(result: dict[str, Any]) -> ToolResult:
 
 
 def _one_line(text: str) -> str:
-    return " ".join(text.split())[:500]
+    return tool_text.shorten(text, 500)

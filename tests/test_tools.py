@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import re
 import shutil
 from types import SimpleNamespace
 
@@ -612,6 +613,68 @@ def test_unsandboxed_write_takes_the_real_absolute_path(tmp_path) -> None:
     assert "/cache" not in scratch.content  # container-only hint
 
 
+def test_unsandboxed_write_refuses_a_symlink_out_of_the_workspace(tmp_path) -> None:
+    """The lexical check passes a relative link; the resolved check refuses
+    it, or the write would land outside the repo where tracking never sees
+    it."""
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    outside = tmp_path / "outside.txt"
+    outside.write_text("ORIGINAL\n")
+    (workspace / "link.txt").symlink_to(outside)
+    sandbox = SandboxConfig(workspace=workspace, use_sandbox=False)
+    registry = build_registry(sandbox, None, mode="write")
+
+    refused = asyncio.run(registry.call(
+        "write_file",
+        json.dumps({"path": "link.txt", "content": "OVERWRITTEN\n"}),
+    ))
+
+    assert not refused.ok
+    assert "resolves outside the workspace" in refused.content
+    assert outside.read_text() == "ORIGINAL\n"
+
+    # A link that stays inside the workspace is still written through (the
+    # link itself stays a link).
+    (workspace / "real.txt").write_text("one\ntwo\n")
+    (workspace / "in.txt").symlink_to("real.txt")
+    ok = asyncio.run(registry.call(
+        "edit_file",
+        json.dumps({"path": "in.txt", "edits": [
+            {"old_string": "two", "new_string": "TWO"},
+        ]}),
+    ))
+    assert ok.ok, ok.content
+    assert (workspace / "real.txt").read_text() == "one\nTWO\n"
+    assert (workspace / "in.txt").is_symlink()
+
+
+def test_write_tools_refuse_the_git_directory(tmp_path) -> None:
+    """Only the git *command* is shimmed: the file tools must not write into
+    the git directory the snapshots live in (read-only in the container, so
+    the unsandboxed path needs the same guard)."""
+    workspace = tmp_path / "project"
+    (workspace / ".git").mkdir(parents=True)
+    (workspace / ".git" / "config").write_text("[core]\n")
+    sandbox = SandboxConfig(workspace=workspace, use_sandbox=False)
+    sandbox.git_dir = (workspace / ".git").resolve()
+    registry = build_registry(sandbox, None, mode="write")
+
+    for name, args in (("write_file", {"path": ".git/config", "content": "x"}),
+                       ("edit_file", {"path": ".git/config", "edits": [
+                           {"old_string": "[core]", "new_string": "[x]"}]})):
+        result = asyncio.run(registry.call(name, json.dumps(args)))
+        assert not result.ok, name
+        assert "git directory" in result.content, name
+    assert (workspace / ".git" / "config").read_text() == "[core]\n"
+
+    # An ordinary file next to it still writes.
+    ok = asyncio.run(registry.call(
+        "write_file", json.dumps({"path": "a.txt", "content": "hi\n"}),
+    ))
+    assert ok.ok, ok.content
+
+
 def test_the_file_tools_share_one_path_check(tmp_path) -> None:
     """read_file, write_file and edit_file answer a bad path identically: one
     validator, one message, and dotted/doubled segments normalize the same"""
@@ -810,6 +873,19 @@ def test_truncate_output_never_exceeds_the_limit() -> None:
         len(_truncate_output("x" * 1000, limit)) <= limit
         for limit in (1, 10, 64, 100)
     )
+
+
+def test_truncate_output_reports_the_chars_it_dropped() -> None:
+    """The count is what was actually cut: the marker's own width comes out
+    of the budget, so the number it prints and the text it kept add up."""
+    text = "x" * 1000
+    for limit in (120, 200):
+        out = _truncate_output(text, limit)
+        # The note includes its own leading and trailing newline.
+        note = re.search(r"\n\[\.\.\. \d+ chars elided[^\]]*\]\n", out)
+        assert note is not None, out
+        dropped = int(re.search(r"(\d+) chars elided", note.group(0)).group(1))
+        assert dropped == len(text) - (len(out) - len(note.group(0)))
 
 
 def test_edit_file_rejects_bare_top_level_pair(tmp_path) -> None:

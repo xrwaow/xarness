@@ -42,4 +42,3 @@ export const COMMANDS = [
   cmd('help', 'keyboard shortcuts and what this UI can do', (a) => a.openHelp()),
 ];
 export const findCommand = (name) => COMMANDS.find((c) => c.name === name) || null;
-export const commandUsage = (c) => `/${c.name}${c.usage ? ` ${c.usage}` : ''}`;

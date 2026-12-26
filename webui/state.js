@@ -3,7 +3,7 @@
  * cannot drift. */
 import { splitSettled } from './markdown.js';
 
-export const SUMMARY_PREFIX = '[earlier conversation, summarized]';
+const SUMMARY_PREFIX = '[earlier conversation, summarized]';
 export const STATUS = {
   MAKING: 'making_call',
   PARSE_ERROR: 'parsing_error',
@@ -23,8 +23,23 @@ const userItem = (m) =>
 const thinkingItem = (text, props = {}) =>
   item('thinking', { text, done: false, duration: null, expanded: false, tokens: null, started: null, ...props });
 const answerItem = (props = {}) => item('answer', { chunks: [], live: '', finalized: false, ...props });
+// `argsDone` splits a live call's two halves: the model is still writing the
+// arguments (`tool_call_started` … `arguments_delta`), then the tool runs.
+// Status alone cannot tell them apart — both are `making_call`.
 const toolItem = (callId, name, args = '') =>
-  item('tool', { callId, name, args, output: '', status: STATUS.MAKING, expanded: false, usage: null });
+  item('tool', { callId, name, args, output: '', status: STATUS.MAKING, expanded: false, usage: null, argsDone: false });
+// A snapshot carries no phase, so the arguments themselves say which half it is:
+// a streamed object only parses once its closing brace has landed, and any
+// output at all means the call is already executing.
+const argsComplete = (text) => {
+  if (!text) return false;
+  try {
+    JSON.parse(text);
+    return true;
+  } catch {
+    return false;
+  }
+};
 // The host derives a tool row's one-line detail and its +/− counts; a stored
 // call and the live arguments-done event carry the same figures, so neither
 // client counts an edit itself.
@@ -55,6 +70,12 @@ export function formatTokens(count) {
   if (v < 1000) return String(v);
   if (v < 1000000) return `${(v / 1000).toFixed(1)}k`;
   return `${(v / 1000000).toFixed(2)}M`;
+}
+
+/** One line of text, whitespace collapsed and cut at `limit` cells. */
+export function shorten(text, limit = 60) {
+  const clean = String(text ?? '').replace(/\s+/g, ' ').trim();
+  return clean.length <= limit ? clean : `${clean.slice(0, limit - 1)}…`;
 }
 
 export function formatUsage(usage) {
@@ -197,6 +218,8 @@ export class Transcript {
       tool.argsLoaded = !lazy;
       tool.outputLoaded = !lazy;
       const result = results.get(call.call_id);
+      // A stored call already has its whole argument object: it was dispatched.
+      tool.argsDone = true;
       if (result) {
         tool.status = toolStatusOf(result.status);
         tool.output = result.content || '';
@@ -238,6 +261,7 @@ export class Transcript {
       tool.args = call.arguments || '';
       tool.output = call.content || '';
       tool.status = call.status === null || call.status === undefined ? STATUS.MAKING : toolStatusOf(call.status);
+      tool.argsDone = !!tool.output || argsComplete(tool.args) || tool.status !== STATUS.MAKING;
     }
     if (this.thinking && (partial.content || (partial.tool_calls || []).length)) this.finishThinking(null);
   }
@@ -250,14 +274,11 @@ export class Transcript {
     this.reasoningT = null;
   }
 
-  addLine(text, level = 'info') {
-    const line = item('line', { text, level });
-    this.items.push(line);
-    return [line];
-  }
-
   appendDelta(answer, text) {
     answer.live += text;
+    // Nothing can end mid-line: a paragraph needs the blank line after it, a
+    // fence its closing line. So a delta without a newline settles nothing.
+    if (!text.includes('\n')) return;
     const [settled, tail] = splitSettled(answer.live);
     if (settled) {
       answer.chunks.push(settled);
@@ -345,6 +366,7 @@ export class Transcript {
       if (!tool) return [];
       if (event.name) tool.name = event.name;
       tool.args = event.arguments_json || '';
+      tool.argsDone = true;
       withDerived(tool, event);
       return [tool];
     }

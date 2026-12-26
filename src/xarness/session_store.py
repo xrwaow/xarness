@@ -45,6 +45,8 @@ from .images import ImageAttachment, ImageRef
 from .protocol.views import SessionSummary, ViewState
 from .util import utcnow_iso as _utcnow_iso
 
+LOG = logging.getLogger(__name__)
+
 SESSIONS_DIR = Path("~/.local/share/xarness/sessions").expanduser()
 
 # Persisted-payload schema. Older states are migrated stepwise in
@@ -135,13 +137,14 @@ class SessionImageStore:
             return self._memory.get(image_id)
         return load_blob(self.name, image_id)
 
-    def store(self, data: bytes) -> str:
+    def store(self, data: bytes, image_id: str | None = None) -> str:
         """Store raw uploaded bytes under their content hash; returns the id.
 
         The one write path for blobs — client uploads use it (and a
         ``no_save`` session keeps them in memory, where the provider round
-        can still reach them)."""
-        image_id = hashlib.sha256(data).hexdigest()
+        can still reach them). A caller that already hashed the body passes
+        ``image_id`` so it is not hashed twice."""
+        image_id = image_id or hashlib.sha256(data).hexdigest()
         self._write(image_id, data)
         return image_id
 
@@ -219,6 +222,9 @@ class StoredSession(BaseModel):
     # on a session saved by an older build — display falls back to the id.
     title: str | None = None
     profile: str | None = None
+    # This session's own reasoning-effort override (None = the profile's
+    # configured value), so a resumed session keeps what /effort set.
+    cot_strength: str | None = None
     workspace: str | None = None
     # Set only for a subagent's session: the session that spawned it.
     parent_id: str | None = None
@@ -246,6 +252,7 @@ def _meta_block(stored: StoredSession) -> dict[str, Any]:
         "title": stored.title,
         "workspace": stored.workspace,
         "model": stored.profile,
+        "mode": stored.mode or "write",
         "sandbox": stored.sandbox_name,
         "parent_id": stored.parent_id,
         "message_count": conversation.visible_count(),
@@ -389,7 +396,6 @@ _WORKSPACES_DDL = """
     CREATE TABLE IF NOT EXISTS workspaces (
         root TEXT PRIMARY KEY,
         baseline_tree TEXT NOT NULL DEFAULT '',
-        head_tree TEXT NOT NULL DEFAULT '',
         refs TEXT NOT NULL,
         settings TEXT NOT NULL DEFAULT '',
         updated_at TEXT NOT NULL
@@ -435,11 +441,10 @@ def _migrate_workspaces(connection: sqlite3.Connection) -> None:
         if not isinstance(saved, dict):
             saved = {}
         baseline = str(saved.get("baseline_tree") or "")
-        head = str(saved.get("head_tree") or baseline)
         connection.execute(
             "INSERT OR REPLACE INTO workspaces (root, baseline_tree, "
-            "head_tree, refs, settings, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
-            (root, baseline, head, refs, saved_settings, updated_at),
+            "refs, settings, updated_at) VALUES (?, ?, ?, ?, ?)",
+            (root, baseline, refs, saved_settings, updated_at),
         )
         for kind in ("auto", "oversized"):
             connection.executemany(
@@ -664,7 +669,9 @@ def load_meta(name: str) -> SessionSummary | None:
                 "SELECT meta, updated_at FROM sessions WHERE name = ?",
                 (name,),
             ).fetchone()
-    except sqlite3.Error:
+    except sqlite3.Error as exc:
+        # A locked or corrupt database must not look like "no saved sessions".
+        LOG.warning("could not read session %s: %s", name, exc)
         return None
     return _meta_row(name, row)
 
@@ -680,7 +687,8 @@ def load_metas() -> dict[str, SessionSummary]:
             rows = db.execute(
                 "SELECT name, meta, updated_at FROM sessions"
             ).fetchall()
-    except sqlite3.Error:
+    except sqlite3.Error as exc:
+        LOG.warning("could not list saved sessions: %s", exc)
         return {}
     metas: dict[str, SessionSummary] = {}
     for name, meta_json, updated_at in rows:
@@ -712,6 +720,10 @@ def _meta_row(
 
 
 def delete_session(name: str) -> bool:
+    # Validate before touching the database: the name is the only guard
+    # against a path escape in ``session_dir``, and a bad one must not leave
+    # the rows already deleted.
+    _validate_session_name(name)
     existed = False
     if _db_path().exists():
         with connection() as db:
@@ -746,7 +758,7 @@ def _warn_legacy_json_sessions() -> None:
     except OSError:
         return
     if legacy:
-        logging.getLogger(__name__).warning(
+        LOG.warning(
             "skipping %d session(s) saved in the pre-SQLite JSON format "
             "(no importer in this build): %s",
             len(legacy), ", ".join(sorted(legacy)),

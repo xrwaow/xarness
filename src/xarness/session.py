@@ -32,7 +32,7 @@ import sqlite3
 import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field, fields as _dataclass_fields
 from itertools import groupby
 from pathlib import Path
 from typing import Any
@@ -63,6 +63,7 @@ from .conversation import (
     ToolMessage,
     TurnStats,
     Usage,
+    is_summary,
     user_message,
 )
 from .errors import SessionError
@@ -70,6 +71,7 @@ from .gitwork import (
     GitWorktreeError,
     RevertConflict,
     TurnCheckpoint,
+    missing_objects,
 )
 from .images import ImageRef
 from .mcp import McpError, McpManager
@@ -80,7 +82,7 @@ from .protocol import (
     CommandResult,
     ContentDelta,
     Event,
-    HistoryReason,
+    HistoryOutcome,
     MessageBody,
     MessagePage,
     Mode,
@@ -101,12 +103,14 @@ from .sandbox import (
     ref_infos,
 )
 from .session_store import StoredSession
-from .tools import DEFAULT_TIMEOUT, build_registry
+from .tools import DEFAULT_TIMEOUT, ToolRegistry, build_registry
 from .util import Coalescer, parse_range, utcnow_iso as _utcnow
 from .workspace import (
+    UndoResult,
     WorkspaceState,
     load_workspace_mcp_servers,
     rebaseline,
+    save_workspace_defaults,
     save_workspace_mcp_servers,
 )
 
@@ -212,14 +216,27 @@ def _alive(task: asyncio.Task[None] | None) -> bool:
     return task is not None and not task.done()
 
 
+def _few_paths(paths: list[str], limit: int = 3) -> str:
+    """A notice-sized list of paths: the first few plus a count of the rest."""
+    shown = ", ".join(paths[:limit])
+    return shown if len(paths) <= limit else f"{shown} (+{len(paths) - limit} more)"
+
+
+REBASELINE_NOTICE = (
+    "change tracking re-baselined: the snapshot store changed (git init, or "
+    ".git removed) or its objects were pruned — /diff now measures from the "
+    "files as they are"
+)
+
+
 @dataclass(slots=True)
 class SessionParts:
     """Everything :class:`Session` needs, resolved by the host.
 
     Typed instead of a ``**``-splatted dict, so a mismatch with the
-    ``Session`` constructor is a type error, not a runtime surprise. Field
-    names match Session's keyword parameters, so ``Session(name=...,
-    **parts.session_kwargs(name))`` constructs it."""
+    ``Session`` constructor is a runtime error, not a silent extra kwarg. The
+    field names match Session's keyword parameters; :meth:`build` constructs
+    it, and the test suite keeps the two sets in step."""
 
     workspace: Path
     profile: ProviderProfile
@@ -253,10 +270,16 @@ class SessionParts:
     # promoted to a real, listed, persisted session (None outside the host).
     on_promote: Callable[[Session], Awaitable[None]] | None = None
 
-    def session_kwargs(self, name: str) -> dict[str, Any]:
-        """Keyword arguments for ``Session(name=..., **kwargs)`` (shallow:
-        nested dataclasses like the sandbox config must stay objects)."""
-        return {"name": name, **{f.name: getattr(self, f.name) for f in fields(self)}}
+    def build(self, name: str, **overrides: Any) -> Session:
+        """The :class:`Session` these parts describe. ``overrides`` are the
+        constructor arguments decided per call (mode, draft, loaded state).
+
+        The dataclass fields are forwarded under their own names, so adding a
+        field needs no second list here; a field that stops matching
+        ``Session`` raises ``TypeError`` at construction (the test suite pins
+        both halves)."""
+        fields = {f.name: getattr(self, f.name) for f in _dataclass_fields(self)}
+        return Session(name=name, **fields, **overrides)
 
 
 class Session:
@@ -331,13 +354,7 @@ class Session:
             mcp or McpSettings(), workspace,
             workspace_servers=load_workspace_mcp_servers(workspace),
         )
-        self.tool_registry = build_registry(
-            self.sandbox.config, self.sandbox.shell, mode=self.mode,
-            ask_callback=self._ask_callback,
-            default_timeout=self._tool_timeout(),
-            spawn_subagent=self._spawn_subagent,
-            mcp=self.mcp,
-        )
+        self.tool_registry = self._build_registry()
         if tool_output_limit is not None:
             self.tool_registry.max_output_chars = tool_output_limit
 
@@ -427,6 +444,13 @@ class Session:
 
         # Fan-out.
         self._subscribers: list[asyncio.Queue[Event]] = []
+        # Said once to a client when it attaches (an event emitted now would
+        # reach nobody): the workspace re-baselined because the store its
+        # baseline lived in no longer holds it — git init, or a prune.
+        self._attach_notice: protocol.Notice | None = None
+        if workspace_state is not None and workspace_state.reset_reason:
+            workspace_state.reset_reason = None
+            self._attach_notice = protocol.Notice(text=REBASELINE_NOTICE)
 
         # Command serialization (FIFO).
         self._cmd_lock = asyncio.Lock()
@@ -436,7 +460,7 @@ class Session:
     # construction
 
     @classmethod
-    def load(
+    async def load(
         cls,
         name: str,
         *,
@@ -447,11 +471,9 @@ class Session:
 
         ``state`` is the already-loaded StoredSession (the host loads it in a
         worker thread, off the event loop)."""
-        session = cls(
-            **parts.session_kwargs(name),
-            conversation=state.conversation,
-            mode=state.mode or "write",
-            parent_id=state.parent_id,
+        session = parts.build(
+            name, conversation=state.conversation,
+            mode=state.mode or "write", parent_id=state.parent_id,
             view=state.view,
         )
         session.title = state.title
@@ -461,17 +483,53 @@ class Session:
         session.last_usage = state.last_usage
         # A loaded session can never have a running turn: a crash (or a
         # kill) left any open ones behind. Close them all — a turn left
-        # "open" forever makes open_turn() return stale results. Tracked
-        # turns keep the before tree as their after tree (no edits
-        # attributed).
-        session.conversation.close_crashed_turns()
+        # "open" forever makes open_turn() return stale results. A tracked
+        # crashed turn's after state is the workspace as it is now, so the
+        # edits it managed to make before the crash stay revertible.
+        repaired = session.conversation.close_crashed_turns()
+        if repaired and session.workspace_state is not None:
+            try:
+                current = await session.workspace_state.observe()
+            except GitWorktreeError:
+                current = None
+            for turn in repaired:
+                turn.after_tree = current or turn.after_tree
         # The loaded history is on disk by definition: the first write must
         # not rewrite it.
         session.conversation.mark_clean()
         # A session saved mid-turn can carry tool calls with no result; give
         # them synthetic answers so the next request is valid.
         session._repair_tool_calls()
+        # A checkpoint's trees are store-local like the baseline: a turn
+        # whose trees the store no longer holds is untracked (never a
+        # /undo against a dead object).
+        await session._drop_dead_checkpoints()
         return session
+
+    async def _drop_dead_checkpoints(self) -> None:
+        """Untrack turns whose checkpoint trees the store no longer holds —
+        the state a turn without tracking already has, so /undo skips them
+        instead of reading git objects that are gone."""
+        ws = self.workspace_state
+        turns = [t for t in self.conversation.turns.values() if t.before_tree]
+        if ws is None or not turns:
+            return
+        missing = await missing_objects(ws.root, ws.git_env(), (
+            tree for t in turns
+            for tree in (t.before_tree, t.after_tree,
+                         *(c.before_tree for c in t.children),
+                         *(c.after_tree for c in t.children)) if tree
+        ))
+        for turn in turns:
+            if missing & {turn.before_tree, turn.after_tree}:
+                turn.before_tree, turn.after_tree, turn.baseline_tree = None, "", ""
+                turn.children = []
+            # A child turn whose trees are gone goes with them; a parent whose
+            # trees are gone drops all of them (its own checkpoint is dead).
+            turn.children = [
+                c for c in turn.children
+                if not (missing & {c.before_tree, c.after_tree})
+            ]
 
     # ------------------------------------------------------------------
     # MCP
@@ -759,7 +817,7 @@ class Session:
             state=state, hosted=True,
             active=active, clients_attached=self.clients_attached,
             title=self.title,
-            model=self.profile_name, sandbox=self.sandbox.name,
+            model=self.profile_name, mode=self.mode, sandbox=self.sandbox.name,
             last_user_message_at=self.last_user_message_at(),
             # O(1): no copy of the visible slice. Called on every state
             # broadcast now.
@@ -799,6 +857,11 @@ class Session:
         snapshot = self.snapshot(window=window, slim=slim)
         queue: asyncio.Queue[Event] = asyncio.Queue()
         self._subscribers.append(queue)
+        if self._attach_notice is not None:
+            queue.put_nowait(self._attach_notice)
+            # Said once: a client attaching later did not just watch the
+            # workspace re-baseline.
+            self._attach_notice = None
         # Attaching changes ``clients_attached`` and can make a warm idle
         # session active; the listing gets that without waiting for a poll.
         self._notify_state()
@@ -992,16 +1055,14 @@ class Session:
     def _emit_notice(self, text: str, level: protocol.Level = "info") -> None:
         self._emit(protocol.Notice(text=text, level=level))
 
-    def _commit_history(
-        self, reason: HistoryReason = "rollback", **fields: Any,
-    ) -> None:
+    def _commit_history(self, outcome: HistoryOutcome) -> None:
         """Persist and broadcast the rewritten history in one step."""
         self._persist()
         # The newest page, not the whole history: a rewrite of a long chat
         # would otherwise ship every message to every client.
         self._emit(protocol.HistoryReplaced(
             snapshot=self.snapshot(window=DEFAULT_HISTORY_WINDOW),
-            reason=reason, **fields,
+            outcome=outcome,
         ))
 
     async def _emit_diff_changed(self) -> None:
@@ -1060,6 +1121,7 @@ class Session:
         return CommandResult()
 
     async def _start_turn(self, text: str, images: list[ImageRef] | None) -> None:
+        self._remember_defaults()
         task = asyncio.get_running_loop().create_task(
             self._run_turn(text, images)
         )
@@ -1177,6 +1239,11 @@ class Session:
         if plan is None:
             self._emit_notice(f"nothing to {label}")
             return CommandResult()
+        if plan.widened:
+            self._emit_notice(
+                "that message was sent mid-turn: undone from the start of "
+                "the turn it landed in",
+            )
         return await self._apply_rollback(plan, resend=command.resend, scope=scope)
 
     async def _apply_rollback(
@@ -1186,14 +1253,37 @@ class Session:
         broadcast HistoryReplaced, and report what happened."""
         if not plan.compaction:
             label = "retry" if resend else "undo"
+            accepted = any(
+                (turn := self.conversation.turns.get(turn_id)) is not None
+                and self.workspace_state is not None
+                and turn.baseline_tree != self.workspace_state.baseline_tree
+                for turn_id in plan.revert_turns
+            )
             try:
-                reverted = await self._revert_changes(plan.revert_turns)
+                result = await self._revert_changes(plan.revert_turns)
             except RevertConflict as exc:
                 raise SessionError(
                     f"/{label} conflict: the turn's files changed since it "
                     f"ended — nothing was changed\n{exc}"
                 ) from exc
-            plan.revert_turns = plan.revert_turns[:reverted]
+            reverted = result.turns
+            # Only turns whose edits were really reversed stay in the plan:
+            # one with no recorded paths must not read as "file edits
+            # reverted" when not a byte moved.
+            plan.revert_turns = reverted
+            if accepted and not reverted:
+                # The files did change — /accept already locked them in, so say
+                # that instead of "no file edits to revert".
+                self._emit_notice(
+                    f"/{label}: those edits were already accepted — nothing to revert",
+                )
+            if result.skipped:
+                # Ignored, binary and oversized paths never enter a snapshot,
+                # so their content is not kept to restore: say they stayed.
+                self._emit_notice(
+                    f"/{label}: ignored or untracked paths left as they are: "
+                    f"{_few_paths(result.skipped)}",
+                )
             # A rollback moves the files too: re-account the workspace before
             # persisting, or the reverted state would look like external drift
             # on the next resume.
@@ -1202,19 +1292,26 @@ class Session:
                     await self.workspace_state.refresh()
                 except GitWorktreeError:
                     pass
+                # The reverted files move the pending diff for every agent in
+                # this workspace: nudge the host's refresh (session totals +
+                # per-viewer DiffChanged) as /accept and /reject do, or the
+                # counters keep the numbers from before the undo.
+                self._workspace_changed()
         self.conversation.apply_rollback(plan)
         # The truncation invalidated rows on disk from the cut onward; the
         # conversation lowered its persist watermark itself.
         if plan.compaction:
-            note = "reverted"
+            note = "compaction_undo"
         elif self.workspace_state is None:
             note = "no_tracking"
         elif not plan.revert_turns:
             note = "no_edits"
         else:
             note = "reverted"
-        self._commit_history("rollback", scope=scope, reverted=len(plan.revert_turns),
-                             resend=resend, note=note)
+        self._commit_history(protocol.RollbackOutcome(
+            scope=scope, reverted=len(plan.revert_turns),
+            resend=resend, note=note,
+        ))
         if resend and not plan.compaction:
             # A compaction undo has no user message to resend: starting a
             # turn with empty text would send a blank message to the model.
@@ -1242,11 +1339,11 @@ class Session:
                 self._persist()
                 self._emit_notice("nothing to compact yet")
             else:
-                self._commit_history(
-                    "compaction", automatic=False,
+                self._commit_history(protocol.CompactionOutcome(
+                    automatic=False,
                     before_tokens=result.before_tokens,
                     after_tokens=result.after_tokens,
-                )
+                ))
         finally:
             self._set_compacting(False)
             await self._start_queued()
@@ -1275,7 +1372,11 @@ class Session:
             )
         mid_turn = self.state != "idle"
         try:
-            result = await rebaseline(ws, accept=accept, viewer=self.name)
+            # A draft has written nothing and has no turns to undo: it labels
+            # every pending row for an anonymous viewer (as its /diff does).
+            result = await rebaseline(
+                ws, accept=accept, viewer=None if self.draft else self.name,
+            )
         except (GitWorktreeError, OSError) as exc:
             raise SessionError(f"/{command.type} failed: {exc}") from exc
         self._workspace_changed()
@@ -1289,8 +1390,11 @@ class Session:
         return CommandResult()
 
     def _cmd_set_mode(self, command: protocol.SetMode) -> CommandResult:
+        """Switch plan/write mode for this session only: the choice is saved
+        with the session, never as a workspace default."""
         self.mode = command.mode
         self._rebuild_tools()
+        self._persist()
         self._emit_status()
         return CommandResult()
 
@@ -1326,6 +1430,7 @@ class Session:
         self.profile_name = command.name
         self._facts = peek(profile)
         self._persist()
+        self._remember_defaults()
         self._emit_status()
         self.ensure_facts(refresh=True)  # the new model's own levels
         return CommandResult()
@@ -1343,6 +1448,7 @@ class Session:
         self._apply_effort(strength)
         self._check_effort(notice=False)  # same rule as the probe
         self._persist()
+        self._remember_defaults()
         self._emit_status()
         return CommandResult()
 
@@ -1364,6 +1470,7 @@ class Session:
         if command.use_sandbox is not None:
             settings = settings.model_copy(update={"use_sandbox": command.use_sandbox})
         await self._apply_sandbox_settings(name, settings)
+        self._remember_defaults()
         state = f"switched to {name!r}" if settings.use_sandbox else "turned off"
         self._emit_notice(f"sandbox {state} — the persistent shell restarted")
         return CommandResult()
@@ -1807,6 +1914,9 @@ class Session:
                 "could not close out the turn for session %s", self.name,
             )
         finally:
+            # The turn just ended is the latest activity in its workspace,
+            # so its settings are what the next session inherits.
+            self._remember_defaults()
             self._reset_partial()
             # Clearing the task IS the flip to idle (see the state property):
             # the status goes out before TurnEnded, which describes the end
@@ -1884,6 +1994,16 @@ class Session:
                 call.name, call.arguments_json, output_sink=sink,
                 usage_sink=usage_sink,
             )
+        except asyncio.CancelledError:
+            # The call was interrupted after it may already have written: log
+            # what it left on disk, or the change has no event — /diff reads
+            # it as drift and /undo reverses none of it.
+            if record is not None:
+                try:
+                    await record()
+                except Exception:
+                    LOG.exception("could not record an interrupted call")
+            raise
         finally:
             self._executing_calls = max(0, self._executing_calls - 1)
             if self._executing_calls == 0:
@@ -1970,7 +2090,13 @@ class Session:
             return None
         try:
             return await self.workspace_state.refresh()
-        except GitWorktreeError:
+        except GitWorktreeError as exc:
+            # No before-snapshot means this turn can never be undone: say so
+            # now instead of reporting "no file edits to revert" later.
+            self._emit_notice(
+                f"could not snapshot the workspace for this turn ({exc}) — "
+                "its edits will not be undoable", "warn",
+            )
             return None
 
     async def _finish_turn(self) -> None:
@@ -1990,11 +2116,6 @@ class Session:
                 pass
         turn.after_tree = after
 
-    def _open_turn_before(self) -> str | None:
-        """The still-open turn's before tree, or None."""
-        turn = self.conversation.open_turn
-        return turn.before_tree if turn is not None else None
-
     def turn_checkpoints(self) -> list[TurnCheckpoint]:
         """The reversible turns against the workspace's current baseline,
         oldest first. A turn that spans an accept is deliberately excluded:
@@ -2004,28 +2125,40 @@ class Session:
         return self.conversation.turn_checkpoints(
             self.workspace_state.baseline_tree)
 
-    async def _revert_changes(self, turn_ids: list[str]) -> int:
-        """Reverse the given turns' file edits (newest first) onto the live
-        workspace. Returns how many turns were actually reverted.
+    async def _revert_changes(self, turn_ids: list[str]) -> UndoResult:
+        """Reverse the given turns' file edits (newest first); returns what
+        :meth:`WorkspaceState.undo` did: the turns that actually had edits to
+        reverse and the untracked paths it left alone.
 
-        Raises :class:`RevertConflict` with the conflicting paths when any
-        of a turn's files changed since it ended (the workspace is left
-        untouched). No tracking, an empty list, or turns from before an
-        accept (their baseline is stale) is a clean no-op."""
+        A turn that spawned subagents also reverses *their* turns: their edits
+        happened inside this turn and its snapshots cover them, so they are
+        this turn's work too. Raises :class:`RevertConflict` when any of a
+        turn's files changed since it ended (the workspace is then left
+        untouched). No tracking, an empty list, or turns from before an accept
+        (stale baseline) is a clean no-op."""
         ws = self.workspace_state
-        if ws is None or not turn_ids:
-            return 0
+        if ws is None:
+            return UndoResult()
         turns = [
             (turn_id, turn) for turn_id in turn_ids
             if (turn := self.conversation.turns.get(turn_id)) is not None
             and turn.baseline_tree == ws.baseline_tree
         ]
         if not turns:
-            return 0
-        conflict = await ws.undo(self.name, turns)
-        if conflict:
-            raise RevertConflict(", ".join(conflict))
-        return len(turns)
+            return UndoResult()
+        children = {
+            turn_id: [
+                (c.session, c.turn_id, TurnCheckpoint(
+                    before_tree=c.before_tree, after_tree=c.after_tree,
+                ))
+                for c in turn.children
+            ]
+            for turn_id, turn in turns
+        }
+        result = await ws.undo(self.name, turns, children=children)
+        if result.conflicts:
+            raise RevertConflict(", ".join(result.conflicts))
+        return result
 
     # ------------------------------------------------------------------
     # misc
@@ -2036,7 +2169,11 @@ class Session:
         self.system_prompt = system_prompt(
             self.sandbox.config, self.mode,
             tracked=self.workspace_state is not None,
-            git_write=self.sandbox.allow_git_write,
+            # The prompt's git fact follows the shim that enforces it (only
+            # installed when tracking is on): without tracking the shell can
+            # write git, so say so.
+            git_write=not (self.sandbox.config is not None
+                           and self.sandbox.config.git_shim),
             default_timeout=self._tool_timeout(),
             mcp_servers=self.mcp.connected_server_names(),
         )
@@ -2047,17 +2184,21 @@ class Session:
         settings = self.sandbox.settings
         return settings.default_timeout if settings is not None else DEFAULT_TIMEOUT
 
-    def _rebuild_tools(self, output_limit: int | None = None) -> None:
-        """Rebuild tools for the current mode/sandbox, preserving the output cap."""
-        self.sandbox.set_mode(self.mode)
-        limit = output_limit if output_limit is not None else self.tool_registry.max_output_chars
-        self.tool_registry = build_registry(
+    def _build_registry(self) -> ToolRegistry:
+        """The tool registry for the current mode and sandbox."""
+        return build_registry(
             self.sandbox.config, self.sandbox.shell, mode=self.mode,
             ask_callback=self._ask_callback,
             default_timeout=self._tool_timeout(),
             spawn_subagent=self._spawn_subagent,
             mcp=self.mcp,
         )
+
+    def _rebuild_tools(self, output_limit: int | None = None) -> None:
+        """Rebuild tools for the current mode/sandbox, preserving the output cap."""
+        self.sandbox.set_mode(self.mode)
+        limit = output_limit if output_limit is not None else self.tool_registry.max_output_chars
+        self.tool_registry = self._build_registry()
         self.tool_registry.max_output_chars = limit
         self._refresh_system_prompt()
 
@@ -2071,6 +2212,31 @@ class Session:
         end, compaction, shutdown)."""
         if not self.no_save and not self.draft:
             self._persister.trigger()
+
+    def defaults(self) -> protocol.SessionDefaults:
+        """This session's settings, as the folder's defaults for the next one.
+
+        Mode is not one of them: plan/write belongs to the session."""
+        return protocol.SessionDefaults(
+            model=self.profile_name or None,
+            cot_strength=self.profile.cot_strength.value,
+            sandbox=self.sandbox.name,
+            use_sandbox=self.sandbox.use_sandbox,
+        )
+
+    def _remember_defaults(self) -> None:
+        """Record this session as the folder's last active one. Only a saved,
+        top-level session does: drafts, subagents and ``--no-session`` runs
+        keep their state to themselves."""
+        if self.draft or self.no_save or self.parent_id is not None:
+            return
+        try:
+            save_workspace_defaults(self.workspace, self.defaults())
+        except Exception as exc:  # noqa: BLE001 - never break a turn over this
+            LOG.warning(
+                "could not save workspace defaults for %s: %s",
+                self.workspace, exc,
+            )
 
     def _persist_state(self) -> tuple[Any, dict[str, Any]]:
         """Serialize into write instructions; runs on the event loop (pydantic
@@ -2089,6 +2255,7 @@ class Session:
             conversation=self.conversation,
             mode=self.mode,
             profile=self.profile_name,
+            cot_strength=self.profile.cot_strength.value,
             title=self.title,
             workspace=str(self.workspace),
             parent_id=self.parent_id,
@@ -2129,13 +2296,14 @@ class Session:
         ``max_context``."""
         if not self.profile.auto_compact:
             return
-        # The summary message a compaction appends carries no usage (the
-        # summarization round's usage is folded into the totals instead), so
-        # right after a compaction the estimate is 0 and this does nothing —
-        # no loop guard needed.
-        used = compaction.context_tokens(
-            self.conversation.visible_messages(), self.profile.keep_reasoning,
-        )
+        visible = self.conversation.visible_messages()
+        # A compaction's summary carries no usage (the summarization round's
+        # usage is folded into the totals instead), so the estimate after one
+        # is the summary's own character count. Compacting the summary alone
+        # would only rewrite it, so that is the loop guard.
+        if len(visible) == 1 and is_summary(visible[0]):
+            return
+        used = compaction.context_tokens(visible, self.profile.keep_reasoning)
         if used < self.profile.auto_compact_threshold * self.max_context:
             return
         # A send arriving during the compaction (or the teardown unwind) is
@@ -2154,11 +2322,11 @@ class Session:
             # Nothing to compact (e.g. the threshold was crossed between the
             # estimate and the run, or the summarizer refused).
             return
-        self._commit_history(
-            "compaction", automatic=True,
+        self._commit_history(protocol.CompactionOutcome(
+            automatic=True,
             before_tokens=result.before_tokens,
             after_tokens=result.after_tokens,
-        )
+        ))
         await self._flush_persist()
 
     # ------------------------------------------------------------------

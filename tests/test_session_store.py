@@ -127,6 +127,9 @@ def test_mode_round_trips(tmp_path, monkeypatch) -> None:
         profile="m", conversation=Conversation(), mode="plan",
     ))
     assert session_store.load_state("s").mode == "plan"
+    # The listing row tracks the session's own mode too.
+    meta = session_store.load_meta("s")
+    assert meta is not None and meta.mode == "plan"
 
 
 def test_to_wire_drops_unpaired_tool_calls() -> None:
@@ -564,7 +567,7 @@ def test_migrate_upgrades_before_a_readonly_read(tmp_path, monkeypatch) -> None:
     assert workspace_mod._row(Path("/w")) is None  # old columns
     session_store.migrate()
     row = workspace_mod._row(Path("/w"))
-    assert row is not None and (row[0], row[1]) == ("b" * 40, "h" * 40)
+    assert row is not None and row[0] == "b" * 40
 
 
 def test_old_workspace_blobs_migrate_to_columns_and_excludes(
@@ -605,8 +608,7 @@ def test_old_workspace_blobs_migrate_to_columns_and_excludes(
 
     with session_store.connection() as db:  # opens, migrating on the way
         assert db.execute(
-            "SELECT baseline_tree, head_tree FROM workspaces").fetchone() == (
-                "b" * 40, "h" * 40)
+            "SELECT baseline_tree FROM workspaces").fetchone() == ("b" * 40,)
         assert sorted(db.execute(
             "SELECT path, kind, size, mtime_ns FROM workspace_excludes"
         ).fetchall()) == [
